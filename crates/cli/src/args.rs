@@ -1,16 +1,18 @@
-//! Zero-dependency command-line parser for the `bibulm` headless server CLI.
+//! Zero-dependency command-line parser for the `bibulm` BibuLM-server CLI.
 
 use bibulm_core::LinkAccessPolicy;
 use std::path::PathBuf;
 
+pub const DEFAULT_SERVER_PORT: u16 = 7429;
+
 pub const MAIN_HELP: &str = "\
-bibulm - headless BibuLM server (OpenAI-compatible inference + BibuLM Link)
+bibulm - BibuLM-server (OpenAI-compatible inference + BibuLM Link)
 
 USAGE:
     bibulm [GLOBAL OPTIONS] <COMMAND> [OPTIONS]
 
 COMMANDS:
-    serve       Run the inference gateway and connect to your BibuLM Link mesh
+    serve       Run the BibuLM-server inference gateway and BibuLM Link
     login       Authenticate this machine on your Tailscale tailnet (one-time)
     logout      Remove this machine from your tailnet and forget its identity
     status      Show server, Link, runtime, model and download status
@@ -29,21 +31,23 @@ Run `bibulm <COMMAND> --help` for command details.
 ";
 
 pub const SERVE_HELP: &str = "\
-bibulm serve - run the headless inference gateway
+bibulm serve - run the BibuLM-server inference gateway
 
 OPTIONS:
         --name <NAME>          Device name shown in BibuLM Desktop (env: BIBULM_DEVICE_NAME)
-        --port <PORT>          OpenAI API port, default 1234 (env: BIBULM_PORT)
+        --port <PORT>          API port, default 7429 (env: BIBULM_PORT)
         --lan                  Listen on 0.0.0.0 instead of 127.0.0.1
         --mesh-port <PORT>     Tailnet mesh port, default 11435
         --policy <POLICY>      self_only | same_tailnet (env: BIBULM_ACCESS_POLICY)
         --control-url <URL>    Custom control server, e.g. Headscale (env: BIBULM_CONTROL_URL)
         --authkey <KEY>        Tailscale auth key for headless login (env: TS_AUTHKEY)
+        --api-key <KEY>        API key for direct LAN/VPN connections (env: BIBULM_API_KEY)
+        --no-auth              Disable API key requirement on --lan (env: BIBULM_NO_AUTH)
         --models-dir <PATH>    Primary models directory (env: BIBULM_MODELS_DIR)
         --runtimes-dir <PATH>  Runtimes directory (env: BIBULM_RUNTIMES_DIR)
         --hf-token <TOKEN>     HuggingFace token (env: HF_TOKEN)
         --github-token <TOKEN> GitHub token for release lookups (env: GITHUB_TOKEN)
-        --no-link              Do not connect to BibuLM Link
+        --no-link              Do not connect to BibuLM Link (env: BIBULM_NO_LINK)
         --no-remote-load       Refuse remote model load/unload requests
         --no-remote-manage     Refuse remote runtime install / model download requests
 ";
@@ -100,6 +104,8 @@ pub struct ServeArgs {
     pub policy: Option<LinkAccessPolicy>,
     pub control_url: Option<String>,
     pub authkey: Option<String>,
+    pub api_key: Option<String>,
+    pub no_auth: bool,
     pub models_dir: Option<PathBuf>,
     pub runtimes_dir: Option<PathBuf>,
     pub hf_token: Option<String>,
@@ -248,6 +254,13 @@ fn nonempty(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+fn env_truthy(env: &dyn Fn(&str) -> Option<String>, key: &str) -> bool {
+    matches!(
+        nonempty(env(key)).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
 /// Parses `args` (excluding the program name). `env` resolves environment fallbacks.
 pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, String> {
     let mut g = Opts {
@@ -305,6 +318,9 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
                 control_url: nonempty(o.value(&["--control-url"])?)
                     .or_else(|| nonempty(env("BIBULM_CONTROL_URL"))),
                 authkey: nonempty(o.value(&["--authkey"])?).or_else(|| nonempty(env("TS_AUTHKEY"))),
+                api_key: nonempty(o.value(&["--api-key"])?)
+                    .or_else(|| nonempty(env("BIBULM_API_KEY"))),
+                no_auth: o.flag(&["--no-auth"]) || env_truthy(env, "BIBULM_NO_AUTH"),
                 models_dir: nonempty(o.value(&["--models-dir"])?)
                     .or_else(|| nonempty(env("BIBULM_MODELS_DIR")))
                     .map(PathBuf::from),
@@ -314,7 +330,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
                 hf_token: nonempty(o.value(&["--hf-token"])?).or_else(|| nonempty(env("HF_TOKEN"))),
                 github_token: nonempty(o.value(&["--github-token"])?)
                     .or_else(|| nonempty(env("GITHUB_TOKEN"))),
-                no_link: o.flag(&["--no-link"]),
+                no_link: o.flag(&["--no-link"]) || env_truthy(env, "BIBULM_NO_LINK"),
                 no_remote_load: o.flag(&["--no-remote-load"]),
                 no_remote_manage: o.flag(&["--no-remote-manage"]),
             };
@@ -491,6 +507,9 @@ mod tests {
             "BIBULM_DEVICE_NAME" => Some("env-name".to_string()),
             "TS_AUTHKEY" => Some("tskey-abc".to_string()),
             "BIBULM_PORT" => Some("4321".to_string()),
+            "BIBULM_NO_LINK" => Some("true".to_string()),
+            "BIBULM_API_KEY" => Some("rs-secret123".to_string()),
+            "BIBULM_NO_AUTH" => Some("1".to_string()),
             _ => None,
         };
         let parsed = parse(&args, &env).unwrap();
@@ -500,6 +519,9 @@ mod tests {
         assert_eq!(a.name.as_deref(), Some("cli-name"));
         assert_eq!(a.authkey.as_deref(), Some("tskey-abc"));
         assert_eq!(a.port, Some(4321));
+        assert!(a.no_link);
+        assert_eq!(a.api_key.as_deref(), Some("rs-secret123"));
+        assert!(a.no_auth);
     }
 
     #[test]

@@ -13,11 +13,11 @@ use bytes::Bytes;
 use chrono::Utc;
 use bibulm_core::{AppSettings, ServerConfig};
 use bibulm_link::{
-    LINK_SECRET_HEADER, PeerInfoPayload, RemoteActionResponse, RemoteDeleteModelRequest,
-    RemoteDownloadActionRequest, RemoteDraftCandidate, RemoteInstallRuntimeRequest,
-    RemoteInstallRuntimeResponse, RemoteLoadRequest, RemoteLoadResponse,
-    RemoteModelDownloadRequest, RemoteModelInspectRequest, RemoteModelInspectResponse,
-    RemoteModelSummary, RemoteRuntimeSummary, RemoteRuntimesResponse,
+    DIRECT_PEER_HEADER, LINK_SECRET_HEADER, PeerInfoPayload, RemoteActionResponse,
+    RemoteDeleteModelRequest, RemoteDownloadActionRequest, RemoteDraftCandidate,
+    RemoteInstallRuntimeRequest, RemoteInstallRuntimeResponse, RemoteLoadRequest,
+    RemoteLoadResponse, RemoteModelDownloadRequest, RemoteModelInspectRequest,
+    RemoteModelInspectResponse, RemoteModelSummary, RemoteRuntimeSummary, RemoteRuntimesResponse,
     RemoteSetActiveRuntimeRequest, RemoteUninstallRuntimeRequest, manager::effective_device_name,
 };
 use bibulm_models::{DownloadJobState, JobKind, JobStatus};
@@ -265,6 +265,27 @@ fn is_verified_link_request(ctx: &GatewayContext, headers: &HeaderMap) -> bool {
         .is_some_and(|secret| link.verify_secret(secret))
 }
 
+fn is_inbound_peer_request(ctx: &GatewayContext, headers: &HeaderMap) -> bool {
+    is_verified_link_request(ctx, headers)
+        || headers
+            .get(DIRECT_PEER_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "1")
+}
+
+fn extract_api_token(headers: &HeaderMap) -> Option<&str> {
+    let bearer_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim);
+    let x_api_key = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    bearer_token.or(x_api_key)
+}
+
 async fn cors_middleware(
     State(ctx): State<Arc<GatewayContext>>,
     req: Request,
@@ -310,17 +331,6 @@ async fn auth_middleware(
         return next.run(req).await;
     }
 
-    // Internal /link/v1/* routes ALWAYS require the verified sidecar secret.
-    if path.starts_with("/link/v1/") {
-        if is_verified_link_request(&ctx, req.headers()) {
-            return next.run(req).await;
-        }
-        return openai_error(
-            StatusCode::FORBIDDEN,
-            "Internal BibuLM Link endpoint requires verified Tailnet peer.",
-        );
-    }
-
     // Requests forwarded by the local bibulm-linkd sidecar have already been
     // cryptographically authenticated via Tailscale WhoIs.
     if is_verified_link_request(&ctx, req.headers()) {
@@ -331,6 +341,28 @@ async fn auth_middleware(
         let s = ctx.settings.read().await;
         (s.server.serve_on_lan, s.server.require_auth)
     };
+
+    // Internal /link/v1/* routes require either a verified Tailnet sidecar secret
+    // OR LAN exposure with valid API token (when auth is enabled).
+    if path.starts_with("/link/v1/") {
+        if !serve_on_lan {
+            return openai_error(
+                StatusCode::FORBIDDEN,
+                "Internal BibuLM Link endpoint requires verified Tailnet peer or LAN access.",
+            );
+        }
+        if !require_auth {
+            return next.run(req).await;
+        }
+        return match extract_api_token(req.headers()) {
+            Some(tok) if ctx.db.validate_api_token(tok).unwrap_or(false) => next.run(req).await,
+            _ => openai_error(
+                StatusCode::UNAUTHORIZED,
+                "Missing or invalid API key for direct BibuLM-server access.",
+            ),
+        };
+    }
+
     // Blocks DNS rebinding: a web page whose domain resolves to 127.0.0.1 still sends its own Host.
     if !serve_on_lan && !is_loopback_host(req.headers()) {
         return openai_error(
@@ -341,20 +373,7 @@ async fn auth_middleware(
     if !require_auth {
         return next.run(req).await;
     }
-    let bearer_token = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .map(str::trim);
-    let x_api_key = req
-        .headers()
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    let token = bearer_token.or(x_api_key);
-
-    match token {
+    match extract_api_token(req.headers()) {
         Some(tok) if ctx.db.validate_api_token(tok).unwrap_or(false) => next.run(req).await,
         _ if path.starts_with("/v1/messages") => anthropic_error(
             StatusCode::UNAUTHORIZED,
@@ -395,7 +414,7 @@ async fn list_models_handler(
     State(ctx): State<Arc<GatewayContext>>,
     headers: HeaderMap,
 ) -> Response {
-    let is_link_inbound = is_verified_link_request(&ctx, &headers);
+    let is_link_inbound = is_inbound_peer_request(&ctx, &headers);
     let loaded = ctx.supervisor.list_loaded().await;
     let settings = ctx.settings.read().await.clone();
     let now = Utc::now().timestamp();
@@ -1147,7 +1166,7 @@ async fn openai_proxy_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let is_link = is_verified_link_request(&ctx, &headers);
+    let is_link = is_inbound_peer_request(&ctx, &headers);
     proxy_openai_post((*ctx).clone(), path.as_str(), body, is_link).await
 }
 
@@ -1156,7 +1175,7 @@ async fn anthropic_messages_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let is_link = is_verified_link_request(&ctx, &headers);
+    let is_link = is_inbound_peer_request(&ctx, &headers);
     handle_anthropic_messages((*ctx).clone(), body, is_link).await
 }
 
@@ -1654,5 +1673,66 @@ mod tests {
         )
         .await;
         assert_eq!(bad_name.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn link_endpoints_support_direct_lan_with_api_key_or_no_auth() {
+        let db = Database::open_in_memory().unwrap();
+        let token = db.create_api_token("direct-test").unwrap();
+
+        let mut settings = AppSettings {
+            models_dirs: vec![],
+            auto_discover_external_models: false,
+            ..Default::default()
+        };
+        settings.server.serve_on_lan = true;
+        settings.server.require_auth = true;
+        settings.link.device_name = Some("DirectBox".to_string());
+        settings.link.allow_remote_manage = true;
+
+        let supervisor = Arc::new(ModelSupervisor::new());
+        let ctx = GatewayContext::new(db, supervisor, Arc::new(RwLock::new(settings)))
+            .with_headless(true);
+        let mut app = build_router(ctx.clone());
+
+        // Missing token on LAN -> 401
+        let unauth = send_req(
+            &mut app,
+            Request::builder().uri("/link/v1/info").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid Bearer token -> 200 on both info and runtimes
+        let ok_info = send_req(
+            &mut app,
+            Request::builder()
+                .uri("/link/v1/info")
+                .header(header::AUTHORIZATION, format!("Bearer {}", token.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(ok_info.status(), StatusCode::OK);
+
+        let ok_rt = send_req(
+            &mut app,
+            Request::builder()
+                .uri("/link/v1/runtimes")
+                .header(header::AUTHORIZATION, format!("Bearer {}", token.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(ok_rt.status(), StatusCode::OK);
+
+        // With require_auth = false on LAN -> 200 without token
+        ctx.settings.write().await.server.require_auth = false;
+        let open_info = send_req(
+            &mut app,
+            Request::builder().uri("/link/v1/info").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(open_info.status(), StatusCode::OK);
     }
 }

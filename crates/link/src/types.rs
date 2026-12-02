@@ -137,6 +137,10 @@ pub struct RemotePeer {
     pub loaded_models: Vec<RemoteModelSummary>,
     #[serde(default)]
     pub available_models: Vec<RemoteModelSummary>,
+    #[serde(default)]
+    pub direct_url: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

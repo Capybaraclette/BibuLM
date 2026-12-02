@@ -1,18 +1,18 @@
 use crate::types::{
-    LinkConnectionState, LinkStatus, RemoteActionResponse, RemoteDeleteModelRequest,
-    RemoteDownloadActionRequest, RemoteInstallRuntimeRequest, RemoteInstallRuntimeResponse,
-    RemoteLoadRequest, RemoteLoadResponse, RemoteModelDownloadRequest, RemoteModelInspectRequest,
-    RemoteModelInspectResponse, RemotePeer, RemoteRuntimesResponse, RemoteSetActiveRuntimeRequest,
-    RemoteUninstallRuntimeRequest,
+    LinkConnectionState, LinkStatus, RemoteActionResponse,
+    RemoteDeleteModelRequest, RemoteDownloadActionRequest, RemoteInstallRuntimeRequest,
+    RemoteInstallRuntimeResponse, RemoteLoadRequest, RemoteLoadResponse, RemoteModelDownloadRequest,
+    RemoteModelInspectRequest, RemoteModelInspectResponse, RemotePeer, RemoteRuntimesResponse,
+    RemoteSetActiveRuntimeRequest, RemoteUninstallRuntimeRequest,
 };
-use bibulm_core::{LinkConfig, LoadConfig, default_data_dir};
+use bibulm_core::{DirectServerEntry, LinkConfig, LoadConfig, default_data_dir};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -21,6 +21,75 @@ use uuid::Uuid;
 
 /// Shared secret header authenticating requests between BibuLM and `bibulm-linkd`.
 pub const LINK_SECRET_HEADER: &str = "X-Link-Secret";
+
+/// Marker header identifying requests forwarded by a direct-URL peer client.
+pub const DIRECT_PEER_HEADER: &str = "X-BibuLM-Direct-Peer";
+
+/// Normalizes and validates a user-entered direct BibuLM-server URL (`192.168.1.50:7429` or `https://...`).
+pub fn normalize_direct_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Server URL cannot be empty.".to_string());
+    }
+    let with_scheme = if trimmed.to_ascii_lowercase().starts_with("http://")
+        || trimmed.to_ascii_lowercase().starts_with("https://")
+    {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = reqwest::Url::parse(&with_scheme)
+        .map_err(|e| format!("Invalid server URL '{trimmed}': {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("Unsupported URL scheme '{other}' (expected http or https).")),
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err("Server URL must include a hostname or IP address.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Server URL must not contain embedded credentials.".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Server URL must not contain a query string or fragment.".to_string());
+    }
+    let path = parsed.path().trim_end_matches('/');
+    if !path.is_empty() {
+        return Err("Server URL should point to the server root (host:port), without a path.".to_string());
+    }
+    let mut out = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap());
+    if let Some(port) = parsed.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    Ok(out)
+}
+
+/// Rate-limits repeated `To start this tsnet server` stderr lines from `bibulm-linkd`.
+struct LogThrottle {
+    interval: Duration,
+    last_auth_log: Option<Instant>,
+}
+
+impl LogThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_auth_log: None,
+        }
+    }
+
+    fn should_log(&mut self, line: &str, now: Instant) -> bool {
+        if line.contains("To start this tsnet server") {
+            if let Some(prev) = self.last_auth_log
+                && now.saturating_duration_since(prev) < self.interval
+            {
+                return false;
+            }
+            self.last_auth_log = Some(now);
+        }
+        true
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct SidecarHandshake {
@@ -63,7 +132,7 @@ struct SidecarHandle {
 }
 
 /// Supervises the `bibulm-linkd` (`tsnet`) sidecar, manages Tailscale login/logout,
-/// caches discovered BibuLM peers, and proxies requests over the encrypted mesh.
+/// caches discovered BibuLM peers (both Tailscale and direct-URL servers), and proxies requests.
 pub struct LinkManager {
     secret: String,
     state_dir: PathBuf,
@@ -72,6 +141,10 @@ pub struct LinkManager {
     active_bridge_port: Arc<RwLock<Option<u16>>>,
     status: Arc<RwLock<LinkStatus>>,
     peers: Arc<RwLock<Vec<RemotePeer>>>,
+    tailscale_peers: Arc<RwLock<Vec<RemotePeer>>>,
+    direct_peers: Arc<RwLock<Vec<RemotePeer>>>,
+    direct_servers: Arc<RwLock<Vec<DirectServerEntry>>>,
+    direct_poller_abort: Mutex<Option<tokio::task::AbortHandle>>,
     status_tx: broadcast::Sender<LinkStatus>,
     peers_tx: broadcast::Sender<Vec<RemotePeer>>,
 }
@@ -108,6 +181,10 @@ impl LinkManager {
             active_bridge_port: Arc::new(RwLock::new(None)),
             status: Arc::new(RwLock::new(initial_status)),
             peers: Arc::new(RwLock::new(Vec::new())),
+            tailscale_peers: Arc::new(RwLock::new(Vec::new())),
+            direct_peers: Arc::new(RwLock::new(Vec::new())),
+            direct_servers: Arc::new(RwLock::new(initial_cfg.direct_servers.clone())),
+            direct_poller_abort: Mutex::new(None),
             status_tx,
             peers_tx,
         }
@@ -228,9 +305,10 @@ impl LinkManager {
         if let Some(err_stream) = stderr {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err_stream).lines();
+                let mut throttle = LogThrottle::new(Duration::from_secs(300));
                 while let Ok(Some(line)) = lines.next_line().await {
                     let trimmed = line.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty() && throttle.should_log(trimmed, Instant::now()) {
                         info!(target: "bibulm_linkd", "{trimmed}");
                     }
                 }
@@ -282,6 +360,8 @@ impl LinkManager {
         let poll_secret = self.secret.clone();
         let poll_status = self.status.clone();
         let poll_peers = self.peers.clone();
+        let poll_ts_peers = self.tailscale_peers.clone();
+        let poll_direct_peers = self.direct_peers.clone();
         let poll_status_tx = self.status_tx.clone();
         let poll_peers_tx = self.peers_tx.clone();
         let poll_sidecar_path = sidecar_path_str.clone();
@@ -328,18 +408,14 @@ impl LinkManager {
                     let next_peers_res =
                         fetch_bridge_peers(&poll_client, bridge_port, &poll_secret).await;
                     if let Ok(next_peers) = next_peers_res {
-                        let changed = {
-                            let mut cur = poll_peers.write().await;
-                            if *cur != next_peers {
-                                *cur = next_peers.clone();
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if changed {
-                            let _ = poll_peers_tx.send(next_peers);
-                        }
+                        *poll_ts_peers.write().await = next_peers;
+                        merge_and_broadcast_peers(
+                            &poll_ts_peers,
+                            &poll_direct_peers,
+                            &poll_peers,
+                            &poll_peers_tx,
+                        )
+                        .await;
                     }
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 } else {
@@ -424,9 +500,9 @@ impl LinkManager {
             sidecar,
         );
         *self.status.write().await = next.clone();
-        *self.peers.write().await = Vec::new();
+        *self.tailscale_peers.write().await = Vec::new();
         let _ = self.status_tx.send(next.clone());
-        let _ = self.peers_tx.send(Vec::new());
+        self.rebuild_merged_peers().await;
         next
     }
 
@@ -456,34 +532,154 @@ impl LinkManager {
         Ok(st)
     }
 
-    /// Forces an immediate discovery scan across all online Tailnet peers.
-    pub async fn refresh_peers(&self) -> Result<Vec<RemotePeer>, String> {
-        let bridge_port = self
-            .bridge_port()
-            .await
-            .ok_or_else(|| "BibuLM Link is not connected.".to_string())?;
-
-        let url = format!("http://127.0.0.1:{bridge_port}/bridge/peers/refresh");
-        let resp = self
-            .http_client
-            .post(url)
-            .header(LINK_SECRET_HEADER, &self.secret)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|e| format!("Failed to refresh Link peers: {e}"))?;
-
-        if !resp.status().is_success() {
-            return Err(format!("Peer refresh returned HTTP {}", resp.status()));
+    /// Replaces the active list of direct-URL BibuLM-server entries, immediately probes them,
+    /// and manages the 5 s background refresh poller.
+    pub async fn set_direct_servers(&self, entries: Vec<DirectServerEntry>) {
+        if let Some(prev) = self.direct_poller_abort.lock().await.take() {
+            prev.abort();
         }
-        let list: Vec<RemotePeer> = resp
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse peer list: {e}"))?;
+        *self.direct_servers.write().await = entries.clone();
 
-        *self.peers.write().await = list.clone();
-        let _ = self.peers_tx.send(list.clone());
-        Ok(list)
+        if entries.is_empty() {
+            *self.direct_peers.write().await = Vec::new();
+            self.rebuild_merged_peers().await;
+            return;
+        }
+
+        let probed = probe_all_direct_servers(&self.http_client, &entries).await;
+        *self.direct_peers.write().await = probed;
+        self.rebuild_merged_peers().await;
+
+        let poll_client = self.http_client.clone();
+        let poll_entries = self.direct_servers.clone();
+        let poll_ts_peers = self.tailscale_peers.clone();
+        let poll_direct_peers = self.direct_peers.clone();
+        let poll_peers = self.peers.clone();
+        let poll_peers_tx = self.peers_tx.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let snapshot = poll_entries.read().await.clone();
+                if snapshot.is_empty() {
+                    break;
+                }
+                let next_direct = probe_all_direct_servers(&poll_client, &snapshot).await;
+                *poll_direct_peers.write().await = next_direct;
+                merge_and_broadcast_peers(
+                    &poll_ts_peers,
+                    &poll_direct_peers,
+                    &poll_peers,
+                    &poll_peers_tx,
+                )
+                .await;
+            }
+        });
+        *self.direct_poller_abort.lock().await = Some(task.abort_handle());
+    }
+
+    /// Probes a single direct-URL BibuLM-server candidate and returns its `RemotePeer` info or an error.
+    pub async fn test_direct_server(
+        &self,
+        raw_url: &str,
+        name: Option<String>,
+        api_key: Option<String>,
+    ) -> Result<RemotePeer, String> {
+        let norm_url = normalize_direct_url(raw_url)?;
+        let entry = DirectServerEntry {
+            id: "probe".to_string(),
+            url: norm_url,
+            name,
+            api_key,
+        };
+        let peer = probe_direct_server(&self.http_client, &entry).await;
+        if peer.online {
+            Ok(peer)
+        } else {
+            Err(peer
+                .last_error
+                .unwrap_or_else(|| "Unable to reach BibuLM-server.".to_string()))
+        }
+    }
+
+    async fn rebuild_merged_peers(&self) {
+        merge_and_broadcast_peers(
+            &self.tailscale_peers,
+            &self.direct_peers,
+            &self.peers,
+            &self.peers_tx,
+        )
+        .await;
+    }
+
+    /// Forces an immediate discovery scan across all configured direct servers and Tailnet peers.
+    pub async fn refresh_peers(&self) -> Result<Vec<RemotePeer>, String> {
+        let direct_entries = self.direct_servers.read().await.clone();
+        if !direct_entries.is_empty() {
+            let probed = probe_all_direct_servers(&self.http_client, &direct_entries).await;
+            *self.direct_peers.write().await = probed;
+        } else {
+            *self.direct_peers.write().await = Vec::new();
+        }
+
+        if let Some(bridge_port) = self.bridge_port().await {
+            let url = format!("http://127.0.0.1:{bridge_port}/bridge/peers/refresh");
+            let resp = self
+                .http_client
+                .post(url)
+                .header(LINK_SECRET_HEADER, &self.secret)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .map_err(|e| format!("Failed to refresh Link peers: {e}"))?;
+
+            if !resp.status().is_success() {
+                return Err(format!("Peer refresh returned HTTP {}", resp.status()));
+            }
+            let list: Vec<RemotePeer> = resp
+                .json()
+                .await
+                .map_err(|e| format!("Failed to parse peer list: {e}"))?;
+            *self.tailscale_peers.write().await = list;
+        } else if direct_entries.is_empty() {
+            return Err("BibuLM Link is not connected.".to_string());
+        }
+
+        self.rebuild_merged_peers().await;
+        Ok(self.peers.read().await.clone())
+    }
+
+    /// Returns `(endpoint_url, headers)` for calling a remote peer over either direct URL or `tsnet.Dial`.
+    pub async fn peer_endpoint(
+        &self,
+        peer: &RemotePeer,
+        remote_path: &str,
+    ) -> Result<(String, Vec<(String, String)>), String> {
+        let clean_path = remote_path.trim_start_matches('/');
+        if let Some(base) = peer.direct_url.as_deref() {
+            let url = format!("{}/{clean_path}", base.trim_end_matches('/'));
+            let mut headers = vec![(DIRECT_PEER_HEADER.to_string(), "1".to_string())];
+            if let Some(key) = self.direct_api_key_for_peer(peer).await {
+                headers.push(("Authorization".to_string(), format!("Bearer {key}")));
+            }
+            return Ok((url, headers));
+        }
+        let (url, secret) = self.proxy_endpoint(&peer.tailscale_ip, remote_path).await?;
+        Ok((url, vec![(LINK_SECRET_HEADER.to_string(), secret)]))
+    }
+
+    async fn direct_api_key_for_peer(&self, peer: &RemotePeer) -> Option<String> {
+        let entries = self.direct_servers.read().await;
+        let id_without_prefix = peer.node_id.strip_prefix("direct:");
+        entries
+            .iter()
+            .find(|e| {
+                id_without_prefix == Some(e.id.as_str())
+                    || peer.direct_url.as_deref() == Some(e.url.as_str())
+            })
+            .and_then(|e| e.api_key.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
     }
 
     /// Returns `(bridge_proxy_url, secret)` for calling a remote peer endpoint through `tsnet.Dial`.
@@ -503,8 +699,45 @@ impl LinkManager {
         Ok((url, self.secret.clone()))
     }
 
-    /// Sends a JSON POST request to a remote peer through the `tsnet` bridge, returning the
+    /// Sends a JSON POST request to a remote peer (direct URL or `tsnet` bridge), returning the
     /// streaming `reqwest::Response` directly (suitable for SSE pass-through).
+    pub async fn proxy_post_json_peer(
+        &self,
+        peer: &RemotePeer,
+        remote_path: &str,
+        payload: &serde_json::Value,
+    ) -> Result<reqwest::Response, String> {
+        let (url, headers) = self.peer_endpoint(peer, remote_path).await?;
+        let mut req = self
+            .http_client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        req.json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("Link proxy error: {e}"))
+    }
+
+    /// Sends a GET request to a remote peer (direct URL or `tsnet` bridge).
+    pub async fn proxy_get_peer(
+        &self,
+        peer: &RemotePeer,
+        remote_path: &str,
+    ) -> Result<reqwest::Response, String> {
+        let (url, headers) = self.peer_endpoint(peer, remote_path).await?;
+        let mut req = self.http_client.get(url);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        req.send()
+            .await
+            .map_err(|e| format!("Link proxy error: {e}"))
+    }
+
+    /// Sends a JSON POST request to a remote Tailnet peer through the `tsnet` bridge.
     pub async fn proxy_post_json(
         &self,
         peer_ip: &str,
@@ -522,7 +755,7 @@ impl LinkManager {
             .map_err(|e| format!("Link proxy error: {e}"))
     }
 
-    /// Sends a GET request to a remote peer through the `tsnet` bridge.
+    /// Sends a GET request to a remote Tailnet peer through the `tsnet` bridge.
     pub async fn proxy_get(
         &self,
         peer_ip: &str,
@@ -537,40 +770,60 @@ impl LinkManager {
             .map_err(|e| format!("Link proxy error: {e}"))
     }
 
-    /// Fires a non-blocking notification to all online Tailnet peers so they immediately
-    /// refresh their cached model state (e.g., right after loading or unloading a local model).
+    /// Fires a non-blocking notification to all online peers (Tailnet and direct URL) so they
+    /// immediately refresh their cached model state.
     pub fn notify_peers_state_changed(&self) {
         let client = self.http_client.clone();
         let secret = self.secret.clone();
         let peers_arc = self.peers.clone();
+        let direct_entries_arc = self.direct_servers.clone();
         let port_arc = self.active_bridge_port.clone();
         tokio::spawn(async move {
-            let Some(bridge_port) = *port_arc.read().await else {
-                return;
-            };
-            let peer_ips: Vec<String> = {
+            let bridge_port_opt = *port_arc.read().await;
+            let online_peers: Vec<RemotePeer> = {
                 let peers = peers_arc.read().await;
-                peers
-                    .iter()
-                    .filter(|p| p.online)
-                    .map(|p| p.tailscale_ip.clone())
-                    .collect()
+                peers.iter().filter(|p| p.online).cloned().collect()
             };
-            for peer_ip in peer_ips {
+            let direct_entries = direct_entries_arc.read().await.clone();
+            for peer in online_peers {
                 let c = client.clone();
-                let s = secret.clone();
-                tokio::spawn(async move {
-                    let url = format!(
-                        "http://127.0.0.1:{bridge_port}/bridge/proxy/{peer_ip}/link/v1/notify"
-                    );
-                    let _ = c
-                        .post(url)
-                        .header(LINK_SECRET_HEADER, s)
-                        .timeout(Duration::from_secs(2))
-                        .json(&json!({}))
-                        .send()
-                        .await;
-                });
+                if let Some(base) = peer.direct_url.clone() {
+                    let api_key = direct_entries
+                        .iter()
+                        .find(|e| {
+                            peer.node_id.strip_prefix("direct:") == Some(e.id.as_str())
+                                || e.url == base
+                        })
+                        .and_then(|e| e.api_key.clone())
+                        .map(|k| k.trim().to_string())
+                        .filter(|k| !k.is_empty());
+                    tokio::spawn(async move {
+                        let url = format!("{}/link/v1/notify", base.trim_end_matches('/'));
+                        let mut req = c
+                            .post(url)
+                            .header(DIRECT_PEER_HEADER, "1")
+                            .timeout(Duration::from_secs(2));
+                        if let Some(key) = api_key {
+                            req = req.header("Authorization", format!("Bearer {key}"));
+                        }
+                        let _ = req.json(&json!({})).send().await;
+                    });
+                } else if let Some(bridge_port) = bridge_port_opt {
+                    let s = secret.clone();
+                    let peer_ip = peer.tailscale_ip.clone();
+                    tokio::spawn(async move {
+                        let url = format!(
+                            "http://127.0.0.1:{bridge_port}/bridge/proxy/{peer_ip}/link/v1/notify"
+                        );
+                        let _ = c
+                            .post(url)
+                            .header(LINK_SECRET_HEADER, s)
+                            .timeout(Duration::from_secs(2))
+                            .json(&json!({}))
+                            .send()
+                            .await;
+                    });
+                }
             }
         });
     }
@@ -801,7 +1054,7 @@ impl LinkManager {
         path: &str,
         label: &str,
     ) -> Result<T, String> {
-        let resp = self.proxy_get(&peer.tailscale_ip, path).await?;
+        let resp = self.proxy_get_peer(peer, path).await?;
         decode_remote(resp, label).await
     }
 
@@ -813,7 +1066,7 @@ impl LinkManager {
         label: &str,
     ) -> Result<T, String> {
         let payload = serde_json::to_value(body).map_err(|e| e.to_string())?;
-        let resp = self.proxy_post_json(&peer.tailscale_ip, path, &payload).await?;
+        let resp = self.proxy_post_json_peer(peer, path, &payload).await?;
         decode_remote(resp, label).await
     }
 
@@ -821,10 +1074,11 @@ impl LinkManager {
         let q = peer_id_or_slug.trim().to_ascii_lowercase();
         let peers = self.peers.read().await;
         peers.iter().find(|p| {
-            p.node_id.eq_ignore_ascii_case(&q)
-                || p.slug.eq_ignore_ascii_case(&q)
-                || p.device_name.eq_ignore_ascii_case(&q)
-                || p.tailscale_ip == q
+            p.online
+                && (p.node_id.eq_ignore_ascii_case(&q)
+                    || p.slug.eq_ignore_ascii_case(&q)
+                    || p.device_name.eq_ignore_ascii_case(&q)
+                    || p.tailscale_ip == q)
         }).cloned()
     }
 
@@ -870,7 +1124,11 @@ pub fn resolve_remote_in_slice(peers: &[RemotePeer], query: &str) -> Option<(Rem
         .filter(|p| p.online && p.expose_local_models)
         .collect();
     candidates.sort_by_key(|p| {
-        let is_direct = if p.connection_type == "direct" { 0u8 } else { 1u8 };
+        let is_direct = if p.connection_type == "direct" || p.connection_type == "direct_url" {
+            0u8
+        } else {
+            1u8
+        };
         let rtt = p.latency_ms.unwrap_or(u64::MAX);
         (is_direct, rtt)
     });
@@ -962,6 +1220,200 @@ async fn fetch_bridge_peers(
         return Err(format!("HTTP {}", resp.status()));
     }
     resp.json::<Vec<RemotePeer>>().await.map_err(|e| e.to_string())
+}
+
+async fn merge_and_broadcast_peers(
+    ts_peers: &RwLock<Vec<RemotePeer>>,
+    direct_peers: &RwLock<Vec<RemotePeer>>,
+    merged: &RwLock<Vec<RemotePeer>>,
+    tx: &broadcast::Sender<Vec<RemotePeer>>,
+) {
+    let mut combined = ts_peers.read().await.clone();
+    combined.extend(direct_peers.read().await.iter().cloned());
+    combined.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.node_id.cmp(&b.node_id)));
+    let changed = {
+        let mut cur = merged.write().await;
+        if *cur != combined {
+            *cur = combined.clone();
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        let _ = tx.send(combined);
+    }
+}
+
+async fn probe_all_direct_servers(
+    client: &reqwest::Client,
+    entries: &[DirectServerEntry],
+) -> Vec<RemotePeer> {
+    let mut set = tokio::task::JoinSet::new();
+    for entry in entries.iter().cloned() {
+        let c = client.clone();
+        set.spawn(async move { probe_direct_server(&c, &entry).await });
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    while let Some(res) = set.join_next().await {
+        if let Ok(peer) = res {
+            out.push(peer);
+        }
+    }
+    out.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.node_id.cmp(&b.node_id)));
+    out
+}
+
+async fn probe_direct_server(
+    client: &reqwest::Client,
+    entry: &DirectServerEntry,
+) -> RemotePeer {
+    let base = entry.url.trim_end_matches('/');
+    let host_port = reqwest::Url::parse(base)
+        .ok()
+        .map(|u| match u.port() {
+            Some(p) => format!("{}:{}", u.host_str().unwrap_or(base), p),
+            None => u.host_str().unwrap_or(base).to_string(),
+        })
+        .unwrap_or_else(|| base.to_string());
+    let fallback_name = entry
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&host_port)
+        .to_string();
+
+    let info_url = format!("{base}/link/v1/info");
+    let mut req = client
+        .get(&info_url)
+        .header(DIRECT_PEER_HEADER, "1")
+        .timeout(Duration::from_secs(4));
+    if let Some(key) = entry.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {key}"));
+    }
+
+    let started = Instant::now();
+    let offline = |err_msg: String| RemotePeer {
+        node_id: format!("direct:{}", entry.id),
+        slug: sanitize_peer_slug(&fallback_name),
+        hostname: host_port.clone(),
+        device_name: fallback_name.clone(),
+        tailscale_ip: host_port.clone(),
+        magic_dns: String::new(),
+        os: String::new(),
+        online: false,
+        connection_type: "direct_url".to_string(),
+        relay: None,
+        latency_ms: None,
+        app_version: String::new(),
+        expose_local_models: false,
+        allow_remote_load: false,
+        allow_remote_manage: false,
+        is_headless: true,
+        platform: String::new(),
+        runtimes_count: 0,
+        active_runtime_tag: None,
+        active_downloads_count: 0,
+        gpu_summary: String::new(),
+        vram_used_mib: 0.0,
+        vram_total_mib: 0.0,
+        ram_used_mib: 0.0,
+        ram_total_mib: 0.0,
+        loaded_models: Vec::new(),
+        available_models: Vec::new(),
+        direct_url: Some(base.to_string()),
+        last_error: Some(err_msg),
+    };
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return offline(format!("Unreachable: {e}")),
+    };
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return offline("Authentication failed (401): check the API key.".to_string());
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return offline("Access denied (403): ensure BibuLM-server was started with --lan.".to_string());
+    }
+    if !status.is_success() {
+        return offline(format!("Unexpected HTTP status {status}"));
+    }
+
+    let info: crate::types::PeerInfoPayload = match resp.json().await {
+        Ok(p) => p,
+        Err(e) => return offline(format!("Invalid BibuLM-server response: {e}")),
+    };
+    let rtt_ms = started.elapsed().as_millis() as u64;
+    let display_name = entry
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let d = info.device_name.trim();
+            (!d.is_empty()).then_some(d)
+        })
+        .unwrap_or(&host_port)
+        .to_string();
+
+    RemotePeer {
+        node_id: format!("direct:{}", entry.id),
+        slug: sanitize_peer_slug(&display_name),
+        hostname: host_port.clone(),
+        device_name: display_name,
+        tailscale_ip: host_port,
+        magic_dns: String::new(),
+        os: info
+            .platform
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .to_string(),
+        online: true,
+        connection_type: "direct_url".to_string(),
+        relay: None,
+        latency_ms: Some(rtt_ms),
+        app_version: info.app_version,
+        expose_local_models: info.expose_local_models,
+        allow_remote_load: info.allow_remote_load,
+        allow_remote_manage: info.allow_remote_manage,
+        is_headless: info.is_headless,
+        platform: info.platform,
+        runtimes_count: info.runtimes_count,
+        active_runtime_tag: info.active_runtime_tag,
+        active_downloads_count: info.active_downloads_count,
+        gpu_summary: info.gpu_summary,
+        vram_used_mib: info.vram_used_mib,
+        vram_total_mib: info.vram_total_mib,
+        ram_used_mib: info.ram_used_mib,
+        ram_total_mib: info.ram_total_mib,
+        loaded_models: info.loaded_models,
+        available_models: info.available_models,
+        direct_url: Some(base.to_string()),
+        last_error: None,
+    }
+}
+
+fn sanitize_peer_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "direct-server".to_string()
+    } else {
+        trimmed
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1221,6 +1673,8 @@ mod tests {
                     placement_status: None,
                 })
                 .collect(),
+            direct_url: None,
+            last_error: None,
         }
     }
 
@@ -1265,5 +1719,46 @@ mod tests {
         let mgr = LinkManager::new(&LinkConfig::default());
         assert!(mgr.verify_secret(&mgr.secret));
         assert!(!mgr.verify_secret("wrong-secret"));
+    }
+
+    #[test]
+    fn log_throttle_limits_auth_url_prompts() {
+        let mut t = LogThrottle::new(Duration::from_secs(300));
+        let start = Instant::now();
+        let auth_line = "To start this tsnet server, restart with TS_AUTHKEY set, or go to: https://login.tailscale.com/a/abc";
+        assert!(t.should_log(auth_line, start));
+        assert!(!t.should_log(auth_line, start + Duration::from_secs(10)));
+        assert!(t.should_log("normal diagnostic line", start + Duration::from_secs(10)));
+        assert!(t.should_log(auth_line, start + Duration::from_secs(301)));
+    }
+
+    #[test]
+    fn normalize_direct_url_handles_schemes_ports_and_rejects_invalid() {
+        assert_eq!(
+            normalize_direct_url("192.168.1.50:7429").unwrap(),
+            "http://192.168.1.50:7429"
+        );
+        assert_eq!(
+            normalize_direct_url("https://gpu.tail123.ts.net:7429/").unwrap(),
+            "https://gpu.tail123.ts.net:7429"
+        );
+        assert!(normalize_direct_url("").is_err());
+        assert!(normalize_direct_url("ftp://192.168.1.50:7429").is_err());
+        assert!(normalize_direct_url("http://user:pass@192.168.1.50:7429").is_err());
+        assert!(normalize_direct_url("http://192.168.1.50:7429/v1").is_err());
+    }
+
+    #[test]
+    fn direct_url_peer_is_prioritized_over_derp() {
+        let mut direct_peer = sample_peer("home-gpu", "direct_url", 3, true, true, vec!["qwen3-8b"], vec![]);
+        direct_peer.direct_url = Some("http://192.168.1.50:7429".to_string());
+        let peers = vec![
+            sample_peer("relay-box", "derp", 40, true, true, vec!["qwen3-8b"], vec![]),
+            direct_peer,
+        ];
+        let (peer, model) = resolve_remote_in_slice(&peers, "qwen3-8b").unwrap();
+        assert_eq!(peer.slug, "home-gpu");
+        assert_eq!(peer.direct_url.as_deref(), Some("http://192.168.1.50:7429"));
+        assert_eq!(model, "qwen3-8b");
     }
 }

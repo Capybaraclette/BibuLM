@@ -1,24 +1,25 @@
-# Headless BibuLM server. Usage:
-#   TS_AUTHKEY=tskey-auth-... docker compose up -d --build
-# Without TS_AUTHKEY, run `docker compose logs -f` and open the Tailscale login URL it prints.
-# Then open BibuLM Desktop > Link: the server appears as a peer you can manage remotely.
+# BibuLM-server via Docker Compose. Usage:
+#   docker compose up -d
+# Optional environment variables (set in .env or shell as needed):
+#   TS_AUTHKEY=tskey-auth-...   (unattended Tailscale login; omit to print a login URL in logs)
+#   BIBULM_NO_LINK=1            (disable embedded Tailscale when using direct LAN / host Tailscale)
+#   BIBULM_API_KEY=rs-...       (pre-set API key for direct connections on port 7429)
+#   BIBULM_NO_AUTH=1            (disable API key auth on trusted LAN/tailnet)
+#   BIBULM_PORT=7429            (override server port)
+#   HF_TOKEN=... / GITHUB_TOKEN=...
 
 services:
   bibulm-server:
-    build: .
-    image: bibulm-server:latest
+    image: capybaraclette/bibulm:latest
     container_name: bibulm-server
     restart: unless-stopped
     ports:
-      - "1234:1234"
+      - "7429:7429"
     volumes:
       - bibulm_data:/data
     environment:
       BIBULM_DEVICE_NAME: ${BIBULM_DEVICE_NAME:-bibulm-docker}
       BIBULM_ACCESS_POLICY: ${BIBULM_ACCESS_POLICY:-self_only}
-      TS_AUTHKEY: ${TS_AUTHKEY:-}
-      HF_TOKEN: ${HF_TOKEN:-}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     # --- NVIDIA GPU (requires nvidia-container-toolkit on the host) ---
     # deploy:
     #   resources:

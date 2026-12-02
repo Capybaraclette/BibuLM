@@ -1,12 +1,13 @@
 use crate::state::AppState;
-use bibulm_core::LoadConfig;
+use bibulm_core::{DirectServerEntry, LoadConfig};
 use bibulm_link::{
     LinkStatus, RemoteActionResponse, RemoteInstallRuntimeResponse, RemoteLoadResponse,
-    RemoteModelInspectResponse, RemotePeer, RemoteRuntimesResponse,
+    RemoteModelInspectResponse, RemotePeer, RemoteRuntimesResponse, normalize_direct_url,
 };
 use bibulm_models::{DownloadJobState, HfDownloadFile};
 use bibulm_runtime::{LlamaRelease, RuntimeBackendVariant, ServerLogEntry};
 use tauri::{AppHandle, Emitter, State};
+use uuid::Uuid;
 
 #[tauri::command]
 pub async fn get_link_status(state: State<'_, AppState>) -> Result<LinkStatus, String> {
@@ -50,8 +51,9 @@ pub async fn link_disconnect(
         s.link.clone()
     };
     let status = state.link.disconnect(&link_cfg).await;
+    let peers = state.link.peers().await;
     let _ = app.emit("link-status-changed", &status);
-    let _ = app.emit("link-peers-changed", Vec::<RemotePeer>::new());
+    let _ = app.emit("link-peers-changed", &peers);
     Ok(status)
 }
 
@@ -67,9 +69,95 @@ pub async fn link_logout(
         s.link.clone()
     };
     let status = state.link.logout(&link_cfg).await?;
+    let peers = state.link.peers().await;
     let _ = app.emit("link-status-changed", &status);
-    let _ = app.emit("link-peers-changed", Vec::<RemotePeer>::new());
+    let _ = app.emit("link-peers-changed", &peers);
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn add_direct_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    name: Option<String>,
+    api_key: Option<String>,
+) -> Result<RemotePeer, String> {
+    let norm_url = normalize_direct_url(&url)?;
+    let clean_name = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let clean_key = api_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    {
+        let s = state.settings.read().await;
+        if s.link
+            .direct_servers
+            .iter()
+            .any(|e| e.url.eq_ignore_ascii_case(&norm_url))
+        {
+            return Err(format!("Server '{norm_url}' is already configured."));
+        }
+    }
+
+    let _probed = state
+        .link
+        .test_direct_server(&norm_url, clean_name.clone(), clean_key.clone())
+        .await?;
+
+    let gw_status = state.gateway.status().await;
+    if !gw_status.running
+        && let Ok(started) = state.gateway.start().await
+    {
+        let _ = app.emit("server-status-changed", &started);
+    }
+
+    let entry = DirectServerEntry {
+        id: Uuid::new_v4().to_string(),
+        url: norm_url.clone(),
+        name: clean_name,
+        api_key: clean_key,
+    };
+    let entry_node_id = format!("direct:{}", entry.id);
+
+    let entries = {
+        let mut s = state.settings.write().await;
+        s.link.direct_servers.push(entry);
+        state.db.save_settings(&s).map_err(|e| e.to_string())?;
+        s.link.direct_servers.clone()
+    };
+
+    state.link.set_direct_servers(entries).await;
+    let peers = state.link.peers().await;
+    let _ = app.emit("link-peers-changed", &peers);
+
+    peers
+        .into_iter()
+        .find(|p| p.node_id == entry_node_id || p.direct_url.as_deref() == Some(norm_url.as_str()))
+        .ok_or_else(|| "Direct server added but could not be found in peer list.".to_string())
+}
+
+#[tauri::command]
+pub async fn remove_direct_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<RemotePeer>, String> {
+    let target_id = id.strip_prefix("direct:").unwrap_or(&id).to_string();
+    let entries = {
+        let mut s = state.settings.write().await;
+        let before = s.link.direct_servers.len();
+        s.link.direct_servers.retain(|e| e.id != target_id);
+        if s.link.direct_servers.len() != before {
+            state.db.save_settings(&s).map_err(|e| e.to_string())?;
+        }
+        s.link.direct_servers.clone()
+    };
+
+    state.link.set_direct_servers(entries).await;
+    let peers = state.link.peers().await;
+    let _ = app.emit("link-peers-changed", &peers);
+    Ok(peers)
 }
 
 #[tauri::command]

@@ -7,7 +7,7 @@
 <h3 align="center">Full llama.cpp control. Native, fast, and open source.</h3>
 
 <p align="center">
-  A lightweight, native <b>Rust + WebView</b> (Tauri v2) desktop workbench and headless server for running, benchmarking, and serving local LLMs directly on upstream <code>llama.cpp</code>.
+  A lightweight, native <b>Rust + WebView</b> (Tauri v2) desktop workbench and <b>BibuLM-server</b> for running, benchmarking, and serving local LLMs directly on upstream <code>llama.cpp</code>.
   <br><b>No black-box wrappers, no telemetry, no lock-in.</b>
 </p>
 
@@ -20,7 +20,7 @@
   <a href="#quick-start"><b>Quick start</b></a> ·
   <a href="#a-closer-look">Screenshots</a> ·
   <a href="#features">Features</a> ·
-  <a href="#bibulm-link-and-headless-cli">Link &amp; CLI</a> ·
+  <a href="#bibulm-link-and-bibulm-server">Link &amp; BibuLM-server</a> ·
   <a href="https://github.com/Capybaraclette/Bibulm/releases">Releases</a> ·
   <a href="#contributing">Contributing</a>
 </p>
@@ -54,7 +54,7 @@ Serve your local and linked models on `http://127.0.0.1:1234` with OpenAI-compat
 
 ### Your devices, your own mesh
 
-Use **BibuLM Link** to connect your laptop, desktop, and headless GPU servers over your personal Tailscale or Headscale network — zero third-party relays and no system VPN installation required.
+Use **BibuLM Link** to connect your laptop, desktop, and **BibuLM-server** GPU nodes over your personal Tailscale / Headscale network — or connect directly by IP/URL over LAN or an existing Tailscale/VPN.
 
 ### Native &amp; lightweight
 
@@ -105,7 +105,7 @@ Built with Rust and Tauri v2 instead of Electron, so your memory stays free for 
 
 <p align="center">
   <img src="assets/readme/benchmark.png" alt="BibuLM Benchmark and Placement: verified VRAM vs RAM breakdown, Quick Speed Test, API Playground, llama-bench Matrix, and history." width="49%">
-  <img src="assets/readme/link.png" alt="BibuLM Link: BYO Tailscale userspace mesh to connect devices and headless GPU servers with zero manual keys." width="49%">
+  <img src="assets/readme/link.png" alt="BibuLM Link: BYO Tailscale userspace mesh and Direct URL to connect devices and BibuLM-server nodes." width="49%">
   <br>
   <sub><b>Benchmark &amp; Placement</b> inspects exact memory placement and runs <code>llama-bench</code> sweeps. <b>BibuLM Link</b> connects your devices over Tailscale.</sub>
 </p>
@@ -127,58 +127,35 @@ Built with Rust and Tauri v2 instead of Electron, so your memory stays free for 
 | **API Gateway** | Local `axum` reverse-proxy gateway on `http://127.0.0.1:1234` · OpenAI endpoints (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`) · **Anthropic `/v1/messages` &amp; `/v1/messages/count_tokens`** with `x-api-key` auth for Claude Code · exact &amp; glob Model Alias Routing + fallback · SSE streaming, CORS, LAN toggle, JIT model loading, idle TTL auto-unload, SHA-256 API keys, and rotating logs |
 | **Benchmark &amp; Telemetry** | Interactive multi-turn API Playground (Vision upload, Tools JSON + `tool_calls`, Structured JSON Schema, KV prefix cache telemetry) · multi-config `llama-bench` sweep matrix · SQLite benchmark history with CSV/JSON export · live `/metrics` &amp; `/slots` telemetry and GPU VRAM vs. RAM / WDDM spillover verification |
 | **Desktop App** | Native Rust + Tauri v2 app · automatic Windows updates with `SHA256SUMS.txt` verification · OS process cleanup (`Job Objects` / `PR_SET_PDEATHSIG`) · OS-encrypted tokens (Windows DPAPI) · system tray and keyboard shortcuts |
-| **BibuLM Link** | BYO Tailscale / Headscale mesh via an embedded `tsnet` userspace sidecar — discover your own remote GPUs, stream remote models through your local API gateway, and trigger remote loads, unloads, runtime installs, and model downloads with zero third-party relays |
-| **Headless Server CLI** | Standalone `bibulm` CLI binary and Docker image for headless GPU servers — manage runtimes and models from the terminal, serve the gateway, generate `systemd` units, and join your BibuLM Link tailnet automatically |
+| **BibuLM Link** | BYO Tailscale / Headscale mesh via an embedded `tsnet` userspace sidecar plus Direct URL connections — discover your remote GPUs, stream remote models through your local API gateway, and trigger remote loads, unloads, runtime installs, and model downloads |
+| **BibuLM-server** | Docker-ready remote GPU server (`capybaraclette/bibulm:latest`) — runs the inference gateway on port `7429`, joins your BibuLM Link tailnet or accepts direct LAN/VPN connections, and lets BibuLM Desktop manage runtimes and models remotely |
 
-## BibuLM Link and Headless CLI
+## BibuLM Link and BibuLM-server
 
-### BibuLM Link (BYO Tailscale Mesh)
+### BibuLM Link (BYO Tailscale Mesh &amp; Direct URL)
 
 Sign in with your own Tailscale (or self-hosted Headscale) account inside **Link**. BibuLM runs completely in userspace (`tsnet`) — no admin rights, no system VPN install, and no third-party relay servers. Peers authenticate cryptographically via Tailscale WhoIs (`self_only` by default), so your laptop can route `http://127.0.0.1:1234/v1` requests straight to your home GPU rig over encrypted WireGuard tunnels.
 
-### Headless Server CLI (`bibulm`)
+Already have Tailscale, WireGuard, or a local LAN between your PC and your server? Enter your **BibuLM-server** address directly in **BibuLM Desktop → Link** (e.g. `192.168.1.50:7429` or `http://100.x.x.x:7429`) to connect without running a second Tailscale layer.
 
-Run BibuLM on a headless Linux box or home GPU server and manage it locally via the CLI or remotely from BibuLM Desktop:
+### BibuLM-server (Docker Compose)
 
-```bash
-# 1. Authenticate this server on your Tailscale tailnet (or pass --authkey / TS_AUTHKEY)
-bibulm login --name gpu-box
-
-# 2. Install a llama.cpp runtime and pull a GGUF model
-bibulm runtime install
-bibulm models pull unsloth/Qwen3-8B-GGUF --quant Q4_K_M
-
-# 3. Start the OpenAI/Anthropic gateway + BibuLM Link mesh
-bibulm serve --lan --port 1234
-
-# Optional: inspect hardware/status or install a systemd service
-bibulm hardware
-bibulm status
-bibulm service systemd --name gpu-box --lan --install
-```
-
-<details>
-<summary><b>Docker Compose (headless server)</b></summary>
-<br>
+Run **BibuLM-server** on any Linux GPU server using the published Docker image (`capybaraclette/bibulm:latest`):
 
 ```yaml
 services:
   bibulm-server:
-    build: .
-    image: bibulm-server:latest
+    image: capybaraclette/bibulm:latest
     container_name: bibulm-server
     restart: unless-stopped
     ports:
-      - "1234:1234"
+      - "7429:7429"
     volumes:
       - bibulm_data:/data
     environment:
       BIBULM_DEVICE_NAME: ${BIBULM_DEVICE_NAME:-bibulm-docker}
       BIBULM_ACCESS_POLICY: ${BIBULM_ACCESS_POLICY:-self_only}
-      TS_AUTHKEY: ${TS_AUTHKEY:-}
-      HF_TOKEN: ${HF_TOKEN:-}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
-    # Uncomment for NVIDIA GPU (requires nvidia-container-toolkit):
+    # --- NVIDIA GPU (requires nvidia-container-toolkit on the host) ---
     # deploy:
     #   resources:
     #     reservations:
@@ -186,7 +163,7 @@ services:
     #         - driver: nvidia
     #           count: all
     #           capabilities: [gpu]
-    # Or uncomment for AMD / Intel GPU via Vulkan:
+    # --- AMD / Intel GPU via Vulkan ---
     # devices:
     #   - /dev/dri:/dev/dri
 
@@ -194,9 +171,21 @@ volumes:
   bibulm_data:
 ```
 
-Run `TS_AUTHKEY=tskey-auth-... docker compose up -d --build` (or omit `TS_AUTHKEY` and open the Tailscale login URL printed in `docker compose logs -f`). Your server then appears as a peer in **BibuLM Desktop → Link**.
+Start it with `docker compose up -d`. If `TS_AUTHKEY` is not set, check `docker compose logs -f` and open the Tailscale login URL printed there (or set `BIBULM_NO_LINK=1` and connect via **Direct BibuLM-server Connection** in **BibuLM Desktop → Link**).
 
-</details>
+#### Environment variables
+
+| Variable | Description |
+| --- | --- |
+| `BIBULM_DEVICE_NAME` | Display name for this **BibuLM-server** in **BibuLM Desktop → Link** (default: `bibulm-docker`). |
+| `BIBULM_ACCESS_POLICY` | Tailscale WhoIs policy: `self_only` (your Tailscale account only) or `same_tailnet` (anyone in your tailnet). |
+| `BIBULM_PORT` | HTTP API port exposed by **BibuLM-server** inside the container (default: `7429`). |
+| `TS_AUTHKEY` | Optional Tailscale auth key (`tskey-auth-...`) for unattended login. Without it, a login URL is printed in the logs. |
+| `BIBULM_NO_LINK` | Set to `1` to disable the embedded Tailscale client when using direct LAN or your host's existing Tailscale/VPN. |
+| `BIBULM_API_KEY` | Optional API key pre-registered for direct HTTP connections on port `7429` (otherwise a random token is generated on first start and printed once in the logs). |
+| `BIBULM_NO_AUTH` | Set to `1` to allow unauthenticated direct connections on your trusted LAN/tailnet. |
+| `HF_TOKEN` | Optional HuggingFace token for gated/private GGUF models and higher API rate limits. |
+| `GITHUB_TOKEN` | Optional GitHub token to avoid anonymous rate limits when fetching `llama.cpp` runtime releases. |
 
 ## Contributing
 

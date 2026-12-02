@@ -1,4 +1,4 @@
-//! `bibulm` - headless server CLI entry point.
+//! `bibulm` - BibuLM-server CLI entry point.
 
 mod args;
 mod commands;

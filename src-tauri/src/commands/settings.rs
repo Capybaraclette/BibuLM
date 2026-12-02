@@ -41,7 +41,10 @@ pub async fn save_settings(
     let _ = std::fs::create_dir_all(&settings.logs_dir);
 
     state.db.save_settings(&settings).map_err(|e| e.to_string())?;
-    let prev_server = state.settings.read().await.server.clone();
+    let (prev_server, prev_direct) = {
+        let guard = state.settings.read().await;
+        (guard.server.clone(), guard.link.direct_servers.clone())
+    };
     *state.settings.write().await = settings.clone();
     state.gateway.invalidate_models_cache().await;
 
@@ -52,6 +55,13 @@ pub async fn save_settings(
             || prev_server.serve_on_lan != settings.server.serve_on_lan)
     {
         let _ = state.gateway.start().await;
+    }
+
+    if prev_direct != settings.link.direct_servers {
+        state
+            .link
+            .set_direct_servers(settings.link.direct_servers.clone())
+            .await;
     }
 
     // Keep running BibuLM Link sidecar synced with updated policy/host sharing/port

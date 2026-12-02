@@ -214,6 +214,14 @@ export const api = {
   linkLogout: () => invoke<LinkStatus>('link_logout'),
   listLinkPeers: () => invoke<RemotePeer[]>('list_link_peers'),
   refreshLinkPeers: () => invoke<RemotePeer[]>('refresh_link_peers'),
+  addDirectServer: (url: string, name?: string | null, apiKey?: string | null) =>
+    invoke<RemotePeer>('add_direct_server', {
+      url,
+      name: name ?? null,
+      apiKey: apiKey ?? null,
+    }),
+  removeDirectServer: (id: string) =>
+    invoke<RemotePeer[]>('remove_direct_server', { id }),
   remoteInspectModel: (peerId: string, modelId: string) =>
     invoke<RemoteModelInspectResponse>('remote_inspect_model', { peerId, modelId }),
   remoteLoadModel: (

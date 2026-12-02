@@ -3,7 +3,7 @@ name = "bibulm-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "BibuLM headless server CLI: serve inference on a server and manage it remotely from BibuLM Desktop over BibuLM Link"
+description = "BibuLM-server CLI: serve inference on a server and manage it remotely from BibuLM Desktop over BibuLM Link or direct URL"
 
 [[bin]]
 name = "bibulm"

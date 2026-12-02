@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,6 +63,7 @@ func NewLinkNode(ctx context.Context, cfg Config, cancel context.CancelFunc) (*L
 		Dir:        cfg.StateDir,
 		ControlURL: cfg.ControlURL,
 		AuthKey:    cfg.AuthKey,
+		UserLogf:   newThrottledUserLogf(5*time.Minute, log.Printf),
 		Logf: func(format string, args ...any) {
 			// Suppress noisy tsnet debug output unless explicitly enabled.
 			if os.Getenv("BIBULM_LINK_DEBUG") == "1" {
@@ -96,6 +98,27 @@ func NewLinkNode(ctx context.Context, cfg Config, cancel context.CancelFunc) (*L
 	}
 
 	return n, nil
+}
+
+// newThrottledUserLogf rate-limits repeated tsnet auth-URL prompts so headless
+// logs print the login banner at most once per interval.
+func newThrottledUserLogf(interval time.Duration, sink func(string, ...any)) func(string, ...any) {
+	var mu sync.Mutex
+	var lastAuthLog time.Time
+	return func(format string, args ...any) {
+		msg := fmt.Sprintf(format, args...)
+		if strings.Contains(msg, "To start this tsnet server") {
+			mu.Lock()
+			now := time.Now()
+			if !lastAuthLog.IsZero() && now.Sub(lastAuthLog) < interval {
+				mu.Unlock()
+				return
+			}
+			lastAuthLog = now
+			mu.Unlock()
+		}
+		sink("%s", msg)
+	}
 }
 
 func normalizePolicy(p string) string {

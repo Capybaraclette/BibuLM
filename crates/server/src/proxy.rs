@@ -158,6 +158,7 @@ pub async fn proxy_openai_post(
             }
 
             let label = format!("{}/{}", peer.slug, remote_model_id);
+            let target_addr = peer.direct_url.as_deref().unwrap_or(&peer.tailscale_ip);
             ctx.supervisor
                 .push_log(
                     "INFO",
@@ -165,14 +166,14 @@ pub async fn proxy_openai_post(
                     format!(
                         "POST {path} -> remote '{}' ({}){}",
                         label,
-                        peer.tailscale_ip,
+                        target_addr,
                         if is_stream { " [stream]" } else { "" }
                     ),
                 )
                 .await;
 
             let upstream_resp = match link
-                .proxy_post_json(&peer.tailscale_ip, path, &payload)
+                .proxy_post_json_peer(&peer, path, &payload)
                 .await
             {
                 Ok(r) => r,

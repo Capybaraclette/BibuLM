@@ -1,6 +1,6 @@
-# BibuLM headless server image (CLI + Tailscale userspace sidecar).
+# BibuLM-server image (CLI + Tailscale userspace sidecar).
 #   docker build -t bibulm-server .
-#   docker run -d -p 1234:1234 -v bibulm_data:/data -e TS_AUTHKEY=tskey-... bibulm-server
+#   docker run -d -p 7429:7429 -v bibulm_data:/data -e TS_AUTHKEY=tskey-... bibulm-server
 
 FROM golang:1.27-bookworm AS go-builder
 WORKDIR /src/sidecars/bibulm-linkd
@@ -26,12 +26,13 @@ COPY --from=rust-builder /out/bibulm /usr/local/bin/bibulm
 COPY --from=go-builder /out/bibulm-linkd /usr/local/bin/bibulm-linkd
 
 ENV BIBULM_DATA_DIR=/data
+ENV BIBULM_PORT=7429
 RUN mkdir -p /data
 VOLUME ["/data"]
-EXPOSE 1234
+EXPOSE 7429
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD sh -c 'curl -fsS "http://127.0.0.1:${BIBULM_PORT:-1234}/health" || exit 1'
+    CMD sh -c 'curl -fsS "http://127.0.0.1:${BIBULM_PORT:-7429}/health" || exit 1'
 
 ENTRYPOINT ["bibulm"]
 CMD ["serve", "--lan"]

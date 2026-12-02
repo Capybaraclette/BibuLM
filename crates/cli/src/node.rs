@@ -31,7 +31,11 @@ impl HeadlessNode {
         let db_path = data_dir.join("bibulm.db");
 
         let db = Database::open(&db_path)?;
-        let settings_val = db.load_settings().unwrap_or_default();
+        let has_saved = db.has_saved_settings().unwrap_or(false);
+        let mut settings_val = db.load_settings().unwrap_or_default();
+        if !has_saved {
+            settings_val.server.port = crate::args::DEFAULT_SERVER_PORT;
+        }
         let _ = std::fs::create_dir_all(settings_val.primary_models_dir());
         let _ = std::fs::create_dir_all(&settings_val.runtimes_dir);
         let _ = std::fs::create_dir_all(&settings_val.logs_dir);

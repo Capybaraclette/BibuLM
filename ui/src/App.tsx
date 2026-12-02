@@ -819,6 +819,7 @@ export const App: React.FC = () => {
               activeRemoteModel={activeRemoteModel}
               gatewayPort={serverStatus?.config.port ?? settings.server.port}
               onSaveSettings={handleSaveSettings}
+              onRefreshSettings={() => api.getSettings().then(setSettings).catch(() => {})}
               onStatusChange={setLinkStatus}
               onPeersChange={syncLinkPeers}
               onSelectRemoteModel={handleSelectRemoteModel}
@@ -950,25 +951,33 @@ export const App: React.FC = () => {
           <button
             onClick={() => setTab('link')}
             className="flex items-center gap-1.5 hover:text-[var(--label-primary)] transition-colors cursor-pointer"
-            title="BibuLM Link (BYO Tailscale)"
+            title="BibuLM Link (BYO Tailscale & Direct Servers)"
           >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                linkStatus?.state === 'connected'
-                  ? 'bg-[var(--signal-green-fill)]'
-                  : linkStatus?.state === 'needs_login'
-                    ? 'bg-[var(--signal-amber-fill)] animate-pulse'
-                    : 'bg-[var(--label-quaternary)]'
-              }`}
-            />
-            <span>
-              Link:{' '}
-              {linkStatus?.state === 'connected'
-                ? `${linkPeers.length} peer${linkPeers.length === 1 ? '' : 's'}`
-                : linkStatus?.state === 'needs_login'
-                  ? 'Sign in'
-                  : 'Off'}
-            </span>
+            {(() => {
+              const onlinePeersCount = linkPeers.filter((p) => p.online).length;
+              const isLinkActive = linkStatus?.state === 'connected' || onlinePeersCount > 0;
+              return (
+                <>
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      isLinkActive
+                        ? 'bg-[var(--signal-green-fill)]'
+                        : linkStatus?.state === 'needs_login'
+                          ? 'bg-[var(--signal-amber-fill)] animate-pulse'
+                          : 'bg-[var(--label-quaternary)]'
+                    }`}
+                  />
+                  <span>
+                    Link:{' '}
+                    {isLinkActive
+                      ? `${onlinePeersCount} peer${onlinePeersCount === 1 ? '' : 's'}`
+                      : linkStatus?.state === 'needs_login'
+                        ? 'Sign in'
+                        : 'Off'}
+                  </span>
+                </>
+              );
+            })()}
           </button>
           <span className="text-[var(--border-strong)]">|</span>
           <button

@@ -71,6 +71,17 @@ impl LinkAccessPolicy {
     }
 }
 
+/// User-configured direct HTTP(S) connection to a BibuLM-server (LAN or existing Tailscale/VPN).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectServerEntry {
+    pub id: String,
+    pub url: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
 /// Configuration for BibuLM Link (BYO Tailscale userspace mesh).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,6 +96,8 @@ pub struct LinkConfig {
     pub control_url: Option<String>,
     pub expose_remote_in_openai_api: bool,
     pub mesh_port: u16,
+    #[serde(default)]
+    pub direct_servers: Vec<DirectServerEntry>,
 }
 
 impl Default for LinkConfig {
@@ -100,6 +113,7 @@ impl Default for LinkConfig {
             control_url: None,
             expose_remote_in_openai_api: true,
             mesh_port: 11435,
+            direct_servers: Vec::new(),
         }
     }
 }

@@ -5,7 +5,7 @@
 pub mod manager;
 pub mod types;
 
-pub use manager::{LINK_SECRET_HEADER, LinkManager};
+pub use manager::{DIRECT_PEER_HEADER, LINK_SECRET_HEADER, LinkManager, normalize_direct_url};
 pub use types::{
     LinkConnectionState, LinkStatus, PeerInfoPayload, RemoteActionResponse,
     RemoteDeleteModelRequest, RemoteDownloadActionRequest, RemoteDraftCandidate,

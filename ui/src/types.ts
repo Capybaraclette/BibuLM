@@ -181,6 +181,13 @@ export interface ServerConfig {
 
 export type LinkAccessPolicy = 'self_only' | 'same_tailnet';
 
+export interface DirectServerEntry {
+  id: string;
+  url: string;
+  name: string | null;
+  api_key: string | null;
+}
+
 export interface LinkConfig {
   enabled: boolean;
   auto_connect: boolean;
@@ -192,6 +199,7 @@ export interface LinkConfig {
   control_url: string | null;
   expose_remote_in_openai_api: boolean;
   mesh_port: number;
+  direct_servers?: DirectServerEntry[];
 }
 
 export type LinkConnectionState =
@@ -260,6 +268,8 @@ export interface RemotePeer {
   ram_total_mib: number;
   loaded_models: RemoteModelSummary[];
   available_models: RemoteModelSummary[];
+  direct_url?: string | null;
+  last_error?: string | null;
 }
 
 export interface RemoteRuntimesResponse {

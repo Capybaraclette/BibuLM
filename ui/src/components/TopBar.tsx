@@ -166,6 +166,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   }
 
   const linkState = linkStatus?.state ?? 'disconnected';
+  const onlinePeersCount = linkPeers.filter((p) => p.online).length;
+  const linkActive = linkState === 'connected' || onlinePeersCount > 0;
 
   return (
     <header
@@ -584,7 +586,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={onOpenLinkTab}
           className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-            linkState === 'connected'
+            linkActive
               ? 'bg-[var(--signal-green-soft)] border-[var(--signal-green-border)] text-[var(--signal-green)]'
               : linkState === 'needs_login' ||
                   linkState === 'connecting' ||
@@ -592,11 +594,11 @@ export const TopBar: React.FC<TopBarProps> = ({
                 ? 'bg-[var(--signal-amber-soft)] border-[var(--signal-amber-border)] text-[var(--signal-amber)]'
                 : 'bg-[var(--bg-control)] border-[var(--border-hairline)] text-[var(--label-secondary)] hover:text-[var(--label-primary)] hover:bg-[var(--bg-control-hover)]'
           }`}
-          title="BibuLM Link (BYO Tailscale)"
+          title="BibuLM Link (BYO Tailscale & Direct Servers)"
         >
           <span
             className={`w-1.5 h-1.5 rounded-full ${
-              linkState === 'connected'
+              linkActive
                 ? 'bg-[var(--signal-green-fill)]'
                 : linkState === 'needs_login' ||
                     linkState === 'connecting' ||
@@ -607,9 +609,9 @@ export const TopBar: React.FC<TopBarProps> = ({
           />
           <Link2 className="w-3.5 h-3.5" />
           <span>Link</span>
-          {linkState === 'connected' && (
+          {linkActive && (
             <span className="font-mono text-[10px] tabular-nums opacity-90">
-              {linkPeers.length}
+              {onlinePeersCount}
             </span>
           )}
         </button>

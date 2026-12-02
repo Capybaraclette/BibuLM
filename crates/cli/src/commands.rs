@@ -69,7 +69,7 @@ async fn save_settings(node: &HeadlessNode, s: &AppSettings) -> anyhow::Result<(
 // ---------------------------------------------------------------- serve
 
 pub async fn cmd_serve(node: &HeadlessNode, a: ServeArgs) -> anyhow::Result<()> {
-    let (link_cfg, require_auth_created) = {
+    let (link_cfg, require_auth_created, used_env_key, has_existing_token, serve_on_lan, require_auth) = {
         let mut s = node.settings.write().await;
         if let Some(p) = a.port {
             s.server.port = p;
@@ -108,22 +108,37 @@ pub async fn cmd_serve(node: &HeadlessNode, a: ServeArgs) -> anyhow::Result<()> 
         s.link.allow_remote_load = !a.no_remote_load;
         s.link.allow_remote_manage = !a.no_remote_manage;
 
-        // A LAN-exposed API must never be unauthenticated.
+        // A LAN-exposed API requires auth unless explicitly disabled with --no-auth / BIBULM_NO_AUTH.
         let mut created: Option<String> = None;
+        let mut used_env_key = false;
+        let mut has_existing_token = false;
         if s.server.serve_on_lan {
-            s.server.require_auth = true;
-            let tokens = node.db.list_api_tokens().unwrap_or_default();
-            if !tokens.iter().any(|t| t.enabled) {
-                let rec = node
-                    .db
-                    .create_api_token("headless-default")
-                    .map_err(|e| anyhow!(e.to_string()))?;
-                created = Some(rec.token);
+            if a.no_auth {
+                s.server.require_auth = false;
+            } else {
+                s.server.require_auth = true;
+                if let Some(key) = a.api_key.as_deref() {
+                    node.db
+                        .ensure_api_token("env-api-key", key)
+                        .map_err(|e| anyhow!(e.to_string()))?;
+                    used_env_key = true;
+                } else {
+                    let tokens = node.db.list_api_tokens().unwrap_or_default();
+                    if !tokens.iter().any(|t| t.enabled) {
+                        let rec = node
+                            .db
+                            .create_api_token("bibulm-server-default")
+                            .map_err(|e| anyhow!(e.to_string()))?;
+                        created = Some(rec.token);
+                    } else {
+                        has_existing_token = true;
+                    }
+                }
             }
         }
         std::fs::create_dir_all(s.primary_models_dir())?;
         save_settings(node, &s).await?;
-        (s.link.clone(), created)
+        (s.link.clone(), created, used_env_key, has_existing_token, s.server.serve_on_lan, s.server.require_auth)
     };
 
     node.spawn_background_tasks(true);
@@ -132,11 +147,17 @@ pub async fn cmd_serve(node: &HeadlessNode, a: ServeArgs) -> anyhow::Result<()> 
         .start()
         .await
         .map_err(|e| anyhow!("failed to start gateway: {e}"))?;
-    println!("bibulm {} - headless server", env!("CARGO_PKG_VERSION"));
+    println!("bibulm {} - BibuLM-server", env!("CARGO_PKG_VERSION"));
     println!("  data dir : {}", node.data_dir.display());
     println!("  gateway  : {} (bind {})", status.reachable_url, status.bind_address);
-    if let Some(tok) = require_auth_created {
+    if serve_on_lan && !require_auth {
+        println!("  api auth : disabled (--no-auth / BIBULM_NO_AUTH)");
+    } else if let Some(tok) = require_auth_created {
         println!("  api token: {tok}   (created because --lan exposes the API; shown once)");
+    } else if used_env_key {
+        println!("  api auth : configured via BIBULM_API_KEY / --api-key");
+    } else if has_existing_token {
+        println!("  api auth : enabled (using existing API token in database)");
     }
 
     let gateway_url = status.reachable_url.clone();
@@ -775,7 +796,7 @@ pub fn render_systemd_unit(p: &UnitParams) -> String {
         "/etc/bibulm/bibulm.env"
     };
     let mut out = String::new();
-    out.push_str("[Unit]\nDescription=BibuLM headless inference server\n");
+    out.push_str("[Unit]\nDescription=BibuLM-server inference server\n");
     out.push_str("After=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n");
     out.push_str(&format!("ExecStart={}\n", exec.join(" ")));
     out.push_str(&format!("Environment=BIBULM_DATA_DIR={}\n", quote_arg(&p.data_dir)));

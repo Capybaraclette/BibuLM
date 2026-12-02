@@ -216,7 +216,7 @@ pub async fn handle_anthropic_messages(
                 obj.insert("model".into(), json!(remote_model_id));
             }
             let upstream_resp = match link
-                .proxy_post_json(&peer.tailscale_ip, "/v1/messages", &forwarded)
+                .proxy_post_json_peer(&peer, "/v1/messages", &forwarded)
                 .await
             {
                 Ok(r) => r,

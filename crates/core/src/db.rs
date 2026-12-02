@@ -223,6 +223,18 @@ impl Database {
 
     // --- App Settings ---
 
+    pub fn has_saved_settings(&self) -> Result<bool, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM kv_settings WHERE key = 'app_settings' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn load_settings(&self) -> Result<AppSettings, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let raw: Option<String> = conn
@@ -241,6 +253,11 @@ impl Database {
                 if let Some(tok) = settings.github_token.as_mut() {
                     *tok = decrypt_secret(tok);
                 }
+                for srv in &mut settings.link.direct_servers {
+                    if let Some(key) = srv.api_key.as_mut() {
+                        *key = decrypt_secret(key);
+                    }
+                }
                 Ok(settings)
             }
             None => Ok(AppSettings::default()),
@@ -255,6 +272,11 @@ impl Database {
         }
         if let Some(tok) = stored.github_token.as_mut() {
             *tok = encrypt_secret(tok);
+        }
+        for srv in &mut stored.link.direct_servers {
+            if let Some(key) = srv.api_key.as_mut() {
+                *key = encrypt_secret(key);
+            }
         }
         let json = serde_json::to_string(&stored)?;
         let now = Utc::now().to_rfc3339();
@@ -389,6 +411,37 @@ impl Database {
             last_used_at: None,
             enabled: true,
         })
+    }
+
+    pub fn ensure_api_token(&self, name: &str, raw_token: &str) -> Result<(), DbError> {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let token_hash = sha256_hex(trimmed);
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM api_tokens WHERE token_hash = ?1 LIMIT 1",
+                params![token_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            conn.execute(
+                "UPDATE api_tokens SET enabled = 1 WHERE id = ?1",
+                params![id],
+            )?;
+            return Ok(());
+        }
+        let id = Uuid::new_v4().to_string();
+        let masked = mask_api_token(trimmed);
+        let created_at = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO api_tokens (id, name, token, token_hash, token_prefix, created_at, enabled) VALUES (?1, ?2, ?3, ?4, ?3, ?5, 1)",
+            params![id, name, masked, token_hash, created_at],
+        )?;
+        Ok(())
     }
 
     pub fn list_api_tokens(&self) -> Result<Vec<ApiTokenRecord>, DbError> {

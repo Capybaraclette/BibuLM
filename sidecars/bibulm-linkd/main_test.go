@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"tailscale.com/tailcfg"
 )
@@ -123,5 +124,26 @@ func TestPeerInfoPayloadJSONCompatibility(t *testing.T) {
 	}
 	if _, err := json.Marshal(p2); err != nil {
 		t.Fatalf("marshal failed: %v", err)
+	}
+}
+
+func TestThrottledUserLogf(t *testing.T) {
+	var logged []string
+	sink := func(format string, args ...any) {
+		logged = append(logged, fmt.Sprintf(format, args...))
+	}
+	logf := newThrottledUserLogf(40*time.Millisecond, sink)
+
+	logf("To start this tsnet server, restart with TS_AUTHKEY set, or go to: %s", "https://login.tailscale.com/a/1")
+	logf("To start this tsnet server, restart with TS_AUTHKEY set, or go to: %s", "https://login.tailscale.com/a/1")
+	logf("other status line")
+	if len(logged) != 2 {
+		t.Fatalf("expected 2 logged lines before interval, got %d (%v)", len(logged), logged)
+	}
+
+	time.Sleep(55 * time.Millisecond)
+	logf("To start this tsnet server, restart with TS_AUTHKEY set, or go to: %s", "https://login.tailscale.com/a/1")
+	if len(logged) != 3 {
+		t.Fatalf("expected 3 logged lines after interval, got %d (%v)", len(logged), logged)
 	}
 }

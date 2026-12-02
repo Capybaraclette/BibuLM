@@ -402,7 +402,7 @@ pub fn run() {
                 }
             });
 
-            // Auto-start OpenAI API server if enabled, then auto-connect Link if enabled
+            // Auto-start OpenAI API server if enabled, then auto-connect Link & Direct servers
             let srv_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let state = srv_handle.state::<AppState>();
@@ -410,10 +410,20 @@ pub fn run() {
                     let s = state.settings.read().await;
                     (s.auto_start_server, s.link.clone())
                 };
-                if (auto_start || (link_cfg.enabled && link_cfg.auto_connect))
+                if (auto_start
+                    || !link_cfg.direct_servers.is_empty()
+                    || (link_cfg.enabled && link_cfg.auto_connect))
                     && let Ok(status) = state.gateway.start().await
                 {
                     let _ = srv_handle.emit("server-status-changed", &status);
+                }
+                if !link_cfg.direct_servers.is_empty() {
+                    state
+                        .link
+                        .set_direct_servers(link_cfg.direct_servers.clone())
+                        .await;
+                    let peers = state.link.peers().await;
+                    let _ = srv_handle.emit("link-peers-changed", &peers);
                 }
                 if link_cfg.enabled && link_cfg.auto_connect {
                     let port = state.gateway.active_port().await;
@@ -539,6 +549,8 @@ pub fn run() {
             commands::link_logout,
             commands::list_link_peers,
             commands::refresh_link_peers,
+            commands::add_direct_server,
+            commands::remove_direct_server,
             commands::remote_inspect_model,
             commands::remote_load_model,
             commands::remote_unload_model,

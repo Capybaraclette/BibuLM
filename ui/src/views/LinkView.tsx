@@ -50,6 +50,7 @@ interface LinkViewProps {
   activeRemoteModel: ActiveRemoteModel | null;
   gatewayPort: number;
   onSaveSettings: (next: AppSettings) => Promise<void> | void;
+  onRefreshSettings?: () => Promise<void> | void;
   onStatusChange: (next: LinkStatus) => void;
   onPeersChange: (next: RemotePeer[]) => void;
   onSelectRemoteModel: (peer: RemotePeer, model: RemoteModelSummary) => void;
@@ -60,16 +61,69 @@ interface LinkViewProps {
   onNavigateBenchmark: () => void;
 }
 
-const HEADLESS_SNIPPETS = [
-  { label: '1. Authenticate server once (prints login URL)', cmd: 'bibulm login --name gpu-server' },
-  { label: '2. Start headless inference + Link daemon', cmd: 'bibulm serve --name gpu-server' },
+const BIBULM_SERVER_COMPOSE = `services:
+  bibulm-server:
+    image: capybaraclette/bibulm:latest
+    container_name: bibulm-server
+    restart: unless-stopped
+    ports:
+      - "7429:7429"
+    volumes:
+      - bibulm_data:/data
+    environment:
+      BIBULM_DEVICE_NAME: \${BIBULM_DEVICE_NAME:-bibulm-docker}
+      BIBULM_ACCESS_POLICY: \${BIBULM_ACCESS_POLICY:-self_only}
+    # --- NVIDIA GPU (requires nvidia-container-toolkit on the host) ---
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    # --- AMD / Intel GPU via Vulkan ---
+    # devices:
+    #   - /dev/dri:/dev/dri
+
+volumes:
+  bibulm_data:`;
+
+const BIBULM_SERVER_ENV_DOCS = [
   {
-    label: '3. Docker Compose (with optional TS_AUTHKEY)',
-    cmd: 'TS_AUTHKEY=tskey-auth-... docker compose up -d',
+    name: 'BIBULM_DEVICE_NAME',
+    desc: 'Display name for this BibuLM-server in BibuLM Desktop → Link (default: bibulm-docker).',
   },
   {
-    label: '4. Install Linux systemd service',
-    cmd: 'sudo bibulm service systemd --name gpu-server --install',
+    name: 'BIBULM_ACCESS_POLICY',
+    desc: 'Tailscale WhoIs policy: self_only (only your account) or same_tailnet (anyone in your tailnet).',
+  },
+  {
+    name: 'BIBULM_PORT',
+    desc: 'HTTP API port exposed by BibuLM-server inside the container (default: 7429).',
+  },
+  {
+    name: 'TS_AUTHKEY',
+    desc: 'Optional Tailscale auth key (tskey-auth-...) for unattended login. Without it, a login URL is printed in the logs.',
+  },
+  {
+    name: 'BIBULM_NO_LINK',
+    desc: 'Set to 1 to disable the embedded Tailscale client when using direct LAN or your host’s existing Tailscale/VPN.',
+  },
+  {
+    name: 'BIBULM_API_KEY',
+    desc: 'Optional API key pre-registered for direct HTTP connections on port 7429 (otherwise a random token is generated on first start).',
+  },
+  {
+    name: 'BIBULM_NO_AUTH',
+    desc: 'Set to 1 to allow unauthenticated direct connections on your trusted LAN/tailnet.',
+  },
+  {
+    name: 'HF_TOKEN',
+    desc: 'Optional HuggingFace token for gated/private GGUF models and higher API rate limits.',
+  },
+  {
+    name: 'GITHUB_TOKEN',
+    desc: 'Optional GitHub token to avoid anonymous rate limits when fetching llama.cpp runtime releases.',
   },
 ];
 
@@ -80,6 +134,7 @@ export const LinkView: React.FC<LinkViewProps> = ({
   activeRemoteModel,
   gatewayPort,
   onSaveSettings,
+  onRefreshSettings,
   onStatusChange,
   onPeersChange,
   onSelectRemoteModel,
@@ -102,6 +157,11 @@ export const LinkView: React.FC<LinkViewProps> = ({
   const [peerLogsOpen, setPeerLogsOpen] = useState<Record<string, boolean>>({});
   const [peerLogs, setPeerLogs] = useState<Record<string, ServerLogEntry[]>>({});
   const [loadingLogsPeer, setLoadingLogsPeer] = useState<string | null>(null);
+  const [directUrl, setDirectUrl] = useState('');
+  const [directApiKey, setDirectApiKey] = useState('');
+  const [directName, setDirectName] = useState('');
+  const [addingDirect, setAddingDirect] = useState(false);
+  const [removingDirectId, setRemovingDirectId] = useState<string | null>(null);
   const lastOpenedAuthUrl = useRef<string | null>(null);
 
   // Automatically open Tailscale login page in the user's browser when auth_url arrives.
@@ -157,7 +217,8 @@ export const LinkView: React.FC<LinkViewProps> = ({
     try {
       const next = await api.linkDisconnect();
       onStatusChange(next);
-      onPeersChange([]);
+      const remaining = await api.listLinkPeers();
+      onPeersChange(remaining);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -172,11 +233,50 @@ export const LinkView: React.FC<LinkViewProps> = ({
     try {
       const next = await api.linkLogout();
       onStatusChange(next);
-      onPeersChange([]);
+      const remaining = await api.listLinkPeers();
+      onPeersChange(remaining);
     } catch (e) {
       setError(String(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleAddDirectServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!directUrl.trim()) return;
+    setAddingDirect(true);
+    setError(null);
+    try {
+      await api.addDirectServer(
+        directUrl.trim(),
+        directName.trim() || null,
+        directApiKey.trim() || null,
+      );
+      const updated = await api.listLinkPeers();
+      onPeersChange(updated);
+      await onRefreshSettings?.();
+      setDirectUrl('');
+      setDirectApiKey('');
+      setDirectName('');
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setAddingDirect(false);
+    }
+  };
+
+  const handleRemoveDirectServer = async (nodeId: string) => {
+    setRemovingDirectId(nodeId);
+    setError(null);
+    try {
+      const updated = await api.removeDirectServer(nodeId);
+      onPeersChange(updated);
+      await onRefreshSettings?.();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setRemovingDirectId(null);
     }
   };
 
@@ -288,9 +388,9 @@ export const LinkView: React.FC<LinkViewProps> = ({
             BYO Tailscale
           </span>
         }
-        subtitle="Link your devices using your own Tailscale account — no third-party servers, no system VPN install required."
+        subtitle="Link your devices using your own Tailscale account or connect directly to a BibuLM-server by IP / URL."
         actions={
-          state === 'connected' ? (
+          state === 'connected' || peers.length > 0 ? (
             <>
               <button
                 onClick={handleRefreshPeers}
@@ -300,14 +400,16 @@ export const LinkView: React.FC<LinkViewProps> = ({
                 <RefreshCw className={`w-3.5 h-3.5 ${refreshingPeers ? 'animate-spin' : ''}`} />
                 <span>Scan Peers</span>
               </button>
-              <button
-                onClick={handleDisconnect}
-                disabled={busy}
-                className="bibulm-btn-secondary"
-              >
-                <Power className="w-3.5 h-3.5" />
-                <span>Disconnect</span>
-              </button>
+              {state === 'connected' && (
+                <button
+                  onClick={handleDisconnect}
+                  disabled={busy}
+                  className="bibulm-btn-secondary"
+                >
+                  <Power className="w-3.5 h-3.5" />
+                  <span>Disconnect</span>
+                </button>
+              )}
             </>
           ) : undefined
         }
@@ -338,6 +440,77 @@ export const LinkView: React.FC<LinkViewProps> = ({
           </code>
         </div>
       )}
+
+      {/* Direct BibuLM-server Connection (LAN / Existing Tailscale / VPN) */}
+      <form onSubmit={handleAddDirectServer} className="bibulm-card p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <h2 className="text-[14px] font-semibold text-[var(--label-primary)] flex items-center gap-2">
+              <Globe className="w-4 h-4 text-[var(--accent-text)]" />
+              <span>Direct BibuLM-server Connection</span>
+            </h2>
+            <p className="text-[12px] text-[var(--label-secondary)]">
+              Already on the same LAN or running Tailscale / WireGuard on your host? Connect directly
+              by IP or hostname without enabling embedded Tailscale.
+            </p>
+          </div>
+          <span className="apple-badge font-mono text-[10px]">Default port :7429</span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+          <div className="md:col-span-5 space-y-1">
+            <label className="text-[11px] font-medium text-[var(--label-secondary)]">
+              Server URL or IP:Port
+            </label>
+            <input
+              type="text"
+              value={directUrl}
+              onChange={(e) => setDirectUrl(e.target.value)}
+              placeholder="192.168.1.50:7429 or http://100.x.x.x:7429"
+              className="w-full bibulm-input font-mono text-[12px]"
+              required
+            />
+          </div>
+          <div className="md:col-span-3 space-y-1">
+            <label className="text-[11px] font-medium text-[var(--label-secondary)]">
+              API Key (optional)
+            </label>
+            <input
+              type="password"
+              value={directApiKey}
+              onChange={(e) => setDirectApiKey(e.target.value)}
+              placeholder="rs-... (or blank if BIBULM_NO_AUTH)"
+              className="w-full bibulm-input font-mono text-[12px]"
+            />
+          </div>
+          <div className="md:col-span-2 space-y-1">
+            <label className="text-[11px] font-medium text-[var(--label-secondary)]">
+              Label (optional)
+            </label>
+            <input
+              type="text"
+              value={directName}
+              onChange={(e) => setDirectName(e.target.value)}
+              placeholder="Home GPU"
+              className="w-full bibulm-input text-[12px]"
+            />
+          </div>
+          <div className="md:col-span-2">
+            <button
+              type="submit"
+              disabled={addingDirect || !directUrl.trim()}
+              className="w-full bibulm-btn-primary h-9 text-[12px] font-semibold"
+            >
+              {addingDirect ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Server className="w-3.5 h-3.5" />
+              )}
+              <span>{addingDirect ? 'Connecting…' : 'Connect'}</span>
+            </button>
+          </div>
+        </div>
+      </form>
 
       {/* STATE 1: DISCONNECTED / ERROR — Clean 1-Click Onboarding */}
       {(state === 'disconnected' || state === 'error') && (
@@ -474,10 +647,8 @@ export const LinkView: React.FC<LinkViewProps> = ({
         </div>
       )}
 
-      {/* STATE 3: CONNECTED — This Device + Live Peers */}
+      {/* STATE 3: CONNECTED — This Device */}
       {state === 'connected' && status && (
-        <>
-          {/* This Device Card */}
           <div className="bibulm-card p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="space-y-1.5">
@@ -634,13 +805,15 @@ export const LinkView: React.FC<LinkViewProps> = ({
               </div>
             </div>
           </div>
+      )}
 
-          {/* Discovered Remote Peers */}
+      {/* Discovered Remote Peers & Direct BibuLM-servers */}
+      {(state === 'connected' || peers.length > 0) && (
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <h2 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--label-tertiary)]">
-                  Connected BibuLM Devices ({peers.length})
+                  Connected BibuLM Devices &amp; Servers ({peers.length})
                 </h2>
                 {totalRemoteLoaded > 0 && (
                   <span className="apple-badge apple-badge-accent text-[11px]">
@@ -659,14 +832,78 @@ export const LinkView: React.FC<LinkViewProps> = ({
                 <p className="text-[12px] text-[var(--label-secondary)] max-w-md mx-auto">
                   Open BibuLM on another PC or laptop and sign in with{' '}
                   <strong className="text-[var(--label-primary)]">
-                    {status.account_login ?? 'the same Tailscale account'}
+                    {status?.account_login ?? 'the same Tailscale account'}
                   </strong>
-                  . It will appear here automatically within a few seconds.
+                  , or add a BibuLM-server directly above.
                 </p>
               </div>
             ) : (
               <div className="space-y-3">
                 {peers.map((peer) => {
+                  const isDirect = Boolean(peer.direct_url);
+                  const removingThis = removingDirectId === peer.node_id;
+
+                  if (!peer.online) {
+                    return (
+                      <div key={peer.node_id} className="bibulm-card p-4 space-y-2.5 border-[var(--signal-amber-border)]">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span className="w-2.5 h-2.5 rounded-full bg-[var(--signal-red)] shrink-0" />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-[14px] font-semibold text-[var(--label-primary)] truncate">
+                                  {peer.device_name}
+                                </span>
+                                <span className="apple-badge apple-badge-accent text-[10px]">
+                                  <Server className="w-2.5 h-2.5" />
+                                  BibuLM-server
+                                </span>
+                                <span className="apple-badge apple-badge-amber text-[10px]">
+                                  Offline
+                                </span>
+                              </div>
+                              <div className="text-[11px] font-mono text-[var(--label-tertiary)] mt-0.5">
+                                {peer.direct_url ?? peer.tailscale_ip}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={handleRefreshPeers}
+                              disabled={refreshingPeers}
+                              className="bibulm-btn-secondary h-7 px-2.5 text-[11px]"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${refreshingPeers ? 'animate-spin' : ''}`} />
+                              <span>Retry</span>
+                            </button>
+                            {isDirect && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveDirectServer(peer.node_id)}
+                                disabled={removingThis}
+                                className="bibulm-btn-secondary h-7 px-2.5 text-[11px] hover:text-[var(--signal-red)] hover:border-[var(--signal-red-border)]"
+                                title="Remove direct server"
+                              >
+                                {removingThis ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3 h-3" />
+                                )}
+                                <span>Remove</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {peer.last_error && (
+                          <div className="text-[11px] text-[var(--signal-red)] bg-[var(--signal-red-soft)] border border-[var(--signal-red-border)] rounded-lg px-3 py-1.5 break-words">
+                            {peer.last_error}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
                   const vramPct =
                     peer.vram_total_mib > 0
                       ? Math.min(100, (peer.vram_used_mib / peer.vram_total_mib) * 100)
@@ -690,7 +927,7 @@ export const LinkView: React.FC<LinkViewProps> = ({
                               {peer.is_headless && (
                                 <span className="apple-badge apple-badge-accent text-[10px]">
                                   <Server className="w-2.5 h-2.5" />
-                                  Headless Server
+                                  BibuLM-server
                                 </span>
                               )}
                               {peer.platform && (
@@ -700,15 +937,18 @@ export const LinkView: React.FC<LinkViewProps> = ({
                               )}
                               <span
                                 className={`apple-badge text-[10px] ${
-                                  peer.connection_type === 'direct'
+                                  peer.connection_type === 'direct' ||
+                                  peer.connection_type === 'direct_url'
                                     ? 'apple-badge-green'
                                     : 'apple-badge-amber'
                                 }`}
                               >
                                 <Wifi className="w-2.5 h-2.5" />
-                                {peer.connection_type === 'direct'
-                                  ? 'Direct P2P'
-                                  : `DERP${peer.relay ? ` (${peer.relay})` : ''}`}
+                                {peer.connection_type === 'direct_url'
+                                  ? 'Direct URL'
+                                  : peer.connection_type === 'direct'
+                                    ? 'Direct P2P'
+                                    : `DERP${peer.relay ? ` (${peer.relay})` : ''}`}
                                 {peer.latency_ms != null && ` · ${peer.latency_ms} ms`}
                               </span>
                               {peer.runtimes_count > 0 ? (
@@ -736,6 +976,22 @@ export const LinkView: React.FC<LinkViewProps> = ({
                               {!peer.expose_local_models && (
                                 <span className="apple-badge text-[10px]">Client only</span>
                               )}
+                              {isDirect && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveDirectServer(peer.node_id)}
+                                  disabled={removingThis}
+                                  className="apple-badge hover:text-[var(--signal-red)] hover:border-[var(--signal-red-border)] text-[10px] cursor-pointer transition-colors"
+                                  title="Disconnect & remove this direct server"
+                                >
+                                  {removingThis ? (
+                                    <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="w-2.5 h-2.5" />
+                                  )}
+                                  <span>Remove</span>
+                                </button>
+                              )}
                             </div>
                             <div className="text-[11px] text-[var(--label-secondary)] flex items-center gap-3 mt-0.5 flex-wrap">
                               <span className="flex items-center gap-1">
@@ -743,7 +999,7 @@ export const LinkView: React.FC<LinkViewProps> = ({
                                 {peer.gpu_summary || 'Unknown hardware'}
                               </span>
                               <span className="font-mono text-[var(--label-tertiary)]">
-                                {peer.tailscale_ip}
+                                {peer.direct_url ?? peer.tailscale_ip}
                               </span>
                             </div>
                           </div>
@@ -1140,10 +1396,9 @@ export const LinkView: React.FC<LinkViewProps> = ({
               </div>
             )}
           </div>
-        </>
       )}
 
-      {/* Deploy Headless Server Accordion */}
+      {/* Deploy BibuLM-server (Docker Compose) Accordion */}
       <div className="bibulm-card overflow-hidden">
         <button
           type="button"
@@ -1152,7 +1407,7 @@ export const LinkView: React.FC<LinkViewProps> = ({
         >
           <span className="flex items-center gap-2">
             <Terminal className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-            <span>Deploy a Headless Server (CLI / Docker / systemd)</span>
+            <span>Deploy BibuLM-server (Docker Compose)</span>
           </span>
           {deployOpen ? (
             <ChevronDown className="w-4 h-4 text-[var(--label-tertiary)]" />
@@ -1162,40 +1417,53 @@ export const LinkView: React.FC<LinkViewProps> = ({
         </button>
 
         {deployOpen && (
-          <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-3 text-[12px]">
-            <p className="text-[var(--label-secondary)] text-[11px]">
-              Install the <code className="text-[var(--label-primary)] font-mono">bibulm</code> CLI
-              (with <code className="text-[var(--label-primary)] font-mono">bibulm-linkd</code>{' '}
-              alongside it or in{' '}
-              <code className="text-[var(--label-primary)] font-mono">PATH</code>) on a GPU server,
-              or launch via Docker. Once signed in with the same Tailscale account, the server
-              appears above so you can install runtimes, download models, and configure inference
-              remotely.
+          <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-3.5 text-[12px]">
+            <p className="text-[var(--label-secondary)] text-[11px] leading-relaxed">
+              Run <strong className="text-[var(--label-primary)]">BibuLM-server</strong> on any
+              Linux GPU server with Docker Compose. By default it starts on port{' '}
+              <code className="text-[var(--label-primary)] font-mono">7429</code> and joins your
+              BibuLM Link tailnet (or disable embedded Tailscale with{' '}
+              <code className="text-[var(--label-primary)] font-mono">BIBULM_NO_LINK=1</code> and
+              connect directly using the form above).
             </p>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              {HEADLESS_SNIPPETS.map((item, idx) => (
-                <div key={idx} className="apple-card-inset p-3 space-y-1.5">
-                  <div className="text-[11px] text-[var(--label-secondary)]">{item.label}</div>
-                  <div className="flex items-center justify-between gap-2">
-                    <code className="text-[11px] font-mono text-[var(--accent-text)] break-all">
-                      {item.cmd}
+
+            <div className="rounded-xl bg-[var(--bg-terminal)] border border-[var(--border-hairline)] overflow-hidden">
+              <div className="flex items-center justify-between px-3 py-2 border-b border-white/10">
+                <span className="font-mono text-[11px] text-[#a1a1a6]">docker-compose.yml</span>
+                <button
+                  type="button"
+                  onClick={() => copyText('compose-yml', BIBULM_SERVER_COMPOSE)}
+                  className="px-2 py-1 rounded bg-white/10 hover:bg-white/15 text-[#e5e5ea] text-[11px] flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedKey === 'compose-yml' ? (
+                    <Check className="w-3 h-3 text-[var(--signal-green)]" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  <span>{copiedKey === 'compose-yml' ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              <pre className="p-3 overflow-x-auto font-mono text-[11px] leading-relaxed text-[#e5e5ea]">
+                <code>{BIBULM_SERVER_COMPOSE}</code>
+              </pre>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--label-tertiary)]">
+                Environment Variables
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {BIBULM_SERVER_ENV_DOCS.map((item) => (
+                  <div key={item.name} className="apple-card-inset p-2.5 space-y-1">
+                    <code className="text-[11px] font-mono font-semibold text-[var(--accent-text)]">
+                      {item.name}
                     </code>
-                    <button
-                      type="button"
-                      onClick={() => copyText(`cli-${idx}`, item.cmd)}
-                      className="apple-btn-ghost w-7 h-7 shrink-0"
-                      title="Copy command"
-                      aria-label="Copy command"
-                    >
-                      {copiedKey === `cli-${idx}` ? (
-                        <Check className="w-3 h-3 text-[var(--signal-green)]" />
-                      ) : (
-                        <Copy className="w-3 h-3" />
-                      )}
-                    </button>
+                    <p className="text-[11px] text-[var(--label-secondary)] leading-snug">
+                      {item.desc}
+                    </p>
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           </div>
         )}

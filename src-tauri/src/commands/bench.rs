@@ -6,7 +6,6 @@ use bibulm_bench::{
     run_quick_speed_test, run_quick_speed_test_against_url,
 };
 use bibulm_core::{BenchmarkRunRecord, LoadConfig, MemoryPlacementReport};
-use bibulm_link::LINK_SECRET_HEADER;
 use bibulm_runtime::resolve_bench_exe;
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
@@ -60,17 +59,20 @@ pub async fn run_quick_benchmark(
         .await
         .ok_or_else(|| format!("Model '{model_id}' is not loaded locally or on any Link peer."))?;
 
-    let (endpoint_url, secret) = state
+    let (endpoint_url, auth_headers) = state
         .link
-        .proxy_endpoint(&peer.tailscale_ip, "/v1/chat/completions")
+        .peer_endpoint(&peer, "/v1/chat/completions")
         .await?;
 
     let app_stream = app.clone();
-    let headers = [(LINK_SECRET_HEADER, secret.as_str())];
+    let header_refs: Vec<(&str, &str)> = auth_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let record_model_id = format!("{}/{}", peer.slug, remote_model_id);
     let result = run_quick_speed_test_against_url(
         &endpoint_url,
-        &headers,
+        &header_refs,
         remote_model_id,
         record_model_id,
         format!("link:{}", peer.device_name),
@@ -120,15 +122,18 @@ pub async fn run_playground_turn_cmd(
         .resolve_remote_model(&model_id)
         .await
         .ok_or_else(|| format!("Model '{model_id}' is not loaded locally or on any Link peer."))?;
-    let (endpoint_url, secret) = state
+    let (endpoint_url, auth_headers) = state
         .link
-        .proxy_endpoint(&peer.tailscale_ip, "/v1/chat/completions")
+        .peer_endpoint(&peer, "/v1/chat/completions")
         .await?;
-    let headers = [(LINK_SECRET_HEADER, secret.as_str())];
+    let header_refs: Vec<(&str, &str)> = auth_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let app_stream = app.clone();
     run_playground_turn(
         &endpoint_url,
-        &headers,
+        &header_refs,
         remote_model_id,
         request,
         move |chunk| {
