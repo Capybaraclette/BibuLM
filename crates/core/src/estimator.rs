@@ -1,10 +1,11 @@
 use crate::{
     CliFlagValue, FlashAttentionMode, GgufMetadata, GuardrailLevel, KvQuantType, LoadConfig,
-    MemoryComponentBreakdown, MoeOffloadMode,
+    MemoryComponentBreakdown, MoeOffloadMode, parse_gguf_tensor_summary,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MIB: f64 = 1024.0 * 1024.0;
 
@@ -52,6 +53,9 @@ pub struct MemoryEstimate {
     pub vision_available_mib: f64,
     /// Total MTP / NextN head weights in the GGUF in MiB (shown even when MTP is disabled).
     pub mtp_available_mib: f64,
+    /// Total Per-Layer / Engram embedding table size in MiB (including external `--ple`/`--shard` files).
+    #[serde(default)]
+    pub ple_available_mib: f64,
     /// Total dedicated GPU VRAM capacity (MiB) across enabled GPUs.
     #[serde(default)]
     pub hardware_vram_total_mib: f64,
@@ -170,9 +174,13 @@ pub fn estimate_kv_cache_bytes(meta: &GgufMetadata, config: &LoadConfig) -> f64 
         .unwrap_or_else(|| meta.embedding_length.unwrap_or(4096)) as f64;
     let ssm_state = meta.ssm_state_size.unwrap_or(128) as f64;
     let ssm_conv = meta.ssm_conv_kernel.unwrap_or(4).saturating_sub(1).max(1) as f64;
+    let conv_channels = match meta.ssm_group_count {
+        Some(g) if g > 0 => ssm_inner + 2.0 * (g as f64) * ssm_state,
+        _ => ssm_inner * 3.0,
+    };
     // Recurrent state matrix (S) + short conv state per SSM layer (F32), fixed per concurrent slot.
     let per_ssm_layer_bytes =
-        (slots as f64) * (ssm_inner * ssm_state * 4.0 + ssm_inner * 3.0 * ssm_conv * 4.0);
+        (slots as f64) * (ssm_inner * ssm_state * 4.0 + conv_channels * ssm_conv * 4.0);
 
     let shared_kv = (meta.shared_kv_layers.unwrap_or(0) as usize).min(n_layers);
     let owned_kv_layers = n_layers - shared_kv;
@@ -180,13 +188,46 @@ pub fn estimate_kv_cache_bytes(meta: &GgufMetadata, config: &LoadConfig) -> f64 
     let use_mla_compressed = meta.kv_lora_rank.is_some_and(|r| r > 0)
         && config.flash_attention != FlashAttentionMode::Off;
 
-    let attn_layer_bytes = |n_kv_heads: u32, is_swa: bool| -> f64 {
+    let indexer_layer_bytes = |il: Option<usize>, n_kv_heads: u32, dk: f64, is_swa: bool| -> f64 {
+        let Some(layer_idx) = il else {
+            return 0.0;
+        };
+        let has_explicit_layers = !meta.attention_indexer_source_layers.is_empty();
+        let has_indexer_meta = meta.attention_indexer_key_length.is_some_and(|k| k > 0)
+            || meta.attention_indexer_kpool.is_some_and(|kp| kp > 1);
+        let uses_indexer = if has_explicit_layers {
+            meta.attention_indexer_source_layers.contains(&(layer_idx as u32))
+        } else {
+            has_indexer_meta && !is_swa
+        };
+        if !uses_indexer {
+            return 0.0;
+        }
+        let idx_bpe = k_bpe.max(1.0);
+        if let Some(kl) = meta.attention_indexer_key_length.filter(|&k| k > 0) {
+            let idx_heads = meta.attention_indexer_head_count.unwrap_or(1).max(1) as f64;
+            let row_mult = if meta.attention_indexer_kpool.is_some_and(|kp| kp > 1) {
+                2.0
+            } else {
+                1.0
+            };
+            full_tokens * idx_heads * (kl as f64) * row_mult * idx_bpe
+        } else if meta.attention_indexer_kpool.is_some_and(|kp| kp > 1) {
+            // Pooled K side-band plane (`indexer_kpool_row = 2`).
+            full_tokens * (n_kv_heads as f64) * dk * idx_bpe
+        } else {
+            0.0
+        }
+    };
+
+    let attn_layer_bytes = |il: Option<usize>, n_kv_heads: u32, is_swa: bool| -> f64 {
         let tokens = if is_swa { swa_tokens } else { full_tokens };
         if use_mla_compressed {
             let lora = meta.kv_lora_rank.unwrap_or(0) as f64;
             let rope_dim = meta.rope_dimension_count.unwrap_or(64) as f64;
             // MLA with Flash Attention caches compressed K latent + RoPE key; V is absorbed.
-            return tokens * (lora + rope_dim) * k_bpe;
+            return tokens * (lora + rope_dim) * k_bpe
+                + indexer_layer_bytes(il, n_kv_heads, lora + rope_dim, is_swa);
         }
         let (dk, dv) = if meta.kv_lora_rank.is_some_and(|r| r > 0) {
             let dk = meta
@@ -213,6 +254,7 @@ pub fn estimate_kv_cache_bytes(meta: &GgufMetadata, config: &LoadConfig) -> f64 
             (default_head_dim_k, default_head_dim_v)
         };
         tokens * (n_kv_heads as f64) * (dk * k_bpe + dv * v_bpe)
+            + indexer_layer_bytes(il, n_kv_heads, dk, is_swa)
     };
 
     let mut total_bytes = 0.0;
@@ -234,9 +276,9 @@ pub fn estimate_kv_cache_bytes(meta: &GgufMetadata, config: &LoadConfig) -> f64 
                 }
                 continue;
             }
-            total_bytes += attn_layer_bytes(n_kv, layer_uses_swa(meta, il));
+            total_bytes += attn_layer_bytes(Some(il), n_kv, layer_uses_swa(meta, il));
         } else if let Some(interval) = full_attn_interval {
-            // Hybrid SSM / Gated DeltaNet + periodic full-attention architecture (e.g. Qwen3.5).
+            // Hybrid SSM / Gated DeltaNet + periodic full-attention architecture (e.g. Qwen3.5 / Qwen4).
             let interval_usize = interval as usize;
             let is_attn = if n_layers < interval_usize {
                 il == n_layers - 1
@@ -244,12 +286,12 @@ pub fn estimate_kv_cache_bytes(meta: &GgufMetadata, config: &LoadConfig) -> f64 
                 (il + 1) % interval_usize == 0
             };
             if is_attn {
-                total_bytes += attn_layer_bytes(default_kv_heads, layer_uses_swa(meta, il));
+                total_bytes += attn_layer_bytes(Some(il), default_kv_heads, layer_uses_swa(meta, il));
             } else {
                 total_bytes += per_ssm_layer_bytes;
             }
         } else {
-            total_bytes += attn_layer_bytes(default_kv_heads, layer_uses_swa(meta, il));
+            total_bytes += attn_layer_bytes(Some(il), default_kv_heads, layer_uses_swa(meta, il));
         }
     }
 
@@ -262,10 +304,254 @@ pub fn estimate_kv_cache_bytes(meta: &GgufMetadata, config: &LoadConfig) -> f64 
                 (c > 0).then_some(c)
             })
             .unwrap_or(1) as f64;
-        total_bytes += mtp_layers * attn_layer_bytes(default_kv_heads, false);
+        total_bytes += mtp_layers * attn_layer_bytes(None, default_kv_heads, false);
     }
 
     total_bytes
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PleLazyMode {
+    Auto,
+    On,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PleOverride {
+    ExplicitCpu,
+    ExplicitGpu,
+}
+
+fn cli_flag_scalar<'a>(config: &'a LoadConfig, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(CliFlagValue::Value(v)) = config.cli_flags.get(*key) {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
+fn extra_args_tokens(config: &LoadConfig) -> Vec<&str> {
+    config
+        .extra_args
+        .iter()
+        .flat_map(|s| s.split_whitespace())
+        .collect()
+}
+
+fn extra_flag_last_value<'a>(tokens: &[&'a str], flags: &[&str]) -> Option<&'a str> {
+    let mut found = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if flags.contains(&tok) {
+            if let Some(&val) = tokens.get(i + 1) {
+                found = Some(val);
+                i += 2;
+                continue;
+            }
+        } else {
+            for f in flags {
+                if let Some(rest) = tok.strip_prefix(f).and_then(|r| r.strip_prefix('=')) {
+                    found = Some(rest);
+                }
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn collect_external_ple_shard_paths(config: &LoadConfig) -> Vec<PathBuf> {
+    let mut raw_values = Vec::new();
+    for key in ["--shard", "--ple"] {
+        match config.cli_flags.get(key) {
+            Some(CliFlagValue::Value(v)) => raw_values.push(v.as_str()),
+            Some(CliFlagValue::Repeatable(vs)) => {
+                for v in vs {
+                    raw_values.push(v.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    let tokens = extra_args_tokens(config);
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "--shard" || tok == "--ple" {
+            if let Some(&val) = tokens.get(i + 1) {
+                raw_values.push(val);
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = tok
+            .strip_prefix("--shard=")
+            .or_else(|| tok.strip_prefix("--ple="))
+        {
+            raw_values.push(val);
+        }
+        i += 1;
+    }
+
+    raw_values
+        .into_iter()
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn is_ple_override_pattern(pattern: &str) -> bool {
+    let low = pattern.to_ascii_lowercase();
+    low.contains("per_layer_token_embd")
+        || low.contains("ple_ngram_embd")
+        || low.contains("engram")
+        || low.contains("per_layer")
+}
+
+fn classify_ple_buffer(buffer: &str) -> Option<PleOverride> {
+    let trimmed = buffer.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("CPU") || upper == "HOST" || upper.contains("_HOST") {
+        Some(PleOverride::ExplicitCpu)
+    } else {
+        Some(PleOverride::ExplicitGpu)
+    }
+}
+
+fn parse_ple_override(config: &LoadConfig, tokens: &[&str]) -> Option<PleOverride> {
+    let mut found = None;
+    if let MoeOffloadMode::CustomOverrides(rules) = &config.moe_offload {
+        for r in rules {
+            if is_ple_override_pattern(&r.pattern)
+                && let Some(ov) = classify_ple_buffer(&r.buffer)
+            {
+                found = Some(ov);
+            }
+        }
+    }
+
+    let mut raw_rules = Vec::new();
+    for key in ["--override-tensor", "-ot"] {
+        match config.cli_flags.get(key) {
+            Some(CliFlagValue::Value(v)) => raw_rules.push(v.as_str()),
+            Some(CliFlagValue::Repeatable(vs)) => {
+                for v in vs {
+                    raw_rules.push(v.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "-ot" || tok == "--override-tensor" {
+            if let Some(&val) = tokens.get(i + 1) {
+                raw_rules.push(val);
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = tok
+            .strip_prefix("-ot=")
+            .or_else(|| tok.strip_prefix("--override-tensor="))
+        {
+            raw_rules.push(val);
+        }
+        i += 1;
+    }
+
+    for entry in raw_rules.into_iter().flat_map(|s| s.split(',')) {
+        if let Some((pat, buf)) = entry.split_once('=')
+            && is_ple_override_pattern(pat)
+            && let Some(ov) = classify_ple_buffer(buf)
+        {
+            found = Some(ov);
+        }
+    }
+    found
+}
+
+/// Computes `(ple_vram_mib, ple_ram_mib, ple_disk_mib, ple_available_mib)` for Per-Layer / Engram
+/// n-gram embedding tables, matching `llama.cpp` `--lazy-mode`, `--load-mode`, `--shard`/`--ple`, and `-ot` rules.
+fn estimate_ple_placement(
+    meta: &GgufMetadata,
+    config: &LoadConfig,
+    ngl: u32,
+    total_layers: u32,
+) -> (f64, f64, f64, f64) {
+    const LAZY_AUTO_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+    let mut ple_bytes = meta.tensor_summary.per_layer_embd_bytes;
+
+    let mut seen_shards: HashSet<PathBuf> = meta
+        .shard_paths
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    for ext_path in collect_external_ple_shard_paths(config) {
+        if !ext_path.is_file() {
+            continue;
+        }
+        let canon = fs::canonicalize(&ext_path).unwrap_or_else(|_| ext_path.clone());
+        if !seen_shards.insert(canon) {
+            continue;
+        }
+        if let Ok(sum) = parse_gguf_tensor_summary(&ext_path) {
+            ple_bytes = ple_bytes.saturating_add(sum.per_layer_embd_bytes);
+        }
+    }
+
+    if ple_bytes == 0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+
+    let tokens = extra_args_tokens(config);
+    let load_mode = cli_flag_scalar(config, &["--load-mode", "-lm"])
+        .or_else(|| extra_flag_last_value(&tokens, &["--load-mode", "-lm"]));
+    let mmap_enabled = match load_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("none" | "mlock" | "dio") => false,
+        Some("auto" | "mmap" | "mmap+mlock") => true,
+        _ => {
+            if tokens.contains(&"--no-mmap") || config.direct_io {
+                false
+            } else {
+                config.use_mmap
+            }
+        }
+    };
+
+    let lazy_str = cli_flag_scalar(config, &["--lazy-mode", "-lzm"])
+        .or_else(|| extra_flag_last_value(&tokens, &["--lazy-mode", "-lzm"]));
+    let lazy_mode = match lazy_str.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("on") => PleLazyMode::On,
+        Some("off") => PleLazyMode::Off,
+        _ => PleLazyMode::Auto,
+    };
+
+    let explicit_override = parse_ple_override(config, &tokens);
+    let ple_mib = ple_bytes as f64 / MIB;
+    let is_lazy = mmap_enabled
+        && match lazy_mode {
+            PleLazyMode::On => true,
+            PleLazyMode::Off => false,
+            PleLazyMode::Auto => ple_bytes > LAZY_AUTO_THRESHOLD_BYTES,
+        };
+
+    match explicit_override {
+        Some(PleOverride::ExplicitGpu) => (ple_mib, 0.0, 0.0, ple_mib),
+        _ if is_lazy => (0.0, 0.0, ple_mib, ple_mib),
+        Some(PleOverride::ExplicitCpu) => (0.0, ple_mib, 0.0, ple_mib),
+        None if ngl == 0 => (0.0, ple_mib, 0.0, ple_mib),
+        None if ngl >= total_layers => (ple_mib, 0.0, 0.0, ple_mib),
+        None => (0.0, ple_mib, 0.0, ple_mib),
+    }
 }
 
 /// Estimates Vision projector (`mmproj`) footprint (weights + vision graph scratch) from byte size in MiB.
@@ -514,13 +800,18 @@ pub fn estimate_memory_usage_with_sizes(
         (0.0, kv_bytes / MIB)
     };
 
+    let (ple_vram_mib, ple_ram_mib, ple_disk_mib, ple_available_mib) =
+        estimate_ple_placement(meta, config, ngl, total_layers);
+
     let dense_vram_mib = dense_vram_bytes / MIB;
     let dense_ram_mib = dense_ram_bytes / MIB;
     let moe_experts_vram_mib = moe_vram_bytes / MIB;
     let moe_experts_ram_mib = moe_ram_bytes / MIB;
 
-    let weights_vram_mib = dense_vram_mib + moe_experts_vram_mib + mtp_vram_mib + vision_vram_mib;
-    let weights_ram_mib = dense_ram_mib + moe_experts_ram_mib + mtp_ram_mib + vision_ram_mib;
+    let weights_vram_mib =
+        dense_vram_mib + moe_experts_vram_mib + mtp_vram_mib + ple_vram_mib + vision_vram_mib;
+    let weights_ram_mib =
+        dense_ram_mib + moe_experts_ram_mib + mtp_ram_mib + ple_ram_mib + vision_ram_mib;
 
     let compute_mib = estimate_compute_buffer_mib(meta, config);
     let (compute_vram_mib, compute_ram_mib) = if ngl > 0 {
@@ -537,6 +828,9 @@ pub fn estimate_memory_usage_with_sizes(
         moe_experts_ram_mib,
         mtp_vram_mib,
         mtp_ram_mib,
+        ple_vram_mib,
+        ple_ram_mib,
+        ple_disk_mib,
         vision_vram_mib,
         vision_ram_mib,
         kv_cache_vram_mib: kv_vram_mib,
@@ -651,6 +945,7 @@ pub fn estimate_memory_usage_with_sizes(
         breakdown,
         vision_available_mib,
         mtp_available_mib,
+        ple_available_mib,
         hardware_vram_total_mib: live_ctx.hardware_vram_total_mib,
         current_vram_used_mib: live_ctx.current_vram_used_mib,
         available_vram_mib: live_ctx.available_vram_mib,
@@ -724,8 +1019,10 @@ pub fn auto_fit_moe_with_sizes(
     } else {
         0.0
     };
+    let total_layers = meta.effective_layer_count().unwrap_or(32).max(1);
+    let (ple_vram_mib, _, _, _) = estimate_ple_placement(meta, config, total_layers, total_layers);
     let compute_mib = estimate_compute_buffer_mib(meta, config);
-    let fixed_vram_mib = hot_mib + vision_mib + mtp_mib + kv_mib + compute_mib;
+    let fixed_vram_mib = hot_mib + ple_vram_mib + vision_mib + mtp_mib + kv_mib + compute_mib;
 
     let total_experts_mib = meta.tensor_summary.total_routed_expert_bytes() as f64 / MIB;
     if fixed_vram_mib + total_experts_mib <= target_vram_mib {
@@ -843,6 +1140,13 @@ mod tests {
             ssm_time_step_rank: None,
             nextn_predict_layers: None,
             has_mtp: false,
+            has_per_layer_embd: false,
+            ple_layers: Vec::new(),
+            ple_ngram_size: None,
+            attention_indexer_head_count: None,
+            attention_indexer_key_length: None,
+            attention_indexer_kpool: None,
+            attention_indexer_source_layers: Vec::new(),
             chat_template: None,
             supports_reasoning: true,
             supports_reasoning_effort: false,
@@ -859,6 +1163,7 @@ mod tests {
                 per_layer_routed_expert_bytes: per_layer_exp,
                 per_layer_mtp_bytes: BTreeMap::new(),
                 non_layer_mtp_bytes: 0,
+                per_layer_embd_bytes: 0,
                 total_tensor_bytes: total,
                 total_parameters: 30_000_000_000,
             },
@@ -1057,5 +1362,157 @@ mod tests {
             est.breakdown.mtp_vram_mib
         );
         assert_eq!(est.breakdown.mtp_ram_mib, 0.0);
+    }
+
+    #[test]
+    fn qwen4_engram_lazy_cpu_gpu_and_qsa_kv_estimation() {
+        let mut meta = sample_moe_meta();
+        meta.architecture = Some("qwen4".into());
+        meta.name = Some("Qwen4-35B-A3B".into());
+        meta.block_count = Some(40);
+        meta.effective_block_count = Some(40);
+        meta.head_count = Some(16);
+        meta.head_count_kv = Some(2);
+        meta.key_length = Some(256);
+        meta.value_length = Some(256);
+        meta.full_attention_interval = Some(4);
+        meta.ssm_state_size = Some(128);
+        meta.ssm_inner_size = Some(4096);
+        meta.ssm_conv_kernel = Some(4);
+        meta.ssm_group_count = Some(16);
+        meta.has_per_layer_embd = true;
+        meta.ple_layers = vec![2];
+        meta.ple_ngram_size = Some(3);
+        meta.attention_indexer_head_count = Some(4);
+        meta.attention_indexer_key_length = Some(64);
+        meta.attention_indexer_kpool = Some(4);
+
+        // Shrink per-layer hot/MoE to realistic Qwen4-35B-A3B Q4 (~2.5 GiB hot, ~12.8 GiB routed)
+        // and add a 14 GiB Engram table (> 4 GiB auto-lazy threshold).
+        meta.tensor_summary.per_layer_hot_bytes.clear();
+        meta.tensor_summary.per_layer_routed_expert_bytes.clear();
+        for i in 0..40 {
+            meta.tensor_summary
+                .per_layer_hot_bytes
+                .insert(i, 50 * 1024 * 1024);
+            meta.tensor_summary
+                .per_layer_routed_expert_bytes
+                .insert(i, 320 * 1024 * 1024);
+        }
+        let engram_14g: u64 = 14 * 1024 * 1024 * 1024;
+        meta.tensor_summary.per_layer_embd_bytes = engram_14g;
+        meta.tensor_summary.total_tensor_bytes = meta.tensor_summary.non_layer_hot_bytes
+            + meta.tensor_summary.per_layer_hot_bytes.values().sum::<u64>()
+            + meta.tensor_summary.per_layer_routed_expert_bytes.values().sum::<u64>()
+            + engram_14g;
+
+        // 1. Default config (use_mmap=true, implicit --lazy-mode auto):
+        // 14 GiB > 4 GiB -> lazy disk-streamed; 0 VRAM, 0 RAM, ~14 GiB ple_disk_mib.
+        let mut cfg = LoadConfig::new("qwen4-35b-a3b.gguf");
+        cfg.ctx_size = 32768;
+        let est_auto = estimate_memory_usage(&meta, &cfg, 16000.0, 32000.0, GuardrailLevel::Off);
+        assert_eq!(est_auto.breakdown.ple_vram_mib, 0.0);
+        assert_eq!(est_auto.breakdown.ple_ram_mib, 0.0);
+        assert!((est_auto.breakdown.ple_disk_mib - 14.0 * 1024.0).abs() < 0.01);
+        assert!((est_auto.ple_available_mib - 14.0 * 1024.0).abs() < 0.01);
+        // auto_fit_moe must NOT treat the lazy 14 GiB Engram as fixed VRAM
+        assert!(matches!(
+            auto_fit_moe(&meta, &cfg, 16000.0, 768.0),
+            MoeOffloadMode::FirstNLayersExpertsCpu(_)
+        ));
+
+        // QSA indexer cache adds measurable KV overhead vs no-indexer Qwen3.5 baseline
+        let kv_with_idx = estimate_kv_cache_bytes(&meta, &cfg);
+        let mut meta_no_idx = meta.clone();
+        meta_no_idx.attention_indexer_head_count = None;
+        meta_no_idx.attention_indexer_key_length = None;
+        meta_no_idx.attention_indexer_kpool = None;
+        let kv_without_idx = estimate_kv_cache_bytes(&meta_no_idx, &cfg);
+        assert!(kv_with_idx > kv_without_idx);
+
+        // 2. --lazy-mode off + -ot per_layer_token_embd=CPU -> resident in RAM
+        let mut cfg_cpu = cfg.clone();
+        cfg_cpu
+            .cli_flags
+            .insert("--lazy-mode".into(), CliFlagValue::Value("off".into()));
+        cfg_cpu.moe_offload = MoeOffloadMode::CustomOverrides(vec![crate::TensorOverride {
+            pattern: "per_layer_token_embd".into(),
+            buffer: "CPU".into(),
+        }]);
+        let est_cpu =
+            estimate_memory_usage(&meta, &cfg_cpu, 16000.0, 32000.0, GuardrailLevel::Off);
+        assert_eq!(est_cpu.breakdown.ple_vram_mib, 0.0);
+        assert!((est_cpu.breakdown.ple_ram_mib - 14.0 * 1024.0).abs() < 0.01);
+        assert_eq!(est_cpu.breakdown.ple_disk_mib, 0.0);
+
+        // 3. -ot per_layer_token_embd=CUDA0 -> explicit GPU placement overrides lazy-mode
+        let mut cfg_gpu = cfg.clone();
+        cfg_gpu
+            .extra_args
+            .push("-ot per_layer_token_embd=CUDA0".into());
+        let est_gpu =
+            estimate_memory_usage(&meta, &cfg_gpu, 16000.0, 32000.0, GuardrailLevel::Off);
+        assert!((est_gpu.breakdown.ple_vram_mib - 14.0 * 1024.0).abs() < 0.01);
+        assert_eq!(est_gpu.breakdown.ple_ram_mib, 0.0);
+        assert_eq!(est_gpu.breakdown.ple_disk_mib, 0.0);
+
+        // 4. Small PLE (<= 4 GiB, e.g. 2 GiB): resident on auto, lazy-disk when --lazy-mode on
+        let mut meta_small_ple = meta.clone();
+        meta_small_ple.tensor_summary.per_layer_embd_bytes = 2 * 1024 * 1024 * 1024;
+        let est_small_auto =
+            estimate_memory_usage(&meta_small_ple, &cfg, 24000.0, 32000.0, GuardrailLevel::Off);
+        assert!((est_small_auto.breakdown.ple_vram_mib - 2048.0).abs() < 0.01);
+        assert_eq!(est_small_auto.breakdown.ple_disk_mib, 0.0);
+
+        let mut cfg_lazy_on = cfg.clone();
+        cfg_lazy_on
+            .cli_flags
+            .insert("--lazy-mode".into(), CliFlagValue::Value("on".into()));
+        let est_small_on = estimate_memory_usage(
+            &meta_small_ple,
+            &cfg_lazy_on,
+            24000.0,
+            32000.0,
+            GuardrailLevel::Off,
+        );
+        assert_eq!(est_small_on.breakdown.ple_vram_mib, 0.0);
+        assert!((est_small_on.breakdown.ple_disk_mib - 2048.0).abs() < 0.01);
+
+        // 5. External --ple <temp_engram.gguf> shard is parsed when main GGUF has 0 PLE bytes
+        let ext_path =
+            std::env::temp_dir().join(format!("test_ext_engram_{}.gguf", uuid::Uuid::new_v4()));
+        let mut ext_data = Vec::new();
+        ext_data.extend_from_slice(b"GGUF");
+        ext_data.extend_from_slice(&3u32.to_le_bytes());
+        ext_data.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+        ext_data.extend_from_slice(&0u64.to_le_bytes()); // 0 kv
+        let tname = "per_layer_token_embd.weight";
+        ext_data.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        ext_data.extend_from_slice(tname.as_bytes());
+        ext_data.extend_from_slice(&2u32.to_le_bytes());
+        ext_data.extend_from_slice(&256u64.to_le_bytes());
+        ext_data.extend_from_slice(&1024u64.to_le_bytes());
+        ext_data.extend_from_slice(&20u32.to_le_bytes()); // IQ4_NL (18 bytes / 32 elems)
+        ext_data.extend_from_slice(&0u64.to_le_bytes());
+        fs::write(&ext_path, &ext_data).unwrap();
+
+        let mut meta_no_ple = meta.clone();
+        meta_no_ple.tensor_summary.per_layer_embd_bytes = 0;
+        let mut cfg_ext = cfg.clone();
+        cfg_ext.cli_flags.insert(
+            "--ple".into(),
+            CliFlagValue::Value(ext_path.to_string_lossy().into_owned()),
+        );
+        let est_ext = estimate_memory_usage(
+            &meta_no_ple,
+            &cfg_ext,
+            24000.0,
+            32000.0,
+            GuardrailLevel::Off,
+        );
+        let _ = fs::remove_file(&ext_path);
+        let expected_ext_mib = (256 * 1024 / 32 * 18) as f64 / MIB;
+        assert!((est_ext.ple_available_mib - expected_ext_mib).abs() < 0.001);
+        assert!((est_ext.breakdown.ple_vram_mib - expected_ext_mib).abs() < 0.001);
     }
 }

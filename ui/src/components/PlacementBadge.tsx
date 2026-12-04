@@ -168,6 +168,23 @@ export const ComponentBreakdownView: React.FC<{
     });
   }
 
+  const pleVram = breakdown.ple_vram_mib ?? 0;
+  const pleRam = breakdown.ple_ram_mib ?? 0;
+  const pleDisk = breakdown.ple_disk_mib ?? 0;
+  if (pleVram > 0.5 || pleRam > 0.5 || pleDisk > 0.5) {
+    items.push({
+      key: 'ple',
+      label: 'Engram / PLE',
+      vram: pleVram,
+      ram: pleRam,
+      color: 'bg-[#f97316]',
+      mutedNote:
+        pleVram <= 0.5 && pleRam <= 0.5 && pleDisk > 0.5
+          ? `Lazy disk (${formatMiB(pleDisk)})`
+          : undefined,
+    });
+  }
+
   if (
     breakdown.vision_vram_mib > 0.5 ||
     breakdown.vision_ram_mib > 0.5 ||

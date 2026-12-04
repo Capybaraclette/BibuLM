@@ -58,6 +58,10 @@ pub enum GgmlType {
     Tq1_0,
     Tq2_0,
     Mxfp4,
+    Nvfp4,
+    Q1_0,
+    Q2_0,
+    F8E4m3,
     Unknown(u32),
 }
 
@@ -96,6 +100,10 @@ impl GgmlType {
             34 => Self::Tq1_0,
             35 => Self::Tq2_0,
             39 => Self::Mxfp4,
+            40 => Self::Nvfp4,
+            41 => Self::Q1_0,
+            42 => Self::Q2_0,
+            43 => Self::F8E4m3,
             other => Self::Unknown(other),
         }
     }
@@ -106,7 +114,7 @@ impl GgmlType {
             Self::F32 => (1, 4),
             Self::F16 | Self::Bf16 | Self::I16 => (1, 2),
             Self::F64 | Self::I64 => (1, 8),
-            Self::I8 => (1, 1),
+            Self::I8 | Self::F8E4m3 => (1, 1),
             Self::I32 => (1, 4),
             Self::Q4_0 | Self::Iq4Nl => (32, 18),
             Self::Q4_1 => (32, 20),
@@ -131,6 +139,9 @@ impl GgmlType {
             Self::Tq1_0 => (256, 54),
             Self::Tq2_0 => (256, 66),
             Self::Mxfp4 => (32, 17),
+            Self::Nvfp4 => (64, 36),
+            Self::Q1_0 => (128, 18),
+            Self::Q2_0 => (64, 18),
             Self::Unknown(_) => (32, 18), // conservative ~4.5 bpw fallback
         }
     }
@@ -160,6 +171,10 @@ pub struct TensorMemorySummary {
     pub per_layer_mtp_bytes: BTreeMap<u32, u64>,
     /// Standalone non-block MTP tensors (e.g., `mtp.*` / `nextn.*` without `blk.X` prefix).
     pub non_layer_mtp_bytes: u64,
+    /// Per-layer / Engram n-gram embedding lookup tables (e.g. `per_layer_token_embd.weight`, `ple_ngram_embd*`).
+    /// Excluded from `non_layer_hot_bytes` and `total_hot_bytes()` because llama.cpp streams them lazily from disk or keeps them on CPU.
+    #[serde(default)]
+    pub per_layer_embd_bytes: u64,
     /// Total tensor bytes across all parsed shards.
     pub total_tensor_bytes: u64,
     /// Total parameter element count summed across tensors.
@@ -269,6 +284,20 @@ pub struct GgufMetadata {
     pub nextn_predict_layers: Option<u32>,
     #[serde(default)]
     pub has_mtp: bool,
+    #[serde(default)]
+    pub has_per_layer_embd: bool,
+    #[serde(default)]
+    pub ple_layers: Vec<u32>,
+    #[serde(default)]
+    pub ple_ngram_size: Option<u32>,
+    #[serde(default)]
+    pub attention_indexer_head_count: Option<u32>,
+    #[serde(default)]
+    pub attention_indexer_key_length: Option<u32>,
+    #[serde(default)]
+    pub attention_indexer_kpool: Option<u32>,
+    #[serde(default)]
+    pub attention_indexer_source_layers: Vec<u32>,
     pub chat_template: Option<String>,
     pub supports_reasoning: bool,
     pub supports_reasoning_effort: bool,
@@ -445,6 +474,25 @@ pub fn parse_gguf_file(path: &Path) -> Result<GgufMetadata, GgufError> {
         .or_else(|| arch_key("mtp_num_hidden_layers"))
         .or_else(|| arch_key("num_nextn_predict_layers"))
         .and_then(ScalarValue::as_u32);
+    let ple_layers = arch_key("ple.layers")
+        .and_then(ScalarValue::as_u32_vec)
+        .unwrap_or_default();
+    let ple_ngram_size = arch_key("ple.ngram_size").and_then(ScalarValue::as_u32);
+    let has_per_layer_embd = summary.per_layer_embd_bytes > 0
+        || !ple_layers.is_empty()
+        || ple_ngram_size.is_some()
+        || arch_key("engram.pad_token_id").is_some()
+        || arch_key("embedding_length_per_layer").is_some();
+    let attention_indexer_head_count = arch_key("attention.indexer.head_count")
+        .or_else(|| arch_key("attention.indexer_head_count"))
+        .and_then(ScalarValue::as_u32);
+    let attention_indexer_key_length = arch_key("attention.indexer.key_length")
+        .or_else(|| arch_key("attention.indexer_key_length"))
+        .and_then(ScalarValue::as_u32);
+    let attention_indexer_kpool = arch_key("attention.indexer.kpool").and_then(ScalarValue::as_u32);
+    let attention_indexer_source_layers = arch_key("attention.indexer.source_layers")
+        .and_then(ScalarValue::as_u32_vec)
+        .unwrap_or_default();
 
     // Consolidate any whole MTP/NextN transformer blocks (e.g. blk.64.* when blk.64.nextn.* exists
     // or blk.{idx >= block_count} when nextn_predict_layers > 0) so their attention/FFN weights
@@ -545,6 +593,13 @@ pub fn parse_gguf_file(path: &Path) -> Result<GgufMetadata, GgufError> {
         ssm_time_step_rank,
         nextn_predict_layers,
         has_mtp,
+        has_per_layer_embd,
+        ple_layers,
+        ple_ngram_size,
+        attention_indexer_head_count,
+        attention_indexer_key_length,
+        attention_indexer_kpool,
+        attention_indexer_source_layers,
         chat_template,
         supports_reasoning,
         supports_reasoning_effort,
@@ -557,6 +612,11 @@ pub fn parse_gguf_file(path: &Path) -> Result<GgufMetadata, GgufError> {
         tensor_count,
         tensor_summary: summary,
     })
+}
+
+/// Parses only the tensor table of a single GGUF shard (e.g. an external `--ple`/`--shard` Engram file).
+pub fn parse_gguf_tensor_summary(path: &Path) -> Result<TensorMemorySummary, GgufError> {
+    parse_single_shard(path, false).map(|(_, _, _, s)| s)
 }
 
 fn parse_single_shard(
@@ -639,11 +699,12 @@ fn parse_single_shard(
 }
 
 fn should_keep_kv_key(key: &str) -> bool {
-    // Keep all scalar model metadata & chat template; skip massive tokenizer vocab arrays.
+    // Keep all scalar model metadata & chat template; skip massive tokenizer vocab and engram token_map arrays.
     !key.starts_with("tokenizer.ggml.tokens")
         && !key.starts_with("tokenizer.ggml.scores")
         && !key.starts_with("tokenizer.ggml.token_type")
         && !key.starts_with("tokenizer.ggml.merges")
+        && !key.ends_with(".token_map")
 }
 
 fn classify_tensor(name: &str, nbytes: u64, summary: &mut TensorMemorySummary) {
@@ -653,6 +714,8 @@ fn classify_tensor(name: &str, nbytes: u64, summary: &mut TensorMemorySummary) {
     {
         if is_mtp_tensor_name(tensor_part) {
             *summary.per_layer_mtp_bytes.entry(layer_idx).or_insert(0) += nbytes;
+        } else if is_per_layer_embd_tensor_name(tensor_part) {
+            summary.per_layer_embd_bytes = summary.per_layer_embd_bytes.saturating_add(nbytes);
         } else if is_routed_moe_expert_tensor(tensor_part) {
             *summary
                 .per_layer_routed_expert_bytes
@@ -666,9 +729,34 @@ fn classify_tensor(name: &str, nbytes: u64, summary: &mut TensorMemorySummary) {
         }
     } else if is_mtp_tensor_name(name) {
         summary.non_layer_mtp_bytes = summary.non_layer_mtp_bytes.saturating_add(nbytes);
+    } else if is_per_layer_embd_tensor_name(name) {
+        summary.per_layer_embd_bytes = summary.per_layer_embd_bytes.saturating_add(nbytes);
     } else {
         summary.non_layer_hot_bytes = summary.non_layer_hot_bytes.saturating_add(nbytes);
     }
+}
+
+/// Identifies massive Per-Layer Embedding / Engram n-gram lookup tables (`per_layer_token_embd`,
+/// `ple_ngram_embd`, `engram_embd`, etc.), excluding small dense projections (`ple_conv1d`, `per_layer_proj`, `hc_*`).
+pub fn is_per_layer_embd_tensor_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    if low.contains("ple_conv")
+        || low.contains("per_layer_inp_gate")
+        || low.contains("per_layer_proj")
+        || low.contains("hc_")
+    {
+        return false;
+    }
+    low.starts_with("per_layer_token_embd")
+        || low.starts_with("ple_ngram_embd")
+        || low.starts_with("engram_embd")
+        || low.starts_with("engram_table")
+        || low.starts_with("engram.weight")
+        || low.contains(".per_layer_token_embd")
+        || low.contains(".ple_ngram_embd")
+        || low.contains(".engram_embd")
+        || low.contains(".engram_table")
+        || low.contains(".engram.weight")
 }
 
 /// Identifies Multi-Token Prediction (MTP / NextN) tensor names.
@@ -742,6 +830,7 @@ pub fn is_routed_moe_expert_tensor(tensor_part: &str) -> bool {
 fn merge_tensor_summary(dst: &mut TensorMemorySummary, src: TensorMemorySummary) {
     dst.non_layer_hot_bytes = dst.non_layer_hot_bytes.saturating_add(src.non_layer_hot_bytes);
     dst.non_layer_mtp_bytes = dst.non_layer_mtp_bytes.saturating_add(src.non_layer_mtp_bytes);
+    dst.per_layer_embd_bytes = dst.per_layer_embd_bytes.saturating_add(src.per_layer_embd_bytes);
     dst.total_tensor_bytes = dst.total_tensor_bytes.saturating_add(src.total_tensor_bytes);
     dst.total_parameters = dst.total_parameters.saturating_add(src.total_parameters);
     for (k, v) in src.per_layer_hot_bytes {
@@ -777,6 +866,7 @@ fn inspect_chat_template(
     let name_suggests_reasoning = name_hint.contains("deepseek-r1")
         || name_hint.contains("qwq")
         || name_hint.contains("qwen3")
+        || name_hint.contains("qwen4")
         || name_hint.contains("thinking")
         || name_hint.contains("reasoning")
         || name_hint.contains("gemma-4")
@@ -1044,9 +1134,10 @@ pub fn infer_quant_from_filename(path: &Path) -> Option<String> {
     let upper = path.file_stem()?.to_str()?.to_ascii_uppercase();
     const KNOWN: &[&str] = &[
         "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S",
-        "IQ3_M", "IQ4_NL", "IQ4_XS", "Q2_K_XL", "Q2_K_S", "Q2_K", "Q3_K_XL", "Q3_K_L", "Q3_K_M",
-        "Q3_K_S", "Q4_K_XL", "Q4_K_M", "Q4_K_S", "Q4_0", "Q4_1", "Q5_K_XL", "Q5_K_M", "Q5_K_S",
-        "Q5_0", "Q5_1", "Q6_K_XL", "Q6_K", "Q8_K_XL", "Q8_0", "MXFP4", "BF16", "F16", "F32",
+        "IQ3_M", "IQ4_NL", "IQ4_XS", "Q1_0", "Q2_K_XL", "Q2_K_S", "Q2_K", "Q2_0", "Q3_K_XL",
+        "Q3_K_L", "Q3_K_M", "Q3_K_S", "Q4_K_XL", "Q4_K_M", "Q4_K_S", "Q4_0", "Q4_1", "Q5_K_XL",
+        "Q5_K_M", "Q5_K_S", "Q5_0", "Q5_1", "Q6_K_XL", "Q6_K", "Q8_K_XL", "Q8_0", "NVFP4",
+        "MXFP4", "F8_E4M3", "BF16", "F16", "F32",
     ];
     for q in KNOWN {
         if upper.contains(q) {
@@ -1451,6 +1542,13 @@ mod tests {
                 ssm_time_step_rank: None,
                 nextn_predict_layers: None,
                 has_mtp: false,
+                has_per_layer_embd: false,
+                ple_layers: Vec::new(),
+                ple_ngram_size: None,
+                attention_indexer_head_count: None,
+                attention_indexer_key_length: None,
+                attention_indexer_kpool: None,
+                attention_indexer_source_layers: Vec::new(),
                 chat_template: None,
                 supports_reasoning: false,
                 supports_reasoning_effort: false,
@@ -1600,5 +1698,115 @@ mod tests {
         assert_eq!(parsed.key_length_swa, Some(256));
         assert_eq!(parsed.value_length_swa, Some(256));
         assert_eq!(parsed.shared_kv_layers, Some(2));
+    }
+
+    #[test]
+    fn parses_qwen4_engram_split_shards_qsa_and_new_ggml_types() {
+        let dir = std::env::temp_dir().join(format!("test_qwen4_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let shard1 = dir.join("Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf");
+        let shard2 = dir.join("Qwen4-35B-A3B-Q4_K_M-00002-of-00002.gguf");
+
+        // Shard 1: Qwen4 metadata, large token_map (>1024 elems), core/MoE/PLE-conv/HC tensors + new GGML types
+        let mut s1 = Vec::new();
+        s1.extend_from_slice(b"GGUF");
+        s1.extend_from_slice(&3u32.to_le_bytes());
+        s1.extend_from_slice(&8u64.to_le_bytes()); // 8 tensors
+        s1.extend_from_slice(&14u64.to_le_bytes()); // 14 kv pairs
+
+        write_kv_str(&mut s1, "general.architecture", "qwen4");
+        write_kv_str(&mut s1, "general.name", "Qwen4-35B-A3B");
+        write_kv_u32(&mut s1, "qwen4.block_count", 40);
+        write_kv_u32(&mut s1, "qwen4.full_attention_interval", 4);
+        write_kv_u32(&mut s1, "qwen4.ssm.state_size", 128);
+        write_kv_u32(&mut s1, "qwen4.ssm.inner_size", 4096);
+        write_kv_u32(&mut s1, "qwen4.ssm.group_count", 16);
+        write_kv_u32(&mut s1, "qwen4.attention.head_count", 16);
+        write_kv_u32(&mut s1, "qwen4.attention.head_count_kv", 2);
+        write_kv_u32(&mut s1, "qwen4.attention.indexer.kpool", 4);
+        write_kv_u32(&mut s1, "qwen4.attention.indexer.head_count", 4);
+        write_kv_u32(&mut s1, "qwen4.attention.indexer.key_length", 64);
+        write_kv_u32(&mut s1, "qwen4.ple.ngram_size", 3);
+        // qwen4.ple.layers = [2]
+        write_str(&mut s1, "qwen4.ple.layers");
+        s1.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        s1.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        s1.extend_from_slice(&1u64.to_le_bytes());
+        s1.extend_from_slice(&2u32.to_le_bytes());
+        // Large token_map array (> 1024 entries) skipped cleanly via should_keep_kv_key
+        // Wait: kv_count is 14 above; let's verify exact count: 13 written + 1 below = 14!
+        // Let's double check:
+        // 1 general.architecture, 2 general.name, 3 block_count, 4 full_attention_interval,
+        // 5 ssm.state_size, 6 ssm.inner_size, 7 ssm.group_count, 8 head_count, 9 head_count_kv,
+        // 10 indexer.kpool, 11 indexer.head_count, 12 indexer.key_length, 13 ple.ngram_size, 14 ple.layers.
+        // So let's bump kv_count to 15 and write engram.token_map:
+        // Actually let's patch the kv_count bytes directly or write 15 up front!
+        let kv_count_offset = 4 + 4 + 8;
+        s1[kv_count_offset..kv_count_offset + 8].copy_from_slice(&15u64.to_le_bytes());
+        write_str(&mut s1, "qwen4.engram.token_map");
+        s1.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        s1.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        s1.extend_from_slice(&2048u64.to_le_bytes());
+        for i in 0..2048u32 {
+            s1.extend_from_slice(&i.to_le_bytes());
+        }
+
+        // Tensors in shard 1:
+        write_tensor(&mut s1, "token_embd.weight", &[2048, 1024], 12); // hot non-layer
+        write_tensor(&mut s1, "blk.2.ple_conv1d.weight", &[2048, 4], 30); // small dense PLE conv -> hot
+        write_tensor(&mut s1, "blk.0.hc_alpha.weight", &[64, 4], 30); // hyper-connection -> hot
+        write_tensor(&mut s1, "blk.0.ffn_gate_exps.weight", &[2048, 512, 8], 12); // routed MoE
+        write_tensor(&mut s1, "blk.1.attn_q.weight", &[64, 1], 40); // Nvfp4: 64 elems -> 36 bytes
+        write_tensor(&mut s1, "blk.1.attn_k.weight", &[128, 1], 41); // Q1_0: 128 elems -> 18 bytes
+        write_tensor(&mut s1, "blk.1.attn_v.weight", &[64, 1], 42); // Q2_0: 64 elems -> 18 bytes
+        write_tensor(&mut s1, "blk.1.attn_output.weight", &[256, 1], 43); // F8E4m3: 256 elems -> 256 bytes
+
+        // Shard 2: standalone Engram / PLE lookup table
+        let mut s2 = Vec::new();
+        s2.extend_from_slice(b"GGUF");
+        s2.extend_from_slice(&3u32.to_le_bytes());
+        s2.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+        s2.extend_from_slice(&0u64.to_le_bytes()); // 0 kv pairs
+        write_tensor(&mut s2, "per_layer_token_embd.weight", &[256, 1024], 20); // IQ4_NL
+
+        File::create(&shard1).unwrap().write_all(&s1).unwrap();
+        File::create(&shard2).unwrap().write_all(&s2).unwrap();
+
+        let meta = parse_gguf_file(&shard1).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(meta.shard_paths.len(), 2);
+        assert_eq!(meta.architecture.as_deref(), Some("qwen4"));
+        assert!(meta.supports_reasoning);
+        assert!(meta.has_per_layer_embd);
+        assert_eq!(meta.ple_layers, vec![2]);
+        assert_eq!(meta.ple_ngram_size, Some(3));
+        assert_eq!(meta.attention_indexer_kpool, Some(4));
+        assert_eq!(meta.attention_indexer_head_count, Some(4));
+        assert_eq!(meta.attention_indexer_key_length, Some(64));
+
+        // Engram table goes into per_layer_embd_bytes, NOT non_layer_hot_bytes
+        assert_eq!(
+            meta.tensor_summary.per_layer_embd_bytes,
+            GgmlType::Iq4Nl.tensor_bytes(256 * 1024)
+        );
+        assert_eq!(
+            meta.tensor_summary.non_layer_hot_bytes,
+            GgmlType::Q4K.tensor_bytes(2048 * 1024)
+        );
+        // ple_conv1d and hc_alpha remain in per_layer_hot_bytes
+        assert_eq!(
+            meta.tensor_summary.per_layer_hot_bytes[&2],
+            GgmlType::Bf16.tensor_bytes(2048 * 4)
+        );
+        assert_eq!(
+            meta.tensor_summary.per_layer_hot_bytes[&0],
+            GgmlType::Bf16.tensor_bytes(64 * 4)
+        );
+        // Exact byte accounting for NVFP4 (36), Q1_0 (18), Q2_0 (18), F8_E4M3 (256)
+        assert_eq!(
+            meta.tensor_summary.per_layer_hot_bytes[&1],
+            36 + 18 + 18 + 256
+        );
     }
 }

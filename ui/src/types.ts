@@ -384,6 +384,9 @@ export interface MemoryComponentBreakdown {
   moe_experts_ram_mib: number;
   mtp_vram_mib: number;
   mtp_ram_mib: number;
+  ple_vram_mib?: number;
+  ple_ram_mib?: number;
+  ple_disk_mib?: number;
   vision_vram_mib: number;
   vision_ram_mib: number;
   kv_cache_vram_mib: number;
@@ -416,6 +419,7 @@ export interface TensorMemorySummary {
   per_layer_routed_expert_bytes: Record<string, number>;
   per_layer_mtp_bytes: Record<string, number>;
   non_layer_mtp_bytes: number;
+  per_layer_embd_bytes?: number;
   total_tensor_bytes: number;
   total_parameters: number;
 }
@@ -461,6 +465,12 @@ export interface GgufMetadata {
   ssm_time_step_rank: number | null;
   nextn_predict_layers: number | null;
   has_mtp: boolean;
+  has_per_layer_embd?: boolean;
+  ple_layers?: number[];
+  ple_ngram_size?: number | null;
+  attention_indexer_head_count?: number | null;
+  attention_indexer_key_length?: number | null;
+  attention_indexer_kpool?: number | null;
   chat_template: string | null;
   supports_reasoning: boolean;
   supports_reasoning_effort: boolean;
@@ -530,6 +540,7 @@ export interface MemoryEstimate {
   breakdown: MemoryComponentBreakdown;
   vision_available_mib: number;
   mtp_available_mib: number;
+  ple_available_mib?: number;
   hardware_vram_total_mib: number;
   current_vram_used_mib: number;
   available_vram_mib: number;

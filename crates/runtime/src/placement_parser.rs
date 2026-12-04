@@ -109,8 +109,12 @@ pub fn parse_placement_line(report: &mut MemoryPlacementReport, raw_line: &str) 
     } else if let Some(alloc) = parse_buffer_line(line, " KV buffer size =") {
         changed |= upsert_buffer(&mut report.kv_buffers, alloc);
     } else if let Some(mut alloc) = parse_buffer_line(line, " RS buffer size =") {
-        // Hybrid SSM / Gated DeltaNet recurrent state (e.g. Qwen3.5) — keep distinct from KV buffer
+        // Hybrid SSM / Gated DeltaNet recurrent state (e.g. Qwen3.5 / Qwen4) — keep distinct from KV buffer
         alloc.backend = format!("{}_RS", alloc.backend);
+        changed |= upsert_buffer(&mut report.kv_buffers, alloc);
+    } else if let Some(mut alloc) = parse_buffer_line(line, " IDX buffer size =") {
+        // Hybrid sparse attention indexer cache (e.g. Qwen4 QSA `llama_memory_hybrid_idx`)
+        alloc.backend = format!("{}_IDX", alloc.backend);
         changed |= upsert_buffer(&mut report.kv_buffers, alloc);
     } else if let Some(alloc) = parse_buffer_line(line, " compute buffer size =") {
         changed |= upsert_buffer(&mut report.compute_buffers, alloc);
@@ -367,13 +371,14 @@ llama_memory_breakdown_print: | - Host                |   549 =  294 +    0 +  2
 load_tensors:        CUDA0 model buffer size = 16400.00 MiB\n\
 llama_kv_cache:      CUDA0 KV buffer size =   512.00 MiB (8192 cells, 16 layers, f16)\n\
 llama_memory_recurrent: CUDA0 RS buffer size =  128.00 MiB\n\
+llama_memory_hybrid_idx: CUDA0 IDX buffer size =  64.00 MiB\n\
 llama_context:       CUDA0 compute buffer size =  320.00 MiB\n\
 clip_model_load:     CUDA0 model buffer size =  820.50 MiB\n\
 alloc_compute_meta:  CUDA0 compute buffer size =  110.25 MiB\n";
 
         let report = parse_placement_logs(log);
         assert_eq!(report.gpu_model_mib(), 16400.0);
-        assert_eq!(report.gpu_kv_mib(), 640.0); // 512 KV + 128 RS
+        assert_eq!(report.gpu_kv_mib(), 704.0); // 512 KV + 128 RS + 64 IDX
         assert_eq!(report.gpu_compute_mib(), 320.0);
         assert!((report.gpu_vision_mib() - 930.75).abs() < 0.01);
         assert_eq!(report.status(), PlacementStatus::GpuOnly);

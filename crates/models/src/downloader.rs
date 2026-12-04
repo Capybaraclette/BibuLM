@@ -1,7 +1,7 @@
 use crate::hf_client::HfDownloadFile;
+use bibulm_core::{Database, DownloadRecord};
 use chrono::Utc;
 use futures_util::StreamExt;
-use bibulm_core::{Database, DownloadRecord};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -9,11 +9,18 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, Semaphore, broadcast};
 use uuid::Uuid;
+
+const PARALLEL_CONNECTIONS: usize = 8;
+const PARALLEL_CHUNK_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB
+const MIN_PARALLEL_SIZE: u64 = 32 * 1024 * 1024; // 32 MiB
+const WRITE_BUFFER_BYTES: usize = 1024 * 1024; // 1 MiB
+const MAX_CHUNK_RETRIES: usize = 3;
+const CHUNK_STATE_MAGIC: &[u8; 4] = b"BCH1";
 
 #[derive(Debug, Error)]
 pub enum DownloadError {
@@ -447,20 +454,535 @@ impl DownloadManager {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedTarget {
+    final_url: reqwest::Url,
+    total_size: Option<u64>,
+    supports_range: bool,
+    same_origin: bool,
+}
+
+fn same_origin(orig_url: &str, final_url: &reqwest::Url) -> bool {
+    let Ok(orig) = reqwest::Url::parse(orig_url) else {
+        return false;
+    };
+    orig.scheme().eq_ignore_ascii_case(final_url.scheme())
+        && orig.host_str().map(str::to_ascii_lowercase)
+            == final_url.host_str().map(str::to_ascii_lowercase)
+        && orig.port_or_known_default() == final_url.port_or_known_default()
+}
+
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total_str) = header_val.trim().rsplit_once('/')?;
+    if total_str == "*" {
+        return None;
+    }
+    total_str.trim().parse::<u64>().ok()
+}
+
+async fn probe_download_target(
+    client: &reqwest::Client,
+    url: &str,
+    hf_token: Option<&str>,
+) -> Result<ResolvedTarget, DownloadError> {
+    let mut req = client
+        .get(url)
+        .header(reqwest::header::RANGE, "bytes=0-0");
+    if let Some(tok) = hf_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let final_url = resp.url().clone();
+    let is_same_origin = same_origin(url, &final_url);
+
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let total_size = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total);
+        drop(resp);
+        return Ok(ResolvedTarget {
+            final_url,
+            total_size,
+            supports_range: total_size.is_some(),
+            same_origin: is_same_origin,
+        });
+    }
+
+    if status.is_success() {
+        let total_size = resp.content_length();
+        drop(resp);
+        return Ok(ResolvedTarget {
+            final_url,
+            total_size,
+            supports_range: false,
+            same_origin: is_same_origin,
+        });
+    }
+
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        drop(resp);
+        return Ok(ResolvedTarget {
+            final_url,
+            total_size: Some(0),
+            supports_range: false,
+            same_origin: is_same_origin,
+        });
+    }
+
+    Err(DownloadError::HttpStatus {
+        status: status.as_u16(),
+        url: url.to_string(),
+    })
+}
+
+fn chunks_sidecar_path(part_path: &Path) -> PathBuf {
+    let mut os = part_path.as_os_str().to_os_string();
+    os.push(".chunks");
+    PathBuf::from(os)
+}
+
+fn load_chunk_bitmap(path: &Path, total_size: u64, chunk_size: u64) -> Option<Vec<u8>> {
+    let data = fs::read(path).ok()?;
+    let expected_chunks = total_size.div_ceil(chunk_size) as usize;
+    if data.len() != 20 + expected_chunks || &data[0..4] != CHUNK_STATE_MAGIC {
+        return None;
+    }
+    let stored_total = u64::from_le_bytes(data[4..12].try_into().ok()?);
+    let stored_chunk = u64::from_le_bytes(data[12..20].try_into().ok()?);
+    if stored_total != total_size || stored_chunk != chunk_size {
+        return None;
+    }
+    Some(data[20..].to_vec())
+}
+
+fn save_chunk_bitmap(
+    path: &Path,
+    total_size: u64,
+    chunk_size: u64,
+    bitmap: &[u8],
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(20 + bitmap.len());
+    buf.extend_from_slice(CHUNK_STATE_MAGIC);
+    buf.extend_from_slice(&total_size.to_le_bytes());
+    buf.extend_from_slice(&chunk_size.to_le_bytes());
+    buf.extend_from_slice(bitmap);
+    let tmp = path.with_extension("chunks.tmp");
+    fs::write(&tmp, &buf)?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path)
+}
+
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut written = 0usize;
+        while written < buf.len() {
+            let n = file.seek_write(&buf[written..], offset + written as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "seek_write returned 0 bytes",
+                ));
+            }
+            written += n;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_file_parallel(
+    client: &reqwest::Client,
+    job_id: &str,
+    file_name: &str,
+    orig_url: &str,
+    hf_token: Option<&str>,
+    initial_target: ResolvedTarget,
+    part_path: &Path,
+    total_size: u64,
+    chunk_size: u64,
+    concurrency: usize,
+    completed_prefix_bytes: u64,
+    pause_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<AtomicBool>,
+    jobs: &Arc<Mutex<HashMap<String, DownloadJobState>>>,
+    tx: &broadcast::Sender<DownloadJobState>,
+) -> Result<u64, DownloadError> {
+    let chunks_path = chunks_sidecar_path(part_path);
+    let num_chunks = total_size.div_ceil(chunk_size).max(1) as usize;
+
+    let existed_part = part_path.is_file();
+    let prev_part_len = if existed_part {
+        fs::metadata(part_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(part_path)?;
+    if prev_part_len != total_size {
+        file.set_len(total_size)?;
+    }
+    let file = Arc::new(file);
+
+    let mut initial_bitmap = load_chunk_bitmap(&chunks_path, total_size, chunk_size)
+        .unwrap_or_else(|| {
+            let mut bm = vec![0u8; num_chunks];
+            // Migrate legacy single-stream `.part` prefix without losing already-downloaded data.
+            if existed_part && prev_part_len > 0 && prev_part_len < total_size {
+                let full_prefix = (prev_part_len / chunk_size) as usize;
+                for slot in bm.iter_mut().take(full_prefix.min(num_chunks)) {
+                    *slot = 1;
+                }
+            }
+            bm
+        });
+    let _ = save_chunk_bitmap(&chunks_path, total_size, chunk_size, &initial_bitmap);
+
+    let mut already_done_bytes = 0u64;
+    let mut pending = Vec::new();
+    for (idx, &done) in initial_bitmap.iter().enumerate() {
+        let start = (idx as u64) * chunk_size;
+        let len = (total_size - start).min(chunk_size);
+        if done == 1 {
+            already_done_bytes = already_done_bytes.saturating_add(len);
+        } else {
+            pending.push(idx);
+        }
+    }
+
+    if pending.is_empty() {
+        return Ok(total_size);
+    }
+
+    let resolved = Arc::new(Mutex::new(initial_target));
+    let bitmap = Arc::new(Mutex::new(std::mem::take(&mut initial_bitmap)));
+    let downloaded_bytes = Arc::new(AtomicU64::new(already_done_bytes));
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let abort_flag = Arc::new(AtomicBool::new(false));
+    let first_error: Arc<Mutex<Option<DownloadError>>> = Arc::new(Mutex::new(None));
+    let stop_progress = Arc::new(AtomicBool::new(false));
+
+    // Background reporter emits progress every 250ms while parallel workers stream chunks.
+    let prog_jobs = jobs.clone();
+    let prog_tx = tx.clone();
+    let prog_job_id = job_id.to_string();
+    let prog_file_name = file_name.to_string();
+    let prog_downloaded = downloaded_bytes.clone();
+    let prog_stop = stop_progress.clone();
+    let prog_handle = tokio::spawn(async move {
+        let mut speed_window_start = Instant::now();
+        let mut prev_bytes = prog_downloaded.load(Ordering::Relaxed);
+        let mut window_bytes: u64 = 0;
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if prog_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let cur_bytes = prog_downloaded.load(Ordering::Relaxed);
+            let delta = cur_bytes.saturating_sub(prev_bytes);
+            prev_bytes = cur_bytes;
+            window_bytes = window_bytes.saturating_add(delta);
+
+            let dt = speed_window_start.elapsed().as_secs_f64().max(0.05);
+            let speed = window_bytes as f64 / dt;
+            if dt >= 1.5 {
+                speed_window_start = Instant::now();
+                window_bytes = 0;
+            }
+
+            let total_done = completed_prefix_bytes.saturating_add(cur_bytes);
+            let mut map = prog_jobs.lock().await;
+            if let Some(job) = map.get_mut(&prog_job_id) {
+                job.current_file = Some(prog_file_name.clone());
+                job.downloaded_bytes = total_done.min(job.total_bytes.max(total_done));
+                job.speed_bytes_per_sec = speed;
+                if speed > 1.0 && job.total_bytes > total_done {
+                    job.eta_seconds = Some(((job.total_bytes - total_done) as f64 / speed) as u64);
+                } else {
+                    job.eta_seconds = None;
+                }
+                let _ = prog_tx.send(job.clone());
+            }
+        }
+    });
+
+    let worker_count = concurrency.max(1).min(pending.len());
+    let pending = Arc::new(pending);
+    let mut handles = Vec::with_capacity(worker_count);
+
+    for _ in 0..worker_count {
+        let client = client.clone();
+        let orig_url = orig_url.to_string();
+        let hf_token = hf_token.map(str::to_string);
+        let file = file.clone();
+        let resolved = resolved.clone();
+        let bitmap = bitmap.clone();
+        let chunks_path = chunks_path.clone();
+        let downloaded_bytes = downloaded_bytes.clone();
+        let pending = pending.clone();
+        let next_idx = next_idx.clone();
+        let pause_flag = pause_flag.clone();
+        let cancel_flag = cancel_flag.clone();
+        let abort_flag = abort_flag.clone();
+        let first_error = first_error.clone();
+
+        handles.push(tokio::spawn(async move {
+            'chunk_loop: loop {
+                if cancel_flag.load(Ordering::SeqCst)
+                    || pause_flag.load(Ordering::SeqCst)
+                    || abort_flag.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                let pos = next_idx.fetch_add(1, Ordering::Relaxed);
+                if pos >= pending.len() {
+                    break;
+                }
+                let chunk_idx = pending[pos];
+                let start = (chunk_idx as u64) * chunk_size;
+                let expected_len = (total_size - start).min(chunk_size);
+                let end = start + expected_len - 1;
+                let range_hdr = format!("bytes={start}-{end}");
+
+                let mut refreshed_url = false;
+                let mut attempt = 0usize;
+
+                loop {
+                    if cancel_flag.load(Ordering::SeqCst)
+                        || pause_flag.load(Ordering::SeqCst)
+                        || abort_flag.load(Ordering::SeqCst)
+                    {
+                        break 'chunk_loop;
+                    }
+
+                    let target_snap = resolved.lock().await.clone();
+                    let mut req = client
+                        .get(target_snap.final_url.clone())
+                        .header(reqwest::header::RANGE, &range_hdr);
+                    if target_snap.same_origin
+                        && let Some(tok) =
+                            hf_token.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        req = req.bearer_auth(tok);
+                    }
+
+                    let mut chunk_counted = 0u64;
+                    let res: Result<(), DownloadError> = async {
+                        let resp = req.send().await?;
+                        let status = resp.status();
+                        if matches!(status.as_u16(), 401 | 403 | 410) && !refreshed_url {
+                            refreshed_url = true;
+                            let fresh = probe_download_target(
+                                &client,
+                                &orig_url,
+                                hf_token.as_deref(),
+                            )
+                            .await?;
+                            *resolved.lock().await = fresh;
+                            return Err(DownloadError::HttpStatus {
+                                status: status.as_u16(),
+                                url: orig_url.clone(),
+                            });
+                        }
+                        if status != reqwest::StatusCode::PARTIAL_CONTENT
+                            && !(status.is_success() && start == 0 && expected_len == total_size)
+                        {
+                            return Err(DownloadError::HttpStatus {
+                                status: status.as_u16(),
+                                url: target_snap.final_url.to_string(),
+                            });
+                        }
+
+                        let mut write_buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
+                        let mut write_offset = start;
+                        let mut written_in_chunk = 0u64;
+                        let mut stream = resp.bytes_stream();
+
+                        while let Some(item) = stream.next().await {
+                            if cancel_flag.load(Ordering::SeqCst)
+                                || pause_flag.load(Ordering::SeqCst)
+                                || abort_flag.load(Ordering::SeqCst)
+                            {
+                                return Ok(());
+                            }
+                            let bytes = item?;
+                            let remaining = expected_len.saturating_sub(written_in_chunk) as usize;
+                            if remaining == 0 {
+                                break;
+                            }
+                            let slice = if bytes.len() > remaining {
+                                &bytes[..remaining]
+                            } else {
+                                &bytes[..]
+                            };
+                            let n = slice.len() as u64;
+                            write_buf.extend_from_slice(slice);
+                            written_in_chunk = written_in_chunk.saturating_add(n);
+                            chunk_counted = chunk_counted.saturating_add(n);
+                            downloaded_bytes.fetch_add(n, Ordering::Relaxed);
+
+                            if write_buf.len() >= WRITE_BUFFER_BYTES {
+                                let flush_data = std::mem::replace(
+                                    &mut write_buf,
+                                    Vec::with_capacity(WRITE_BUFFER_BYTES),
+                                );
+                                let flush_len = flush_data.len() as u64;
+                                let off = write_offset;
+                                let f = file.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    write_all_at(&f, &flush_data, off)
+                                })
+                                .await
+                                .map_err(|e| std::io::Error::other(e.to_string()))??;
+                                write_offset = write_offset.saturating_add(flush_len);
+                            }
+                        }
+
+                        if cancel_flag.load(Ordering::SeqCst)
+                            || pause_flag.load(Ordering::SeqCst)
+                            || abort_flag.load(Ordering::SeqCst)
+                        {
+                            return Ok(());
+                        }
+
+                        if !write_buf.is_empty() {
+                            let off = write_offset;
+                            let f = file.clone();
+                            tokio::task::spawn_blocking(move || write_all_at(&f, &write_buf, off))
+                                .await
+                                .map_err(|e| std::io::Error::other(e.to_string()))??;
+                        }
+
+                        if written_in_chunk != expected_len {
+                            return Err(DownloadError::Io(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "short chunk {chunk_idx}: got {written_in_chunk}/{expected_len} bytes"
+                                ),
+                            )));
+                        }
+
+                        Ok(())
+                    }
+                    .await;
+
+                    if cancel_flag.load(Ordering::SeqCst)
+                        || pause_flag.load(Ordering::SeqCst)
+                        || abort_flag.load(Ordering::SeqCst)
+                    {
+                        if chunk_counted > 0 {
+                            downloaded_bytes.fetch_sub(chunk_counted, Ordering::Relaxed);
+                        }
+                        break 'chunk_loop;
+                    }
+
+                    match res {
+                        Ok(()) => {
+                            let mut bm = bitmap.lock().await;
+                            bm[chunk_idx] = 1;
+                            let _ = save_chunk_bitmap(&chunks_path, total_size, chunk_size, &bm);
+                            break;
+                        }
+                        Err(e) => {
+                            if chunk_counted > 0 {
+                                downloaded_bytes.fetch_sub(chunk_counted, Ordering::Relaxed);
+                            }
+                            let retryable = match &e {
+                                DownloadError::Http(_) | DownloadError::Io(_) => true,
+                                DownloadError::HttpStatus { status, .. } => {
+                                    refreshed_url && matches!(*status, 401 | 403 | 410)
+                                        || *status == 408
+                                        || *status == 429
+                                        || *status >= 500
+                                }
+                                _ => false,
+                            };
+                            if retryable && attempt < MAX_CHUNK_RETRIES {
+                                let backoff_ms = match attempt {
+                                    0 => 500,
+                                    1 => 1500,
+                                    _ => 3000,
+                                };
+                                attempt += 1;
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                continue;
+                            }
+                            abort_flag.store(true, Ordering::SeqCst);
+                            let mut guard = first_error.lock().await;
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break 'chunk_loop;
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+    stop_progress.store(true, Ordering::SeqCst);
+    let _ = prog_handle.await;
+    let _ = file.sync_all();
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        drop(file);
+        let _ = fs::remove_file(part_path);
+        let _ = fs::remove_file(&chunks_path);
+        return Err(DownloadError::Cancelled);
+    }
+    if pause_flag.load(Ordering::SeqCst) {
+        let bm = bitmap.lock().await;
+        let _ = save_chunk_bitmap(&chunks_path, total_size, chunk_size, &bm);
+        return Err(DownloadError::Paused);
+    }
+    if let Some(err) = first_error.lock().await.take() {
+        let bm = bitmap.lock().await;
+        let _ = save_chunk_bitmap(&chunks_path, total_size, chunk_size, &bm);
+        return Err(err);
+    }
+
+    Ok(total_size)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_resumable_job(
     id: &str,
     files: &[HfDownloadFile],
     dest_dir: &Path,
     hf_token: Option<&str>,
-    pause_flag: &AtomicBool,
-    cancel_flag: &AtomicBool,
+    pause_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<AtomicBool>,
     jobs: &Arc<Mutex<HashMap<String, DownloadJobState>>>,
     tx: &broadcast::Sender<DownloadJobState>,
 ) -> Result<(), DownloadError> {
     fs::create_dir_all(dest_dir)?;
     let client = reqwest::Client::builder()
-        .user_agent("BibuLM/0.3 (Resumable GGUF Downloader)")
+        .user_agent("BibuLM/1.0 (Resumable GGUF Downloader)")
+        .no_gzip()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(PARALLEL_CONNECTIONS + 2)
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
         .build()?;
 
     let mut completed_prefix_bytes: u64 = 0;
@@ -489,96 +1011,133 @@ async fn run_resumable_job(
 
         let final_path = dest_dir.join(&f.file_name);
         let part_path = dest_dir.join(format!("{}.part", f.file_name));
+        let chunks_path = chunks_sidecar_path(&part_path);
 
         // Skip file if already fully downloaded on disk
         if final_path.is_file() {
             let existing_len = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
             if f.size_bytes == 0 || existing_len == f.size_bytes {
+                let _ = fs::remove_file(&chunks_path);
                 completed_prefix_bytes = completed_prefix_bytes.saturating_add(existing_len);
                 continue;
             }
         }
 
-        let mut existing_part = if part_path.is_file() {
-            fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
-        };
-
-        let mut req = client.get(&f.url);
-        if let Some(tok) = hf_token.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.bearer_auth(tok);
-        }
-        if existing_part > 0 {
-            req = req.header(reqwest::header::RANGE, format!("bytes={existing_part}-"));
+        let target = probe_download_target(&client, &f.url, hf_token).await?;
+        if f.size_bytes == 0
+            && let Some(sz) = target.total_size
+        {
+            let mut map = jobs.lock().await;
+            if let Some(job) = map.get_mut(id) {
+                job.total_bytes = job.total_bytes.saturating_add(sz);
+            }
         }
 
-        let resp = req.send().await?;
-        let status = resp.status();
-        let file = if status == reqwest::StatusCode::PARTIAL_CONTENT && existing_part > 0 {
-            let mut file = OpenOptions::new().write(true).open(&part_path)?;
-            file.seek(SeekFrom::End(0))?;
-            file
-        } else if status.is_success() {
-            existing_part = 0;
-            File::create(&part_path)?
+        let effective_size = target.total_size.unwrap_or(f.size_bytes);
+        let file_downloaded = if target.supports_range && effective_size >= MIN_PARALLEL_SIZE {
+            download_file_parallel(
+                &client,
+                id,
+                &f.file_name,
+                &f.url,
+                hf_token,
+                target,
+                &part_path,
+                effective_size,
+                PARALLEL_CHUNK_SIZE,
+                PARALLEL_CONNECTIONS,
+                completed_prefix_bytes,
+                pause_flag,
+                cancel_flag,
+                jobs,
+                tx,
+            )
+            .await?
         } else {
-            return Err(DownloadError::HttpStatus {
-                status: status.as_u16(),
-                url: f.url.clone(),
-            });
-        };
-        // Network chunks are small; batch them into fewer blocking writes on the async worker.
-        let mut out_file = std::io::BufWriter::with_capacity(1 << 20, file);
+            let _ = fs::remove_file(&chunks_path);
+            let mut existing_part = if part_path.is_file() {
+                fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
 
-        let mut file_downloaded = existing_part;
-        let mut last_emit = Instant::now();
-        let mut speed_window_start = Instant::now();
-        let mut speed_window_bytes: u64 = 0;
-        let mut stream = resp.bytes_stream();
-
-        while let Some(chunk) = stream.next().await {
-            if cancel_flag.load(Ordering::SeqCst) {
-                drop(out_file);
-                let _ = fs::remove_file(&part_path);
-                return Err(DownloadError::Cancelled);
+            let mut req = client.get(&f.url);
+            if let Some(tok) = hf_token.map(str::trim).filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(tok);
             }
-            if pause_flag.load(Ordering::SeqCst) {
-                let _ = out_file.flush();
-                return Err(DownloadError::Paused);
+            if existing_part > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={existing_part}-"));
             }
 
-            let bytes = chunk?;
-            out_file.write_all(&bytes)?;
-            let n = bytes.len() as u64;
-            file_downloaded = file_downloaded.saturating_add(n);
-            speed_window_bytes = speed_window_bytes.saturating_add(n);
+            let resp = req.send().await?;
+            let status = resp.status();
+            let file = if status == reqwest::StatusCode::PARTIAL_CONTENT && existing_part > 0 {
+                let mut file = OpenOptions::new().write(true).open(&part_path)?;
+                file.seek(SeekFrom::End(0))?;
+                file
+            } else if status.is_success() {
+                existing_part = 0;
+                File::create(&part_path)?
+            } else {
+                return Err(DownloadError::HttpStatus {
+                    status: status.as_u16(),
+                    url: f.url.clone(),
+                });
+            };
+            // Network chunks are small; batch them into fewer blocking writes on the async worker.
+            let mut out_file = std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
 
-            if last_emit.elapsed().as_millis() >= 250 {
-                let dt = speed_window_start.elapsed().as_secs_f64().max(0.05);
-                let speed = speed_window_bytes as f64 / dt;
-                if dt >= 1.5 {
-                    speed_window_start = Instant::now();
-                    speed_window_bytes = 0;
+            let mut file_downloaded = existing_part;
+            let mut last_emit = Instant::now();
+            let mut speed_window_start = Instant::now();
+            let mut speed_window_bytes: u64 = 0;
+            let mut stream = resp.bytes_stream();
+
+            while let Some(chunk) = stream.next().await {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    drop(out_file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err(DownloadError::Cancelled);
                 }
-                let total_done = completed_prefix_bytes.saturating_add(file_downloaded);
-                let mut map = jobs.lock().await;
-                if let Some(job) = map.get_mut(id) {
-                    job.current_file = Some(f.file_name.clone());
-                    job.downloaded_bytes = total_done;
-                    job.speed_bytes_per_sec = speed;
-                    if speed > 1.0 && job.total_bytes > total_done {
-                        job.eta_seconds = Some(((job.total_bytes - total_done) as f64 / speed) as u64);
-                    } else {
-                        job.eta_seconds = None;
+                if pause_flag.load(Ordering::SeqCst) {
+                    let _ = out_file.flush();
+                    return Err(DownloadError::Paused);
+                }
+
+                let bytes = chunk?;
+                out_file.write_all(&bytes)?;
+                let n = bytes.len() as u64;
+                file_downloaded = file_downloaded.saturating_add(n);
+                speed_window_bytes = speed_window_bytes.saturating_add(n);
+
+                if last_emit.elapsed().as_millis() >= 250 {
+                    let dt = speed_window_start.elapsed().as_secs_f64().max(0.05);
+                    let speed = speed_window_bytes as f64 / dt;
+                    if dt >= 1.5 {
+                        speed_window_start = Instant::now();
+                        speed_window_bytes = 0;
                     }
-                    let _ = tx.send(job.clone());
+                    let total_done = completed_prefix_bytes.saturating_add(file_downloaded);
+                    let mut map = jobs.lock().await;
+                    if let Some(job) = map.get_mut(id) {
+                        job.current_file = Some(f.file_name.clone());
+                        job.downloaded_bytes = total_done;
+                        job.speed_bytes_per_sec = speed;
+                        if speed > 1.0 && job.total_bytes > total_done {
+                            job.eta_seconds =
+                                Some(((job.total_bytes - total_done) as f64 / speed) as u64);
+                        } else {
+                            job.eta_seconds = None;
+                        }
+                        let _ = tx.send(job.clone());
+                    }
+                    last_emit = Instant::now();
                 }
-                last_emit = Instant::now();
             }
-        }
-        out_file.flush()?;
-        drop(out_file);
+            out_file.flush()?;
+            drop(out_file);
+            file_downloaded
+        };
 
         // Verify SHA-256 if HuggingFace LFS hash is available
         if let Some(expected_sha) = &f.sha256 {
@@ -596,6 +1155,7 @@ async fn run_resumable_job(
                 .map_err(|e| std::io::Error::other(e.to_string()))??;
             if !actual_sha.eq_ignore_ascii_case(expected_sha) {
                 let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&chunks_path);
                 return Err(DownloadError::ChecksumMismatch {
                     file: f.file_name.clone(),
                     expected: expected_sha.clone(),
@@ -608,6 +1168,7 @@ async fn run_resumable_job(
             let _ = fs::remove_file(&final_path);
         }
         fs::rename(&part_path, &final_path)?;
+        let _ = fs::remove_file(&chunks_path);
         completed_prefix_bytes = completed_prefix_bytes.saturating_add(file_downloaded);
     }
 
@@ -690,5 +1251,319 @@ mod tests {
         assert_eq!(jobs[0].status, JobStatus::Paused);
         assert_eq!(jobs[0].files.len(), 1);
         assert_eq!(jobs[0].files[0].file_name, "model-q4_k_m.gguf");
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 8192];
+        let mut total = 0usize;
+        loop {
+            let n = stream.read(&mut buf[total..]).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            total += n;
+            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") || total == buf.len() {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf[..total]).into_owned()
+    }
+
+    fn parse_range_header(req: &str) -> Option<(u64, u64)> {
+        for line in req.lines() {
+            let low = line.to_ascii_lowercase();
+            if let Some(rest) = low.strip_prefix("range:")
+                && let Some(bytes_part) = rest.trim().strip_prefix("bytes=")
+                && let Some((s, e)) = bytes_part.split_once('-')
+            {
+                let start = s.trim().parse::<u64>().ok()?;
+                let end = e.trim().parse::<u64>().ok()?;
+                return Some((start, end));
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn parallel_range_download_handles_hf_redirect_token_and_sha256() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..(512 * 1024usize)).map(|i| (i % 251) as u8).collect();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+
+        // 1. Mock CDN server (distinct host/port from HF origin -> must NOT receive Authorization)
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_port = cdn_listener.local_addr().unwrap().port();
+        let cdn_payload = Arc::new(payload.clone());
+        let cdn_auth_leaked = Arc::new(AtomicBool::new(false));
+        let cdn_auth_leaked_srv = cdn_auth_leaked.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = cdn_listener.accept().await else {
+                    break;
+                };
+                let data = cdn_payload.clone();
+                let leaked = cdn_auth_leaked_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    if req.to_ascii_lowercase().contains("authorization:") {
+                        leaked.store(true, Ordering::SeqCst);
+                    }
+                    if let Some((start, end)) = parse_range_header(&req) {
+                        let total = data.len() as u64;
+                        let end_clamped = end.min(total - 1);
+                        let slice = &data[start as usize..=end_clamped as usize];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end_clamped}/{total}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                    }
+                });
+            }
+        });
+
+        // 2. Mock HF origin server (must receive Bearer token, redirects 302 to mock CDN)
+        let hf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hf_port = hf_listener.local_addr().unwrap().port();
+        let hf_saw_token = Arc::new(AtomicBool::new(false));
+        let hf_saw_token_srv = hf_saw_token.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = hf_listener.accept().await else {
+                    break;
+                };
+                let saw = hf_saw_token_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    if req.contains("Bearer hf_secret_token") {
+                        saw.store(true, Ordering::SeqCst);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cdn_port}/cdn/blob.gguf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("bibulm_dl_par_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let part_path = dir.join("model.gguf.part");
+        let orig_url = format!("http://127.0.0.1:{hf_port}/org/repo/resolve/main/model.gguf");
+
+        let client = reqwest::Client::builder().no_gzip().build().unwrap();
+        let target = probe_download_target(&client, &orig_url, Some("hf_secret_token"))
+            .await
+            .unwrap();
+        assert!(target.supports_range);
+        assert_eq!(target.total_size, Some(payload.len() as u64));
+        assert!(!target.same_origin);
+
+        let jobs = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _) = broadcast::channel(16);
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        let downloaded = download_file_parallel(
+            &client,
+            "job-1",
+            "model.gguf",
+            &orig_url,
+            Some("hf_secret_token"),
+            target,
+            &part_path,
+            payload.len() as u64,
+            64 * 1024,
+            4,
+            0,
+            &pause_flag,
+            &cancel_flag,
+            &jobs,
+            &tx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(downloaded, payload.len() as u64);
+        assert!(hf_saw_token.load(Ordering::SeqCst));
+        assert!(!cdn_auth_leaked.load(Ordering::SeqCst));
+        assert_eq!(compute_sha256(&part_path).unwrap(), expected_sha);
+        assert_eq!(fs::read(&part_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_range_download_resumes_from_chunk_bitmap_after_pause() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let chunk_size = 64 * 1024u64;
+        let payload: Vec<u8> = (0..(256 * 1024usize)).map(|i| ((i * 7) % 256) as u8).collect();
+        let fetched_ranges = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let fetched_srv = fetched_ranges.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_payload = Arc::new(payload.clone());
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = srv_payload.clone();
+                let fetched = fetched_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    if let Some((start, end)) = parse_range_header(&req) {
+                        fetched.lock().await.push((start, end));
+                        let total = data.len() as u64;
+                        let end_clamped = end.min(total - 1);
+                        let slice = &data[start as usize..=end_clamped as usize];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end_clamped}/{total}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("bibulm_dl_resume_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let part_path = dir.join("model.gguf.part");
+        let chunks_path = chunks_sidecar_path(&part_path);
+
+        // Pre-populate chunks 0 and 2 as already completed on disk (4 chunks total).
+        {
+            let f = File::create(&part_path).unwrap();
+            f.set_len(payload.len() as u64).unwrap();
+            write_all_at(&f, &payload[0..65536], 0).unwrap();
+            write_all_at(&f, &payload[131072..196608], 131072).unwrap();
+        }
+        save_chunk_bitmap(&chunks_path, payload.len() as u64, chunk_size, &[1, 0, 1, 0]).unwrap();
+
+        let url = format!("http://127.0.0.1:{port}/model.gguf");
+        let client = reqwest::Client::builder().no_gzip().build().unwrap();
+        let target = ResolvedTarget {
+            final_url: reqwest::Url::parse(&url).unwrap(),
+            total_size: Some(payload.len() as u64),
+            supports_range: true,
+            same_origin: true,
+        };
+
+        let jobs = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _) = broadcast::channel(16);
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        download_file_parallel(
+            &client,
+            "job-resume",
+            "model.gguf",
+            &url,
+            None,
+            target,
+            &part_path,
+            payload.len() as u64,
+            chunk_size,
+            2,
+            0,
+            &pause_flag,
+            &cancel_flag,
+            &jobs,
+            &tx,
+        )
+        .await
+        .unwrap();
+
+        let mut got = fetched_ranges.lock().await.clone();
+        got.sort_unstable();
+        assert_eq!(got, vec![(65536, 131071), (196608, 262143)]);
+        assert_eq!(fs::read(&part_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_single_stream_when_server_ignores_range() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..128_000usize).map(|i| (i % 199) as u8).collect();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_payload = Arc::new(payload.clone());
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = srv_payload.clone();
+                tokio::spawn(async move {
+                    let _ = read_http_request(&mut sock).await;
+                    // Ignore Range and return full 200 OK
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&data).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("bibulm_dl_fallback_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let files = vec![HfDownloadFile {
+            path: "small.gguf".into(),
+            file_name: "small.gguf".into(),
+            url: format!("http://127.0.0.1:{port}/small.gguf"),
+            size_bytes: payload.len() as u64,
+            sha256: Some(expected_sha),
+        }];
+
+        let jobs = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _) = broadcast::channel(16);
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        run_resumable_job(
+            "job-fb",
+            &files,
+            &dir,
+            None,
+            &pause_flag,
+            &cancel_flag,
+            &jobs,
+            &tx,
+        )
+        .await
+        .unwrap();
+
+        let final_file = dir.join("small.gguf");
+        assert_eq!(fs::read(&final_file).unwrap(), payload);
+        assert!(!chunks_sidecar_path(&dir.join("small.gguf.part")).exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -37,6 +37,11 @@ pub struct MemoryComponentBreakdown {
     /// Multi-Token Prediction (MTP / NextN) heads or speculative draft model.
     pub mtp_vram_mib: f64,
     pub mtp_ram_mib: f64,
+    /// Per-layer / Engram n-gram embedding lookup tables (`per_layer_token_embd`, `ple_ngram_embd`).
+    /// `ple_disk_mib` tracks lazy mmap-backed disk streaming (does not count toward VRAM or RAM).
+    pub ple_vram_mib: f64,
+    pub ple_ram_mib: f64,
+    pub ple_disk_mib: f64,
     /// Vision / multimodal projector (`mmproj`) weights + vision scratch.
     pub vision_vram_mib: f64,
     pub vision_ram_mib: f64,
@@ -55,6 +60,7 @@ impl MemoryComponentBreakdown {
         self.dense_vram_mib
             + self.moe_experts_vram_mib
             + self.mtp_vram_mib
+            + self.ple_vram_mib
             + self.vision_vram_mib
             + self.kv_cache_vram_mib
             + self.compute_vram_mib
@@ -64,17 +70,26 @@ impl MemoryComponentBreakdown {
         self.dense_ram_mib
             + self.moe_experts_ram_mib
             + self.mtp_ram_mib
+            + self.ple_ram_mib
             + self.vision_ram_mib
             + self.kv_cache_ram_mib
             + self.compute_ram_mib
     }
 
     pub fn weights_vram_mib(&self) -> f64 {
-        self.dense_vram_mib + self.moe_experts_vram_mib + self.mtp_vram_mib + self.vision_vram_mib
+        self.dense_vram_mib
+            + self.moe_experts_vram_mib
+            + self.mtp_vram_mib
+            + self.ple_vram_mib
+            + self.vision_vram_mib
     }
 
     pub fn weights_ram_mib(&self) -> f64 {
-        self.dense_ram_mib + self.moe_experts_ram_mib + self.mtp_ram_mib + self.vision_ram_mib
+        self.dense_ram_mib
+            + self.moe_experts_ram_mib
+            + self.mtp_ram_mib
+            + self.ple_ram_mib
+            + self.vision_ram_mib
     }
 }
 
@@ -224,9 +239,9 @@ impl MemoryPlacementReport {
             let gpu_model_total = self.gpu_model_mib();
             let cpu_model_total = self.cpu_model_mib();
 
-            // Split verified GPU/CPU model buffers across Dense, MoE Experts, and (if not separately logged) MTP.
+            // Split verified GPU/CPU model buffers across Dense, MoE Experts, (if not separately logged) MTP, and PLE/Engram.
             let has_explicit_mtp = !self.mtp_buffers.is_empty();
-            let (dense_vram, moe_vram, mtp_from_model_vram) = split_model_pool(
+            let (dense_vram, moe_vram, mtp_from_model_vram, ple_vram) = split_model_pool(
                 gpu_model_total,
                 est.map(|e| e.dense_vram_mib).unwrap_or(gpu_model_total),
                 est.map(|e| e.moe_experts_vram_mib).unwrap_or(0.0),
@@ -235,8 +250,9 @@ impl MemoryPlacementReport {
                 } else {
                     est.map(|e| e.mtp_vram_mib).unwrap_or(0.0)
                 },
+                est.map(|e| e.ple_vram_mib).unwrap_or(0.0),
             );
-            let (dense_ram, moe_ram, mtp_from_model_ram) = split_model_pool(
+            let (dense_ram, moe_ram, mtp_from_model_ram, ple_ram) = split_model_pool(
                 cpu_model_total,
                 est.map(|e| e.dense_ram_mib).unwrap_or(cpu_model_total),
                 est.map(|e| e.moe_experts_ram_mib).unwrap_or(0.0),
@@ -245,6 +261,7 @@ impl MemoryPlacementReport {
                 } else {
                     est.map(|e| e.mtp_ram_mib).unwrap_or(0.0)
                 },
+                est.map(|e| e.ple_ram_mib).unwrap_or(0.0),
             );
 
             let vision_vram = if !self.vision_buffers.is_empty() {
@@ -295,6 +312,9 @@ impl MemoryPlacementReport {
                 } else {
                     mtp_from_model_ram
                 },
+                ple_vram_mib: ple_vram,
+                ple_ram_mib: ple_ram,
+                ple_disk_mib: est.map(|e| e.ple_disk_mib).unwrap_or(0.0),
                 vision_vram_mib: vision_vram,
                 vision_ram_mib: vision_ram,
                 kv_cache_vram_mib: kv_vram,
@@ -322,6 +342,7 @@ impl MemoryPlacementReport {
                             b.dense_vram_mib *= scale;
                             b.moe_experts_vram_mib *= scale;
                             b.mtp_vram_mib *= scale;
+                            b.ple_vram_mib *= scale;
                             b.vision_vram_mib *= scale;
                             b.kv_cache_vram_mib *= scale;
                             b.compute_vram_mib *= scale;
@@ -341,6 +362,7 @@ impl MemoryPlacementReport {
                             b.dense_ram_mib *= scale;
                             b.moe_experts_ram_mib *= scale;
                             b.mtp_ram_mib *= scale;
+                            b.ple_ram_mib *= scale;
                             b.vision_ram_mib *= scale;
                             b.kv_cache_ram_mib *= scale;
                             b.compute_ram_mib *= scale;
@@ -435,17 +457,24 @@ impl MemoryPlacementReport {
     }
 }
 
-fn split_model_pool(total: f64, est_dense: f64, est_moe: f64, est_mtp: f64) -> (f64, f64, f64) {
+fn split_model_pool(
+    total: f64,
+    est_dense: f64,
+    est_moe: f64,
+    est_mtp: f64,
+    est_ple: f64,
+) -> (f64, f64, f64, f64) {
     if total <= 0.0 {
-        return (0.0, 0.0, 0.0);
+        return (0.0, 0.0, 0.0, 0.0);
     }
-    let est_sum = est_dense + est_moe + est_mtp;
+    let est_sum = est_dense + est_moe + est_mtp + est_ple;
     if est_sum <= 0.0 {
-        return (total, 0.0, 0.0);
+        return (total, 0.0, 0.0, 0.0);
     }
     (
         total * (est_dense / est_sum),
         total * (est_moe / est_sum),
         total * (est_mtp / est_sum),
+        total * (est_ple / est_sum),
     )
 }

@@ -336,8 +336,17 @@ export function sumBuffers(
 
 export function breakdownTotals(b: MemoryComponentBreakdown) {
   const gpuWeights =
-    b.dense_vram_mib + b.moe_experts_vram_mib + b.mtp_vram_mib + b.vision_vram_mib;
-  const cpuWeights = b.dense_ram_mib + b.moe_experts_ram_mib + b.mtp_ram_mib + b.vision_ram_mib;
+    b.dense_vram_mib +
+    b.moe_experts_vram_mib +
+    b.mtp_vram_mib +
+    (b.ple_vram_mib ?? 0) +
+    b.vision_vram_mib;
+  const cpuWeights =
+    b.dense_ram_mib +
+    b.moe_experts_ram_mib +
+    b.mtp_ram_mib +
+    (b.ple_ram_mib ?? 0) +
+    b.vision_ram_mib;
   return {
     gpuModel: gpuWeights,
     cpuModel: cpuWeights,
