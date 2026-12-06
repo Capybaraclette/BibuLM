@@ -109,6 +109,7 @@ export interface LoadConfig {
   enable_vision: boolean;
   mmproj_path: string | null;
   offload_mmproj: boolean;
+  ple_path: string | null;
   ctx_size: number;
   batch_size: number;
   ubatch_size: number;
@@ -591,6 +592,8 @@ export interface LocalModelEntry {
   shard_count: number;
   mmproj_path: string | null;
   mmproj_size_bytes: number | null;
+  ple_path?: string | null;
+  ple_size_bytes?: number | null;
   size_bytes: number;
   architecture: string | null;
   quantization: string | null;
@@ -807,6 +810,7 @@ export interface HfModelDetail {
   readme_markdown: string;
   quant_options: HfQuantOption[];
   mmproj_files: HfDownloadFile[];
+  ple_files?: HfDownloadFile[];
 }
 
 export interface DownloadJobState {
@@ -924,6 +928,7 @@ export interface LlamaBenchRequest {
   batch_size: number | null;
   ubatch_size: number | null;
   repetitions: number;
+  ple_path?: string | null;
   extra_args: string[];
 }
 

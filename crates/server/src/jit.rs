@@ -441,6 +441,7 @@ impl GatewayContext {
                 let mut c = LoadConfig::new(&local.path);
                 c.model_alias = Some(local.id.clone());
                 c.mmproj_path = local.mmproj_path.clone();
+                c.ple_path = local.ple_path.clone();
                 c.offload_kv_cache = cfg_snap.default_offload_kv_cache;
                 if let Some(max_ctx) = local.max_context_length {
                     c.ctx_size = c.ctx_size.min(max_ctx);
@@ -570,6 +571,19 @@ impl GatewayContext {
                 canonical_file_within(mm, &cfg_snap.models_dirs, &["gguf"]).is_some();
             if !is_paired && !is_known_mmproj && !in_allowed_root {
                 load_cfg.mmproj_path = local.mmproj_path.clone();
+            }
+        }
+
+        // Validate ple_path: allow paired sibling PLE/ngram file or another existing .gguf in allowed dirs.
+        if let Some(ref ple) = load_cfg.ple_path {
+            let is_paired = local.ple_path.as_ref().is_some_and(|p| p == ple);
+            let is_known_ple = all_locals
+                .iter()
+                .any(|m| m.ple_path.as_ref().is_some_and(|p| p == ple));
+            let in_allowed_root =
+                canonical_file_within(ple, &cfg_snap.models_dirs, &["gguf"]).is_some();
+            if !is_paired && !is_known_ple && !in_allowed_root {
+                load_cfg.ple_path = local.ple_path.clone();
             }
         }
 

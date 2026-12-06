@@ -89,6 +89,13 @@ fn build_llama_server_args_inner(config: &LoadConfig, endpoint: Option<(&str, u1
         }
     }
 
+    if let Some(ple) = &config.ple_path
+        && !ple.as_os_str().is_empty()
+    {
+        args.push("--ple".to_string());
+        args.push(ple.to_string_lossy().into_owned());
+    }
+
     // Context & batching
     args.push("-c".to_string());
     args.push(config.ctx_size.to_string());
@@ -712,5 +719,20 @@ mod tests {
         let args4 = build_llama_server_args(&cfg4, "127.0.0.1", 51010);
         assert!(args4.windows(2).any(|w| w == ["--spec-type", "draft-mtp"]));
         assert!(!args4.iter().any(|a| a == "-md"));
+    }
+
+    #[test]
+    fn emits_ple_flag_when_ple_path_is_set() {
+        let mut cfg = LoadConfig::new("C:/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf");
+        cfg.ple_path = Some("C:/models/ngram/Qwen4-35B-A3B-ngram-BF16.gguf".into());
+        let args = build_llama_server_args(&cfg, "127.0.0.1", 51011);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--ple", "C:/models/ngram/Qwen4-35B-A3B-ngram-BF16.gguf"])
+        );
+
+        cfg.ple_path = None;
+        let args_none = build_llama_server_args(&cfg, "127.0.0.1", 51011);
+        assert!(!args_none.iter().any(|a| a == "--ple"));
     }
 }

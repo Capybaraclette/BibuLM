@@ -293,6 +293,8 @@ pub struct LoadConfig {
     pub enable_vision: bool,
     pub mmproj_path: Option<PathBuf>,
     pub offload_mmproj: bool,
+    /// Optional external N-gram / Per-Layer Embedding (PLE) GGUF shard (`--ple <path>`).
+    pub ple_path: Option<PathBuf>,
 
     // Context & batching
     pub ctx_size: u32,
@@ -385,6 +387,7 @@ impl LoadConfig {
             enable_vision: true,
             mmproj_path: None,
             offload_mmproj: true,
+            ple_path: None,
             ctx_size: 8192,
             batch_size: 2048,
             ubatch_size: 512,

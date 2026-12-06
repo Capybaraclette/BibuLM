@@ -364,6 +364,13 @@ fn extra_flag_last_value<'a>(tokens: &[&'a str], flags: &[&str]) -> Option<&'a s
 }
 
 fn collect_external_ple_shard_paths(config: &LoadConfig) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(ple) = &config.ple_path
+        && !ple.as_os_str().is_empty()
+    {
+        paths.push(ple.clone());
+    }
+
     let mut raw_values = Vec::new();
     for key in ["--shard", "--ple"] {
         match config.cli_flags.get(key) {
@@ -395,13 +402,15 @@ fn collect_external_ple_shard_paths(config: &LoadConfig) -> Vec<PathBuf> {
         i += 1;
     }
 
-    raw_values
-        .into_iter()
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect()
+    paths.extend(
+        raw_values
+            .into_iter()
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+    );
+    paths
 }
 
 fn is_ple_override_pattern(pattern: &str) -> bool {
@@ -503,8 +512,19 @@ fn estimate_ple_placement(
         if !seen_shards.insert(canon) {
             continue;
         }
+        let is_explicit_ple = config.ple_path.as_deref() == Some(ext_path.as_path());
         if let Ok(sum) = parse_gguf_tensor_summary(&ext_path) {
-            ple_bytes = ple_bytes.saturating_add(sum.per_layer_embd_bytes);
+            let bytes = if sum.per_layer_embd_bytes > 0 {
+                sum.per_layer_embd_bytes
+            } else if is_explicit_ple
+                && sum.per_layer_hot_bytes.is_empty()
+                && sum.total_tensor_bytes > 0
+            {
+                sum.total_tensor_bytes
+            } else {
+                0
+            };
+            ple_bytes = ple_bytes.saturating_add(bytes);
         }
     }
 
@@ -1510,9 +1530,22 @@ mod tests {
             32000.0,
             GuardrailLevel::Off,
         );
-        let _ = fs::remove_file(&ext_path);
         let expected_ext_mib = (256 * 1024 / 32 * 18) as f64 / MIB;
         assert!((est_ext.ple_available_mib - expected_ext_mib).abs() < 0.001);
         assert!((est_ext.breakdown.ple_vram_mib - expected_ext_mib).abs() < 0.001);
+
+        // 6. Structured LoadConfig.ple_path is also picked up by estimate_memory_usage
+        let mut cfg_ple_field = cfg.clone();
+        cfg_ple_field.ple_path = Some(ext_path.clone());
+        let est_field = estimate_memory_usage(
+            &meta_no_ple,
+            &cfg_ple_field,
+            24000.0,
+            32000.0,
+            GuardrailLevel::Off,
+        );
+        let _ = fs::remove_file(&ext_path);
+        assert!((est_field.ple_available_mib - expected_ext_mib).abs() < 0.001);
+        assert!((est_field.breakdown.ple_vram_mib - expected_ext_mib).abs() < 0.001);
     }
 }

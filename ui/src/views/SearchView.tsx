@@ -59,6 +59,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [selectedMmprojPath, setSelectedMmprojPath] = useState<string>('');
+  const [selectedPlePath, setSelectedPlePath] = useState<string>('');
   const [copiedRepo, setCopiedRepo] = useState(false);
   const [queuedQuantId, setQueuedQuantId] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -98,6 +99,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
     setDownloadError(null);
     setLoadingDetail(true);
     setSelectedMmprojPath('');
+    setSelectedPlePath('');
     try {
       const vramBytes = target ? Math.round(target.vram_total_mib * 1024 * 1024) : null;
       const ramBytes = target ? Math.round(target.ram_total_mib * 1024 * 1024) : null;
@@ -105,6 +107,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
       setDetail(d);
       if (d.mmproj_files.length > 0) {
         setSelectedMmprojPath(d.mmproj_files[0].path);
+      }
+      if (d.ple_files && d.ple_files.length > 0) {
+        setSelectedPlePath(d.ple_files[0].path);
       }
     } catch (e) {
       setDetailError(String(e));
@@ -125,15 +130,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPeer?.node_id]);
 
-  const handleDownloadQuant = async (quant: HfQuantOption) => {
+  const enqueueFiles = async (title: string, files: HfModelDetail['mmproj_files'], queueKey: string) => {
     if (!detail) return;
     setDownloadError(null);
-    const files = [...quant.files];
-    if (selectedMmprojPath) {
-      const mm = detail.mmproj_files.find((f) => f.path === selectedMmprojPath);
-      if (mm) files.push(mm);
-    }
-    const title = `${detail.summary.repo_id} (${quant.quantization})`;
     try {
       if (selectedPeer) {
         await api.remoteEnqueueModelDownload(
@@ -142,18 +141,39 @@ export const SearchView: React.FC<SearchViewProps> = ({
           detail.summary.repo_id,
           files,
         );
-        setQueuedQuantId(quant.id);
+        setQueuedQuantId(queueKey);
         setTimeout(() => setQueuedQuantId(null), 2000);
         onRemoteDownloadStarted(selectedPeer.node_id);
       } else {
         await api.enqueueModelDownload(title, detail.summary.repo_id, files);
-        setQueuedQuantId(quant.id);
+        setQueuedQuantId(queueKey);
         setTimeout(() => setQueuedQuantId(null), 2000);
         onDownloadStarted();
       }
     } catch (e) {
       setDownloadError(String(e));
     }
+  };
+
+  const handleDownloadQuant = async (quant: HfQuantOption) => {
+    if (!detail) return;
+    const files = [...quant.files];
+    if (selectedMmprojPath) {
+      const mm = detail.mmproj_files.find((f) => f.path === selectedMmprojPath);
+      if (mm) files.push(mm);
+    }
+    if (selectedPlePath && detail.ple_files) {
+      const ple = detail.ple_files.find((f) => f.path === selectedPlePath);
+      if (ple) files.push(ple);
+    }
+    await enqueueFiles(`${detail.summary.repo_id} (${quant.quantization})`, files, quant.id);
+  };
+
+  const handleDownloadPleOnly = async () => {
+    if (!detail || !selectedPlePath || !detail.ple_files) return;
+    const ple = detail.ple_files.find((f) => f.path === selectedPlePath);
+    if (!ple) return;
+    await enqueueFiles(`${detail.summary.repo_id} (N-gram / PLE)`, [ple], '__ple__');
   };
 
   const readmeHtml = useMemo(() => {
@@ -489,23 +509,66 @@ export const SearchView: React.FC<SearchViewProps> = ({
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--label-tertiary)]">
                   Download Options ({detail.quant_options.length} quantizations)
                 </h3>
-                {detail.mmproj_files.length > 0 && (
-                  <label className="flex items-center gap-2 text-[12px] text-[var(--label-secondary)]">
-                    <span>Include Vision mmproj:</span>
-                    <select
-                      value={selectedMmprojPath}
-                      onChange={(e) => setSelectedMmprojPath(e.target.value)}
-                      className="apple-select h-7 text-[11px]"
-                    >
-                      <option value="">None</option>
-                      {detail.mmproj_files.map((mm) => (
-                        <option key={mm.path} value={mm.path}>
-                          {mm.file_name} ({formatBytes(mm.size_bytes)})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
+                <div className="flex flex-wrap items-center gap-3">
+                  {detail.mmproj_files.length > 0 && (
+                    <label className="flex items-center gap-2 text-[12px] text-[var(--label-secondary)]">
+                      <span>Include Vision mmproj:</span>
+                      <select
+                        value={selectedMmprojPath}
+                        onChange={(e) => setSelectedMmprojPath(e.target.value)}
+                        className="apple-select h-7 text-[11px]"
+                      >
+                        <option value="">None</option>
+                        {detail.mmproj_files.map((mm) => (
+                          <option key={mm.path} value={mm.path}>
+                            {mm.file_name} ({formatBytes(mm.size_bytes)})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {(detail.ple_files?.length ?? 0) > 0 && (
+                    <div className="flex items-center gap-2 text-[12px] text-[var(--label-secondary)]">
+                      <label className="flex items-center gap-2">
+                        <span>Include N-gram / PLE:</span>
+                        <select
+                          value={selectedPlePath}
+                          onChange={(e) => setSelectedPlePath(e.target.value)}
+                          className="apple-select h-7 text-[11px]"
+                        >
+                          <option value="">None</option>
+                          {detail.ple_files!.map((ple) => (
+                            <option key={ple.path} value={ple.path}>
+                              {ple.file_name} ({formatBytes(ple.size_bytes)})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {selectedPlePath && (
+                        <button
+                          type="button"
+                          onClick={handleDownloadPleOnly}
+                          className={`h-7 px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                            queuedQuantId === '__ple__'
+                              ? 'bg-[var(--signal-green-fill)] text-white'
+                              : 'bibulm-btn-secondary'
+                          }`}
+                          title="Download only the selected N-gram / PLE table"
+                        >
+                          {queuedQuantId === '__ple__' ? (
+                            <>
+                              <Check className="w-3 h-3" /> Queued
+                            </>
+                          ) : (
+                            <>
+                              <Download className="w-3 h-3" /> Download PLE only
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {detail.quant_options.length === 0 ? (

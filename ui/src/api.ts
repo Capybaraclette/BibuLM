@@ -422,6 +422,7 @@ export function defaultLoadConfigForModel(
     enable_vision: Boolean(model.mmproj_path),
     mmproj_path: model.mmproj_path,
     offload_mmproj: true,
+    ple_path: model.ple_path ?? null,
     ctx_size: Math.min(16384, maxCtx),
     batch_size: 2048,
     ubatch_size: 512,

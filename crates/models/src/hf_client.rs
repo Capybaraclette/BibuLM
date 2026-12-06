@@ -1,5 +1,6 @@
 use bibulm_core::{
-    FitVerdict, estimate_hf_file_fit, infer_quant_from_filename, parse_split_shard_pattern,
+    FitVerdict, estimate_hf_file_fit, infer_quant_from_filename, is_ple_companion_path,
+    parse_split_shard_pattern,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -77,6 +78,8 @@ pub struct HfModelDetail {
     pub readme_markdown: String,
     pub quant_options: Vec<HfQuantOption>,
     pub mmproj_files: Vec<HfDownloadFile>,
+    #[serde(default)]
+    pub ple_files: Vec<HfDownloadFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,7 +246,7 @@ pub async fn get_hf_model_detail(
         summary.capabilities.reasoning = true;
     }
 
-    let (quant_options, mmproj_files) = group_gguf_tree(
+    let (quant_options, mmproj_files, ple_files) = group_gguf_tree(
         repo_id,
         &tree_entries,
         summary.capabilities.moe,
@@ -260,6 +263,7 @@ pub async fn get_hf_model_detail(
         readme_markdown,
         quant_options,
         mmproj_files,
+        ple_files,
     })
 }
 
@@ -354,8 +358,9 @@ fn group_gguf_tree(
     is_moe: bool,
     avail_vram_bytes: u64,
     avail_ram_bytes: u64,
-) -> (Vec<HfQuantOption>, Vec<HfDownloadFile>) {
+) -> (Vec<HfQuantOption>, Vec<HfDownloadFile>, Vec<HfDownloadFile>) {
     let mut mmproj_files = Vec::new();
+    let mut ple_files = Vec::new();
     let mut grouped: BTreeMap<String, Vec<HfDownloadFile>> = BTreeMap::new();
 
     for entry in entries {
@@ -392,6 +397,10 @@ fn group_gguf_tree(
 
         if file_name.to_ascii_lowercase().contains("mmproj") {
             mmproj_files.push(dl_file);
+            continue;
+        }
+        if is_ple_companion_path(&entry.path) {
+            ple_files.push(dl_file);
             continue;
         }
 
@@ -442,8 +451,9 @@ fn group_gguf_tree(
     // Sort by size ascending so users see smallest to largest clearly
     quants.sort_by_key(|q| q.total_size_bytes);
     mmproj_files.sort_by_key(|f| f.size_bytes);
+    ple_files.sort_by_key(|f| f.size_bytes);
 
-    (quants, mmproj_files)
+    (quants, mmproj_files, ple_files)
 }
 
 fn format_param_count(total: u64) -> String {
@@ -528,7 +538,7 @@ mod tests {
             },
         ];
 
-        let (quants, mmprojs) = group_gguf_tree(
+        let (quants, mmprojs, ple_files) = group_gguf_tree(
             "org/model-GGUF",
             &entries,
             false,
@@ -542,5 +552,43 @@ mod tests {
         assert_eq!(quants[0].fit_verdict, FitVerdict::FullGpu);
         assert_eq!(mmprojs.len(), 1);
         assert_eq!(mmprojs[0].file_name, "mmproj-F16.gguf");
+        assert!(ple_files.is_empty());
+    }
+
+    #[test]
+    fn separates_qwen4_ngram_ple_files_from_quants() {
+        let entries = vec![
+            RawHfTreeEntry {
+                entry_type: "file".into(),
+                path: "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf".into(),
+                size: 12_000_000_000,
+                lfs: None,
+            },
+            RawHfTreeEntry {
+                entry_type: "file".into(),
+                path: "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf".into(),
+                size: 15_000_000_000,
+                lfs: None,
+            },
+            RawHfTreeEntry {
+                entry_type: "file".into(),
+                path: "ngram/Qwen4-35B-A3B-ngram-BF16.gguf".into(),
+                size: 40_000_000_000,
+                lfs: None,
+            },
+        ];
+
+        let (quants, mmprojs, ple_files) = group_gguf_tree(
+            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+            &entries,
+            true,
+            16 * 1024 * 1024 * 1024,
+            64 * 1024 * 1024 * 1024,
+        );
+        assert_eq!(quants.len(), 2);
+        assert!(mmprojs.is_empty());
+        assert_eq!(ple_files.len(), 1);
+        assert_eq!(ple_files[0].file_name, "Qwen4-35B-A3B-ngram-BF16.gguf");
+        assert_eq!(ple_files[0].path, "ngram/Qwen4-35B-A3B-ngram-BF16.gguf");
     }
 }

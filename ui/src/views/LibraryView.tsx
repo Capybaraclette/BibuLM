@@ -4,6 +4,7 @@ import {
   Brain,
   Check,
   Copy,
+  Database,
   Eye,
   FolderOpen,
   FolderPlus,
@@ -207,6 +208,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         <Zap className="w-3 h-3" /> MTP
                       </span>
                     )}
+                    {m.gguf?.has_per_layer_embd && (() => {
+                      const hasPle =
+                        Boolean(m.ple_path) || (m.gguf.tensor_summary.per_layer_embd_bytes ?? 0) > 0;
+                      return (
+                        <span
+                          className={`apple-badge ${hasPle ? 'apple-badge-teal' : 'apple-badge-amber'} text-[10px]`}
+                        >
+                          <Database className="w-3 h-3" /> {hasPle ? 'N-gram / PLE' : 'N-gram missing'}
+                        </span>
+                      );
+                    })()}
                     {m.supports_tools && (
                       <span className="apple-badge apple-badge-teal text-[10px]">
                         <Wrench className="w-3 h-3" /> Tools

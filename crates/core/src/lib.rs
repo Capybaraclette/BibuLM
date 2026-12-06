@@ -28,8 +28,8 @@ pub use gguf::{
     DraftCompatibilityLevel, DraftCompatibilityReport, GgmlType, GgufError, GgufMetadata,
     TensorMemorySummary, check_draft_compatibility, discover_split_shards,
     infer_quant_from_filename, is_mtp_tensor_name, is_per_layer_embd_tensor_name,
-    is_routed_moe_expert_tensor, is_secondary_split_shard, parse_gguf_file,
-    parse_gguf_tensor_summary, parse_split_shard_pattern,
+    is_ple_companion_path, is_routed_moe_expert_tensor, is_secondary_split_shard,
+    parse_gguf_file, parse_gguf_tensor_summary, parse_split_shard_pattern,
 };
 pub use load_params::{
     CliFlagValue, FlashAttentionMode, KvQuantType, LoadConfig, ModelAliasRule, MoeOffloadMode,

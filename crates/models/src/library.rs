@@ -1,6 +1,6 @@
 use bibulm_core::{
     ExternalSourceKind, GgufMetadata, discover_external_model_sources, discover_split_shards,
-    infer_quant_from_filename, is_secondary_split_shard, parse_gguf_file,
+    infer_quant_from_filename, is_ple_companion_path, is_secondary_split_shard, parse_gguf_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -19,6 +19,10 @@ pub struct LocalModelEntry {
     pub shard_count: usize,
     pub mmproj_path: Option<PathBuf>,
     pub mmproj_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub ple_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ple_size_bytes: Option<u64>,
     pub size_bytes: u64,
     pub architecture: Option<String>,
     pub quantization: Option<String>,
@@ -136,8 +140,11 @@ fn scan_gguf_dir(
         if !lower.ends_with(".gguf") {
             continue;
         }
-        // Skip vision projectors (paired alongside main models) and secondary split shards.
-        if lower.contains("mmproj") || is_secondary_split_shard(file_name) {
+        // Skip vision projectors, companion PLE/ngram tables, and secondary split shards.
+        if lower.contains("mmproj")
+            || is_secondary_split_shard(file_name)
+            || is_ple_companion_path(&path.to_string_lossy())
+        {
             continue;
         }
 
@@ -158,7 +165,8 @@ fn scan_gguf_dir(
             .unwrap_or("model")
             .to_string();
 
-        entries.push(build_entry_from_gguf(
+        if let Some(model_entry) = build_entry_from_gguf(
+            root,
             id,
             None,
             path.to_path_buf(),
@@ -166,7 +174,9 @@ fn scan_gguf_dir(
             mmproj_path,
             mmproj_size_bytes,
             fallback_name,
-        ));
+        ) {
+            entries.push(model_entry);
+        }
     }
 }
 
@@ -302,12 +312,16 @@ fn scan_ollama_dir(
             effective_source.clone(),
             mmproj_path,
             mmproj_size_bytes,
+            None,
+            None,
             gguf_meta,
         ));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_entry_from_gguf(
+    scan_root: &Path,
     id: String,
     preferred_name: Option<String>,
     path: PathBuf,
@@ -315,29 +329,45 @@ fn build_entry_from_gguf(
     mmproj_path: Option<PathBuf>,
     mmproj_size_bytes: Option<u64>,
     fallback_name: String,
-) -> LocalModelEntry {
+) -> Option<LocalModelEntry> {
     match parse_gguf_file(&path) {
         Ok(meta) => {
+            if meta.is_ple_only() {
+                return None;
+            }
+            let (ple_path, ple_size_bytes) =
+                if meta.has_per_layer_embd && meta.tensor_summary.per_layer_embd_bytes == 0 {
+                    let ple = find_sibling_ple(&path, scan_root);
+                    let ple_size = ple
+                        .as_deref()
+                        .and_then(|p| fs::metadata(p).ok())
+                        .map(|m| m.len());
+                    (ple, ple_size)
+                } else {
+                    (None, None)
+                };
             let display_name = preferred_name.unwrap_or_else(|| {
                 meta.name
                     .clone()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| fallback_name.clone())
             });
-            build_entry_from_parsed_gguf(
+            Some(build_entry_from_parsed_gguf(
                 id,
                 display_name,
                 path,
                 source,
                 mmproj_path,
                 mmproj_size_bytes,
+                ple_path,
+                ple_size_bytes,
                 meta,
-            )
+            ))
         }
         Err(_) => {
             let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let quantization = infer_quant_from_filename(&path);
-            LocalModelEntry {
+            Some(LocalModelEntry {
                 id,
                 display_name: preferred_name.unwrap_or(fallback_name),
                 path,
@@ -345,6 +375,8 @@ fn build_entry_from_gguf(
                 shard_count: 1,
                 mmproj_path: mmproj_path.clone(),
                 mmproj_size_bytes,
+                ple_path: None,
+                ple_size_bytes: None,
                 size_bytes,
                 architecture: None,
                 quantization,
@@ -369,11 +401,12 @@ fn build_entry_from_gguf(
                 has_chat_template: false,
                 chat_template_preview: None,
                 gguf: None,
-            }
+            })
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_entry_from_parsed_gguf(
     id: String,
     display_name: String,
@@ -381,6 +414,8 @@ fn build_entry_from_parsed_gguf(
     source: Option<String>,
     mmproj_path: Option<PathBuf>,
     mmproj_size_bytes: Option<u64>,
+    ple_path: Option<PathBuf>,
+    ple_size_bytes: Option<u64>,
     meta: GgufMetadata,
 ) -> LocalModelEntry {
     let shard_count = meta.shard_paths.len().max(1);
@@ -402,6 +437,8 @@ fn build_entry_from_parsed_gguf(
         shard_count,
         mmproj_path,
         mmproj_size_bytes,
+        ple_path,
+        ple_size_bytes,
         size_bytes: meta.total_size_bytes,
         architecture: meta.architecture.clone(),
         quantization: meta.quantization.clone(),
@@ -465,6 +502,78 @@ fn find_sibling_mmproj(model_path: &Path) -> Option<PathBuf> {
         .find(|p| {
             let n = p.to_string_lossy().to_ascii_lowercase();
             n.contains("bf16") || n.contains("f16")
+        })
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+fn find_sibling_ple(model_path: &Path, scan_root: &Path) -> Option<PathBuf> {
+    let parent = model_path.parent()?;
+    let mut search_dirs = vec![
+        parent.to_path_buf(),
+        parent.join("ngram"),
+        parent.join("engram"),
+        parent.join("ple"),
+    ];
+    if parent != scan_root
+        && let Some(grandparent) = parent.parent()
+    {
+        search_dirs.push(grandparent.join("ngram"));
+        search_dirs.push(grandparent.join("engram"));
+        search_dirs.push(grandparent.join("ple"));
+    }
+
+    let mut candidates = Vec::new();
+    for dir in search_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(read) = fs::read_dir(&dir) {
+            for entry in read.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p != model_path
+                    && is_ple_companion_path(&p.to_string_lossy())
+                {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort();
+    candidates.dedup();
+
+    let model_lead = model_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.split(['-', '_']).find(|tok| !tok.is_empty()))
+        .map(|s| s.to_ascii_lowercase());
+
+    if let Some(ref lead) = model_lead {
+        let matching: Vec<PathBuf> = candidates
+            .iter()
+            .filter(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.to_ascii_lowercase().contains(lead))
+            })
+            .cloned()
+            .collect();
+        if !matching.is_empty() {
+            candidates = matching;
+        }
+    }
+
+    candidates
+        .iter()
+        .find(|p| p.to_string_lossy().to_ascii_lowercase().contains("bf16"))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|p| p.to_string_lossy().to_ascii_lowercase().contains("q8_0"))
         })
         .cloned()
         .or_else(|| candidates.into_iter().next())
@@ -589,6 +698,127 @@ mod tests {
 
         let results = scan_local_models(&[tmp.clone(), tmp.clone()]);
         assert_eq!(results.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_gguf_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        write_gguf_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        write_gguf_str(buf, v);
+    }
+
+    fn write_gguf_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        write_gguf_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_gguf_tensor(buf: &mut Vec<u8>, name: &str, dims: &[u64], ggml_type: u32) {
+        write_gguf_str(buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&ggml_type.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+    }
+
+    fn qwen4_backbone_gguf_bytes(with_embedded_ple: bool) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        let tensor_count = if with_embedded_ple { 2u64 } else { 1u64 };
+        buf.extend_from_slice(&tensor_count.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes());
+        write_gguf_kv_str(&mut buf, "general.architecture", "qwen4");
+        write_gguf_kv_str(&mut buf, "general.name", "Qwen4-35B-A3B");
+        write_gguf_kv_u32(&mut buf, "qwen4.ple.ngram_size", 3);
+        write_gguf_tensor(&mut buf, "token_embd.weight", &[256, 64], 12);
+        if with_embedded_ple {
+            write_gguf_tensor(&mut buf, "per_layer_token_embd.weight", &[256, 64], 20);
+        }
+        buf
+    }
+
+    fn ple_only_gguf_bytes() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        write_gguf_tensor(&mut buf, "per_layer_token_embd.weight", &[256, 64], 20);
+        buf
+    }
+
+    #[test]
+    fn skips_ngram_ple_files_and_auto_pairs_qwen4_models() {
+        let tmp = std::env::temp_dir().join(format!("bibulm_ple_scan_{}", uuid::Uuid::new_v4()));
+
+        // Case 1: ngram/ subfolder layout (huggingface-cli style) + unrelated non-PLE model
+        let repo_dir = tmp.join("ISTA-DASLab_Qwen4");
+        let ngram_dir = repo_dir.join("ngram");
+        fs::create_dir_all(&ngram_dir).unwrap();
+        let ple_sub = ngram_dir.join("Qwen4-35B-A3B-ngram-BF16.gguf");
+        fs::write(&ple_sub, ple_only_gguf_bytes()).unwrap();
+        let qwen_sub = repo_dir.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf");
+        fs::write(&qwen_sub, qwen4_backbone_gguf_bytes(false)).unwrap();
+        // Non-PLE model in same folder should NOT pair with the ngram file
+        let plain_model = repo_dir.join("Llama-3-8B-Q4_K_M.gguf");
+        fs::write(&plain_model, minimal_gguf_bytes()).unwrap();
+
+        let results = scan_local_models(std::slice::from_ref(&tmp));
+        assert_eq!(results.len(), 2, "ngram file must not appear as standalone model");
+
+        let qwen_entry = results
+            .iter()
+            .find(|m| m.path == qwen_sub)
+            .expect("qwen4 entry missing");
+        assert_eq!(qwen_entry.ple_path.as_deref(), Some(ple_sub.as_path()));
+        assert_eq!(
+            qwen_entry.ple_size_bytes,
+            Some(ple_only_gguf_bytes().len() as u64)
+        );
+
+        let plain_entry = results
+            .iter()
+            .find(|m| m.path == plain_model)
+            .expect("plain entry missing");
+        assert!(plain_entry.ple_path.is_none());
+
+        // Case 2: flat sibling layout (Bibulm SearchView download style)
+        let flat_dir = tmp.join("flat_qwen4");
+        fs::create_dir_all(&flat_dir).unwrap();
+        let ple_flat = flat_dir.join("Qwen4-35B-A3B-ngram-BF16.gguf");
+        fs::write(&ple_flat, ple_only_gguf_bytes()).unwrap();
+        let qwen_flat = flat_dir.join("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf");
+        fs::write(&qwen_flat, qwen4_backbone_gguf_bytes(false)).unwrap();
+
+        let results2 = scan_local_models(std::slice::from_ref(&flat_dir));
+        assert_eq!(results2.len(), 1);
+        assert_eq!(results2[0].ple_path.as_deref(), Some(ple_flat.as_path()));
+
+        // Case 3: model that already has embedded PLE tensors keeps ple_path == None
+        let embedded_dir = tmp.join("embedded_qwen4");
+        fs::create_dir_all(&embedded_dir).unwrap();
+        fs::write(
+            embedded_dir.join("Qwen4-35B-A3B-ngram-BF16.gguf"),
+            ple_only_gguf_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            embedded_dir.join("Qwen4-35B-A3B-Q4_K_M.gguf"),
+            qwen4_backbone_gguf_bytes(true),
+        )
+        .unwrap();
+        let results3 = scan_local_models(std::slice::from_ref(&embedded_dir));
+        assert_eq!(results3.len(), 1);
+        assert!(results3[0].ple_path.is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }

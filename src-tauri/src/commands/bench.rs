@@ -148,8 +148,21 @@ pub async fn run_playground_turn_cmd(
 pub async fn run_llama_bench_matrix(
     state: State<'_, AppState>,
     runtime_id: Option<String>,
-    request: LlamaBenchRequest,
+    mut request: LlamaBenchRequest,
 ) -> Result<Vec<LlamaBenchRow>, String> {
+    if request
+        .ple_path
+        .as_deref()
+        .is_none_or(|p| p.as_os_str().is_empty())
+    {
+        request.ple_path = state
+            .db
+            .get_model_preset(&request.model_id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.ple_path);
+    }
+
     let active_rt_id = state.settings.read().await.active_runtime_id.clone();
     let runtimes = state.db.list_runtimes().map_err(|e| e.to_string())?;
     let preferred = runtime_id.as_deref().or(active_rt_id.as_deref());
@@ -182,6 +195,7 @@ pub async fn run_llama_bench_matrix(
     if best_pp.is_some() || best_tg.is_some() {
         let mut cfg = LoadConfig::new(&request.model_path);
         cfg.gpu_layers = request.n_gpu_layers.first().copied();
+        cfg.ple_path = request.ple_path.clone();
         let summary_preset = format!(
             "llama-bench matrix ({} configs)",
             rows.len()

@@ -320,6 +320,16 @@ impl GgufMetadata {
     pub fn effective_layer_count(&self) -> Option<u32> {
         self.effective_block_count.or(self.block_count)
     }
+
+    /// Returns `true` when this GGUF contains only Per-Layer / Engram / N-gram embedding tables
+    /// and no transformer trunk, MoE routed experts, or MTP heads.
+    pub fn is_ple_only(&self) -> bool {
+        self.tensor_summary.per_layer_embd_bytes > 0
+            && self.tensor_summary.non_layer_hot_bytes == 0
+            && self.tensor_summary.per_layer_hot_bytes.is_empty()
+            && self.tensor_summary.per_layer_routed_expert_bytes.is_empty()
+            && self.tensor_summary.total_mtp_bytes() == 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -749,11 +759,13 @@ pub fn is_per_layer_embd_tensor_name(name: &str) -> bool {
     }
     low.starts_with("per_layer_token_embd")
         || low.starts_with("ple_ngram_embd")
+        || low.starts_with("ngram_embd")
         || low.starts_with("engram_embd")
         || low.starts_with("engram_table")
         || low.starts_with("engram.weight")
         || low.contains(".per_layer_token_embd")
         || low.contains(".ple_ngram_embd")
+        || low.contains(".ngram_embd")
         || low.contains(".engram_embd")
         || low.contains(".engram_table")
         || low.contains(".engram.weight")
@@ -1089,6 +1101,40 @@ pub fn is_secondary_split_shard(file_name: &str) -> bool {
     index_str.len() == 5
         && index_str.chars().all(|c| c.is_ascii_digit())
         && index_str != "00001"
+}
+
+/// Returns `true` if `path` refers to a standalone companion N-gram / Engram / PLE GGUF table
+/// (e.g. `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` or `Qwen4-35B-A3B-engram-Q8_0.gguf`),
+/// excluding vision `mmproj` files and backbone models tagged `no-ple` / `without-ple`.
+pub fn is_ple_companion_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    if !normalized.ends_with(".gguf") {
+        return false;
+    }
+    let mut parts = normalized.rsplit('/');
+    let file_name = parts.next().unwrap_or("");
+    if file_name.contains("mmproj") {
+        return false;
+    }
+    let stem = file_name.strip_suffix(".gguf").unwrap_or(file_name);
+    let tokens: Vec<&str> = stem
+        .split(['-', '_', '.', ' '])
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.contains(&"nople")
+        || tokens.windows(2).any(|w| {
+            matches!(w[0], "no" | "without") && matches!(w[1], "ple" | "ngram" | "engram")
+        })
+    {
+        return false;
+    }
+    let in_ple_dir = parts.any(|seg| {
+        matches!(seg, "ngram" | "engram" | "ple" | "ngrams" | "engrams")
+    });
+    in_ple_dir
+        || tokens
+            .iter()
+            .any(|t| matches!(*t, "ngram" | "engram" | "ple"))
 }
 
 fn file_type_to_label(ft: u32) -> Option<&'static str> {
@@ -1808,5 +1854,52 @@ mod tests {
             meta.tensor_summary.per_layer_hot_bytes[&1],
             36 + 18 + 18 + 256
         );
+    }
+
+    #[test]
+    fn detects_ple_companion_paths_and_ple_only_gguf() {
+        assert!(is_ple_companion_path("ngram/Qwen4-35B-A3B-ngram-BF16.gguf"));
+        assert!(is_ple_companion_path(r"C:\models\ngram\table.gguf"));
+        assert!(is_ple_companion_path("Qwen4-35B-A3B-engram-Q8_0.gguf"));
+        assert!(is_ple_companion_path("model-ple-BF16.gguf"));
+
+        assert!(!is_ple_companion_path("model-no-ple-Q4_K_M.gguf"));
+        assert!(!is_ple_companion_path("model-nople-Q4_K_M.gguf"));
+        assert!(!is_ple_companion_path("model-without_ple.gguf"));
+        assert!(!is_ple_companion_path("simple-model-Q4_K_M.gguf"));
+        assert!(!is_ple_companion_path("mmproj-F16.gguf"));
+        assert!(!is_ple_companion_path(
+            "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+        ));
+        assert!(!is_ple_companion_path("ngram/README.md"));
+
+        let dir = std::env::temp_dir().join(format!("test_ple_only_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let ple_file = dir.join("engram.gguf");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        write_tensor(&mut buf, "per_layer_token_embd.weight", &[256, 1024], 20);
+        File::create(&ple_file).unwrap().write_all(&buf).unwrap();
+
+        let ple_meta = parse_gguf_file(&ple_file).unwrap();
+        assert!(ple_meta.is_ple_only());
+
+        let backbone_file = dir.join("backbone.gguf");
+        let mut bb = Vec::new();
+        bb.extend_from_slice(b"GGUF");
+        bb.extend_from_slice(&3u32.to_le_bytes());
+        bb.extend_from_slice(&2u64.to_le_bytes());
+        bb.extend_from_slice(&0u64.to_le_bytes());
+        write_tensor(&mut bb, "token_embd.weight", &[256, 1024], 12);
+        write_tensor(&mut bb, "per_layer_token_embd.weight", &[256, 1024], 20);
+        File::create(&backbone_file).unwrap().write_all(&bb).unwrap();
+
+        let bb_meta = parse_gguf_file(&backbone_file).unwrap();
+        assert!(!bb_meta.is_ple_only());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

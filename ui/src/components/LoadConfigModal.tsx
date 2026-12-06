@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   Copy,
   Cpu,
+  Database,
   Eye,
   EyeOff,
   FolderOpen,
@@ -12,6 +13,7 @@ import {
   Pencil,
   RotateCcw,
   Terminal,
+  X,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -84,6 +86,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
           ...base,
           model_path: model.path,
           mmproj_path: base.mmproj_path ?? defaults.mmproj_path,
+          ple_path: base.ple_path ?? defaults.ple_path,
           enable_vision:
             typeof base.enable_vision === 'boolean'
               ? base.enable_vision
@@ -129,6 +132,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
         ...saved,
         model_path: model.path,
         mmproj_path: saved.mmproj_path ?? defaults.mmproj_path,
+        ple_path: saved.ple_path ?? defaults.ple_path,
         enable_vision:
           typeof saved.enable_vision === 'boolean'
             ? saved.enable_vision
@@ -288,6 +292,17 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
     }
   };
 
+  const handleBrowsePle = async () => {
+    const selected = await open({
+      multiple: false,
+      title: 'Select N-gram / PLE Table (*.gguf)',
+      filters: [{ name: 'GGUF N-gram / PLE Table', extensions: ['gguf'] }],
+    });
+    if (typeof selected === 'string' && selected.trim()) {
+      patch({ ple_path: selected });
+    }
+  };
+
   const copyCli = () => {
     navigator.clipboard.writeText(cliPreview);
     setCopiedCli(true);
@@ -296,6 +311,17 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
 
   const ctxPresets = [4096, 8192, 16384, 32768, 65536, 131072].filter((c) => c <= maxCtx);
   const hasMmproj = Boolean(config.mmproj_path || model.mmproj_path);
+  const embeddedPleBytes = model.gguf?.tensor_summary.per_layer_embd_bytes ?? 0;
+  const missingPle = Boolean(model.gguf?.has_per_layer_embd) && embeddedPleBytes === 0 && !config.ple_path;
+  const showPleCard = Boolean(
+    model.gguf?.has_per_layer_embd || config.ple_path || model.ple_path || showAdvanced,
+  );
+  const pleSizeLabel =
+    (estimate?.ple_available_mib ?? 0) > 0.5
+      ? formatMiB(estimate!.ple_available_mib!)
+      : config.ple_path && config.ple_path === model.ple_path && model.ple_size_bytes
+        ? formatBytes(model.ple_size_bytes)
+        : null;
 
   return (
     <div className="apple-modal-backdrop">
@@ -328,6 +354,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                 ` • MoE (${model.expert_count ?? '?'}E / ${model.expert_used_count ?? '?'}A)`}
               {model.has_mtp && ` • MTP (${model.mtp_layer_count || 1}L)`}
               {model.supports_vision && ' • Vision'}
+              {(model.gguf?.has_per_layer_embd || config.ple_path) && ' • PLE'}
               {remoteTarget?.peer.gpu_summary ? ` • ${remoteTarget.peer.gpu_summary}` : ''}
             </p>
           </div>
@@ -687,6 +714,85 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
               </div>
             )}
           </div>
+
+          {/* N-gram / Per-Layer Embedding Table (--ple) */}
+          {showPleCard && (
+            <div
+              className={`rounded-xl border p-4 ${
+                missingPle
+                  ? 'bg-[var(--signal-amber-soft)] border-[var(--signal-amber-border)]'
+                  : config.ple_path
+                    ? 'bg-[var(--accent-soft)] border-[var(--accent-border)]'
+                    : 'apple-card-inset'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Database
+                    className={`w-4 h-4 shrink-0 ${
+                      missingPle
+                        ? 'text-[var(--signal-amber)]'
+                        : config.ple_path
+                          ? 'text-[var(--accent-text)]'
+                          : 'text-[var(--label-tertiary)]'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[var(--label-primary)] flex items-center gap-2 flex-wrap">
+                      <span>N-gram / PLE Table (--ple)</span>
+                      {pleSizeLabel && (
+                        <span className="apple-badge apple-badge-teal font-mono text-[10px]">
+                          {pleSizeLabel}
+                        </span>
+                      )}
+                      {missingPle && (
+                        <span className="apple-badge apple-badge-amber text-[10px]">
+                          Missing
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className="text-[11px] text-[var(--label-secondary)] truncate"
+                      title={config.ple_path ?? undefined}
+                    >
+                      {config.ple_path
+                        ? fileNameOnly(config.ple_path)
+                        : embeddedPleBytes > 0
+                          ? `Embedded in model shards (${formatBytes(embeddedPleBytes)}) — browse to override with an external --ple file`
+                          : missingPle
+                            ? "External N-gram / PLE file required — browse to select the model's ngram/PLE .gguf file"
+                            : 'No external --ple shard attached — browse to attach a separate N-gram / PLE GGUF file'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {!remoteTarget && (
+                    <button
+                      type="button"
+                      onClick={handleBrowsePle}
+                      className="bibulm-btn-secondary h-7 px-2.5 text-[11px]"
+                      title="Select external N-gram / PLE GGUF file"
+                    >
+                      <FolderOpen className="w-3 h-3" />
+                      <span>Browse</span>
+                    </button>
+                  )}
+                  {config.ple_path && (
+                    <button
+                      type="button"
+                      onClick={() => patch({ ple_path: null })}
+                      className="bibulm-btn-secondary h-7 w-7 px-0 justify-center text-[var(--label-secondary)] hover:text-[var(--signal-red)]"
+                      title="Clear external --ple file"
+                      aria-label="Clear external --ple file"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
 
           <SpeculativeSection
             model={model}

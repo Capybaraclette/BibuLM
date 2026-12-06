@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, BarChart3, Loader2, Play, Table2 } from 'lucide-react';
+import { open } from '@tauri-apps/plugin-dialog';
+import { AlertTriangle, BarChart3, Database, FolderOpen, Loader2, Play, Table2, X } from 'lucide-react';
 import type {
   AppSettings,
   InstalledRuntimeRecord,
@@ -8,6 +9,7 @@ import type {
   LocalModelEntry,
 } from '../../types';
 import { api, formatBytes } from '../../api';
+import { fileNameOnly } from '../load-config/FieldPrimitives';
 
 interface MatrixBenchTabProps {
   activeModel: LoadedModelInfo | null;
@@ -69,6 +71,7 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
   const [repetitions, setRepetitions] = useState(3);
   const [threadsRaw, setThreadsRaw] = useState('');
   const [batchSizeRaw, setBatchSizeRaw] = useState('');
+  const [plePath, setPlePath] = useState<string | null>(null);
 
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -91,6 +94,43 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
     () => runtimes.find((r) => r.id === selectedRuntimeId) ?? null,
     [runtimes, selectedRuntimeId],
   );
+
+  useEffect(() => {
+    if (!chosenModel) {
+      setPlePath(null);
+      return;
+    }
+    const activeMatch =
+      activeModel && activeModel.model_id === chosenModel.id
+        ? activeModel.load_config.ple_path
+        : null;
+    const initial = activeMatch ?? chosenModel.ple_path ?? null;
+    setPlePath(initial);
+
+    let cancelled = false;
+    api
+      .getModelPreset(chosenModel.id)
+      .then((saved) => {
+        if (!cancelled) {
+          setPlePath(saved?.ple_path ?? initial);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [chosenModel?.id, activeModel?.model_id]);
+
+  const handleBrowsePle = async () => {
+    const selected = await open({
+      multiple: false,
+      title: 'Select N-gram / PLE Table (*.gguf)',
+      filters: [{ name: 'GGUF N-gram / PLE Table', extensions: ['gguf'] }],
+    });
+    if (typeof selected === 'string' && selected.trim()) {
+      setPlePath(selected);
+    }
+  };
 
   const handleRunMatrix = async () => {
     if (!chosenModel || running) return;
@@ -121,6 +161,7 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
         batch_size: Number.isFinite(parsedBatch) && parsedBatch > 0 ? parsedBatch : null,
         ubatch_size: null,
         repetitions: Math.max(1, repetitions),
+        ple_path: plePath || null,
         extra_args: [],
       });
       setRows(result);
@@ -230,6 +271,68 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
             </span>
           </div>
         )}
+
+        {(chosenModel?.gguf?.has_per_layer_embd || plePath) && (() => {
+          const embeddedPleBytes = chosenModel?.gguf?.tensor_summary.per_layer_embd_bytes ?? 0;
+          const missingPle =
+            Boolean(chosenModel?.gguf?.has_per_layer_embd) &&
+            embeddedPleBytes === 0 &&
+            !plePath;
+          return (
+            <div
+              className={`p-2.5 rounded-lg border text-[11px] flex items-center justify-between gap-3 ${
+                missingPle
+                  ? 'bg-[var(--signal-amber-soft)] border-[var(--signal-amber-border)]'
+                  : 'apple-card-inset'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Database
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    missingPle ? 'text-[var(--signal-amber)]' : 'text-[var(--accent-text)]'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <span className="font-medium text-[var(--label-primary)] mr-1.5">
+                    N-gram / PLE Table:
+                  </span>
+                  <span
+                    className="text-[var(--label-secondary)] font-mono truncate"
+                    title={plePath ?? undefined}
+                  >
+                    {plePath
+                      ? fileNameOnly(plePath)
+                      : embeddedPleBytes > 0
+                        ? `Embedded in shards (${formatBytes(embeddedPleBytes)})`
+                        : 'Missing — browse to select external ngram/PLE .gguf'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleBrowsePle}
+                  className="bibulm-btn-secondary h-7 px-2.5 text-[11px]"
+                  title="Select external N-gram / PLE GGUF file"
+                >
+                  <FolderOpen className="w-3 h-3" />
+                  <span>Browse</span>
+                </button>
+                {plePath && (
+                  <button
+                    type="button"
+                    onClick={() => setPlePath(null)}
+                    className="bibulm-btn-secondary h-7 w-7 px-0 justify-center text-[var(--label-secondary)] hover:text-[var(--signal-red)]"
+                    title="Clear N-gram / PLE file"
+                    aria-label="Clear N-gram / PLE file"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Sweep Grid Parameters */}
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 text-[12px]">
