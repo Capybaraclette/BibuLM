@@ -22,7 +22,17 @@ type RemoteModelSummary struct {
 	MaxContextLength   *uint32 `json:"max_context_length,omitempty"`
 	SupportsVision     bool    `json:"supports_vision"`
 	SupportsReasoning  bool    `json:"supports_reasoning"`
-	PlacementStatus    *string `json:"placement_status,omitempty"`
+	SupportsTools      bool    `json:"supports_tools"`
+	// SupportsReasoningEffort indicates the peer model accepts an OpenAI-style reasoning_effort parameter.
+	SupportsReasoningEffort  bool    `json:"supports_reasoning_effort"`
+	SupportsEnableThinking   bool    `json:"supports_enable_thinking"`
+	IsEmbedding              bool    `json:"is_embedding"`
+	ConfiguredContextLength  *uint32 `json:"configured_context_length,omitempty"`
+	// ConfiguredMaxOutputTokens is the effective output limit applied when loading the model on the peer.
+	ConfiguredMaxOutputTokens *uint32 `json:"configured_max_output_tokens,omitempty"`
+	// ReasoningField names the response field that carries reasoning content (e.g. "reasoning_content").
+	ReasoningField    *string `json:"reasoning_field,omitempty"`
+	PlacementStatus   *string `json:"placement_status,omitempty"`
 }
 
 type PeerInfoPayload struct {
