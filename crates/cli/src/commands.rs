@@ -5,7 +5,7 @@ use crate::node::{HeadlessNode, shutdown_signal};
 use anyhow::{Context, anyhow, bail};
 use bibulm_core::AppSettings;
 use bibulm_link::{LinkConnectionState, LinkStatus};
-use bibulm_models::{HfSortOrder, JobStatus, scan_local_models_with_external};
+use bibulm_models::{HfModelFormat, HfSortOrder, JobStatus, scan_local_models_with_external};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -471,12 +471,17 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
                 }
             }
         }
-        RuntimeCmd::Releases => {
+        RuntimeCmd::Releases { engine } => {
             let hw = node.hardware_match_context().await;
-            let releases =
+            let releases = if engine.eq_ignore_ascii_case("basalt") {
+                bibulm_runtime::fetch_basalt_releases(settings.github_token.as_deref(), &hw)
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?
+            } else {
                 bibulm_runtime::fetch_llama_cpp_releases(settings.github_token.as_deref(), &hw)
                     .await
-                    .map_err(|e| anyhow!(e.to_string()))?;
+                    .map_err(|e| anyhow!(e.to_string()))?
+            };
             if json_out {
                 print_json(&releases);
             } else {
@@ -484,7 +489,7 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
                     println!("{}  ({})", rel.tag_name, rel.published_at);
                     for v in &rel.variants {
                         println!(
-                            "    {:<14} {:>10}  {}{}{}",
+                            "    {:<18} {:>10}  {}{}{}",
                             v.backend,
                             format_bytes(v.total_size_bytes),
                             v.display_name,
@@ -495,12 +500,67 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
                 }
             }
         }
-        RuntimeCmd::Install { tag, backend } => {
+        RuntimeCmd::CheckBasalt => {
             let hw = node.hardware_match_context().await;
-            let releases =
+            let runtimes_dir = settings.runtimes_dir.clone();
+            let prereqs = tokio::task::spawn_blocking(move || {
+                bibulm_runtime::check_basalt_prerequisites(&runtimes_dir, &hw)
+            })
+            .await
+            .context("prerequisite check failed")?;
+            if json_out {
+                print_json(&prereqs);
+            } else {
+                println!(
+                    "Basalt prerequisites ({}/{}):",
+                    prereqs.os, prereqs.arch
+                );
+                println!(
+                    "  OS supported   : {}",
+                    if prereqs.os_supported { "OK" } else { "NO (Windows/Linux only)" }
+                );
+                println!(
+                    "  GPU sm_120/121 : {} ({})",
+                    if prereqs.gpu_supported { "OK" } else { "NO" },
+                    prereqs.gpu_sm_label.as_deref().unwrap_or("none detected")
+                );
+                println!(
+                    "  CUDA 13 driver : {} ({})",
+                    if prereqs.cuda_driver_ok { "OK" } else { "MISSING" },
+                    prereqs.cuda_driver_version.as_deref().unwrap_or("none")
+                );
+                println!(
+                    "  CUDA 13 libs   : {} ({})",
+                    if prereqs.cuda13_runtime_found { "OK" } else { "MISSING" },
+                    prereqs.cuda13_runtime_source.as_deref().unwrap_or("not found")
+                );
+                println!(
+                    "  Python 3.12+   : {} ({})",
+                    if prereqs.python_ok { "OK" } else { "MISSING" },
+                    prereqs.python_version.as_deref().unwrap_or("not found")
+                );
+                println!(
+                    "  Basalt .venv   : {}",
+                    if prereqs.venv_ready { "ready" } else { "not initialized" }
+                );
+            }
+        }
+        RuntimeCmd::Install {
+            engine,
+            tag,
+            backend,
+        } => {
+            let hw = node.hardware_match_context().await;
+            let is_basalt = engine.eq_ignore_ascii_case("basalt");
+            let releases = if is_basalt {
+                bibulm_runtime::fetch_basalt_releases(settings.github_token.as_deref(), &hw)
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?
+            } else {
                 bibulm_runtime::fetch_llama_cpp_releases(settings.github_token.as_deref(), &hw)
                     .await
-                    .map_err(|e| anyhow!(e.to_string()))?;
+                    .map_err(|e| anyhow!(e.to_string()))?
+            };
             let release = match tag.as_deref() {
                 Some(t) => releases
                     .iter()
@@ -508,7 +568,7 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
                     .ok_or_else(|| anyhow!("release tag '{t}' not found in the latest releases"))?,
                 None => releases
                     .first()
-                    .ok_or_else(|| anyhow!("no compatible llama.cpp release found for this platform"))?,
+                    .ok_or_else(|| anyhow!("no compatible {engine} release found for this platform"))?,
             };
             let variant = match backend.as_deref() {
                 Some(b) => release
@@ -566,8 +626,11 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
             eprintln!();
             let keep_old = {
                 let mut s = node.settings.write().await;
-                s.active_runtime_id = Some(rec.id.clone());
-                save_settings(node, &s).await?;
+                if s.active_runtime_id.is_none() || !bibulm_runtime::is_basalt_backend(&rec.backend)
+                {
+                    s.active_runtime_id = Some(rec.id.clone());
+                    save_settings(node, &s).await?;
+                }
                 s.old_runtimes_to_keep
             };
             let removed = bibulm_runtime::prune_old_runtimes(&node.db, &rec, keep_old, &[])
@@ -575,7 +638,16 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
             for old_id in &removed {
                 println!("Removed old runtime '{old_id}'.");
             }
-            println!("Installed runtime '{}' (active) at {}", rec.id, rec.install_dir);
+            println!(
+                "Installed runtime '{}'{} at {}",
+                rec.id,
+                if bibulm_runtime::is_basalt_backend(&rec.backend) {
+                    ""
+                } else {
+                    " (active)"
+                },
+                rec.install_dir
+            );
         }
         RuntimeCmd::Use(id) => {
             let list = node.db.list_runtimes().map_err(|e| anyhow!(e.to_string()))?;
@@ -631,10 +703,16 @@ pub async fn cmd_models(node: &HeadlessNode, cmd: ModelsCmd, json_out: bool) -> 
                 }
             }
         }
-        ModelsCmd::Search(query) => {
-            let results = bibulm_models::search_hf_gguf_models(
+        ModelsCmd::Search { query, format } => {
+            let fmt = match format.as_str() {
+                "basalt" => HfModelFormat::Basalt,
+                "all" => HfModelFormat::All,
+                _ => HfModelFormat::Gguf,
+            };
+            let results = bibulm_models::search_hf_models_by_format(
                 &query,
                 HfSortOrder::BestMatch,
+                fmt,
                 None,
                 20,
                 settings.hf_token.as_deref(),
@@ -661,26 +739,28 @@ pub async fn cmd_models(node: &HeadlessNode, cmd: ModelsCmd, json_out: bool) -> 
                 .await
                 .map_err(|e| anyhow!(e.to_string()))?;
             if detail.quant_options.is_empty() {
-                bail!("repository '{repo}' has no GGUF files");
+                bail!("repository '{repo}' has no GGUF or Basalt files");
             }
-            let wanted = quant.unwrap_or_else(|| "Q4_K_M".to_string()).to_ascii_lowercase();
-            let option = detail
-                .quant_options
-                .iter()
-                .find(|q| q.quantization.to_ascii_lowercase() == wanted)
-                .or_else(|| {
-                    detail
-                        .quant_options
-                        .iter()
-                        .find(|q| q.label.to_ascii_lowercase().contains(&wanted))
-                })
-                .or_else(|| {
-                    detail
-                        .quant_options
-                        .iter()
-                        .find(|q| q.quantization.eq_ignore_ascii_case("Q4_K_M"))
-                })
-                .unwrap_or(&detail.quant_options[0]);
+            let option = if let Some(q) = quant.as_deref() {
+                let wanted = q.to_ascii_lowercase();
+                detail
+                    .quant_options
+                    .iter()
+                    .find(|opt| opt.quantization.to_ascii_lowercase() == wanted)
+                    .or_else(|| {
+                        detail
+                            .quant_options
+                            .iter()
+                            .find(|opt| opt.label.to_ascii_lowercase().contains(&wanted))
+                    })
+                    .unwrap_or(&detail.quant_options[0])
+            } else {
+                detail
+                    .quant_options
+                    .iter()
+                    .find(|opt| opt.quantization.eq_ignore_ascii_case("Q4_K_M"))
+                    .unwrap_or(&detail.quant_options[0])
+            };
             let mut files = option.files.clone();
             if mmproj && let Some(mm) = detail.mmproj_files.first() {
                 files.push(mm.clone());

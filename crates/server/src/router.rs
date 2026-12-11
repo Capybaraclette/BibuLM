@@ -4,7 +4,7 @@ use crate::anthropic::{
 use crate::jit::GatewayContext;
 use crate::proxy::{openai_error, proxy_openai_post};
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Extension, MatchedPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, MatchedPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -224,6 +224,7 @@ fn remote_manage_routes(state: Arc<GatewayContext>) -> Router<Arc<GatewayContext
     Router::new()
         .route("/link/v1/runtimes", get(link_list_runtimes_handler))
         .route("/link/v1/runtimes/releases", get(link_fetch_runtime_releases_handler))
+        .route("/link/v1/runtimes/basalt-prereqs", get(link_basalt_prereqs_handler))
         .route("/link/v1/runtimes/install", post(link_install_runtime_handler))
         .route("/link/v1/runtimes/active", post(link_set_active_runtime_handler))
         .route("/link/v1/runtimes/uninstall", post(link_uninstall_runtime_handler))
@@ -632,7 +633,7 @@ async fn link_inspect_model_handler(
     let Some(local) = ctx.find_local_model(&req.model_id).await else {
         return openai_error(
             StatusCode::NOT_FOUND,
-            &format!("No local GGUF model matching '{}' found.", req.model_id),
+            &format!("No local model matching '{}' found.", req.model_id),
         );
     };
 
@@ -753,10 +754,11 @@ async fn link_unload_model_handler(
     .into_response()
 }
 
-/// Only official `ggml-org/llama.cpp` release assets may be installed remotely.
+/// Only official `ggml-org/llama.cpp` or `jesdga95/basalt` release assets may be installed remotely.
 pub fn is_valid_llama_release_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/")
+    (url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/")
+        || url.starts_with("https://github.com/jesdga95/basalt/releases/download/"))
         && !lower.contains("..")
         && !lower.contains("%2e")
         && !lower.contains("%5c")
@@ -837,15 +839,42 @@ async fn link_list_runtimes_handler(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ReleasesQuery {
+    #[serde(default)]
+    engine: Option<String>,
+}
+
 async fn link_fetch_runtime_releases_handler(
+    State(ctx): State<Arc<GatewayContext>>,
+    Extension(settings): Extension<AppSettings>,
+    Query(q): Query<ReleasesQuery>,
+) -> Response {
+    let hw_ctx = ctx.hw_snapshot.read().await.to_runtime_match_context();
+    let res = if q.engine.as_deref() == Some("basalt") {
+        bibulm_runtime::fetch_basalt_releases(settings.github_token.as_deref(), &hw_ctx).await
+    } else {
+        bibulm_runtime::fetch_llama_cpp_releases(settings.github_token.as_deref(), &hw_ctx).await
+    };
+    match res {
+        Ok(releases) => axum::Json(releases).into_response(),
+        Err(e) => openai_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+    }
+}
+
+async fn link_basalt_prereqs_handler(
     State(ctx): State<Arc<GatewayContext>>,
     Extension(settings): Extension<AppSettings>,
 ) -> Response {
     let hw_ctx = ctx.hw_snapshot.read().await.to_runtime_match_context();
-    match bibulm_runtime::fetch_llama_cpp_releases(settings.github_token.as_deref(), &hw_ctx).await
+    let runtimes_dir = settings.runtimes_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        bibulm_runtime::check_basalt_prerequisites(&runtimes_dir, &hw_ctx)
+    })
+    .await
     {
-        Ok(releases) => axum::Json(releases).into_response(),
-        Err(e) => openai_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+        Ok(prereqs) => axum::Json(prereqs).into_response(),
+        Err(e) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
 
@@ -870,7 +899,7 @@ async fn link_install_runtime_handler(
     {
         return openai_error(
             StatusCode::BAD_REQUEST,
-            "Runtime assets must be official ggml-org/llama.cpp release downloads.",
+            "Runtime assets must be official llama.cpp or Basalt release downloads.",
         );
     }
 
@@ -889,8 +918,13 @@ async fn link_install_runtime_handler(
         );
     }
 
+    let engine_label = if bibulm_runtime::is_basalt_backend(&variant.backend) {
+        "Basalt"
+    } else {
+        "llama.cpp"
+    };
     let base_job = DownloadJobState::runtime_install(
-        format!("llama.cpp {} ({})", variant.tag, variant.backend),
+        format!("{engine_label} {} ({})", variant.tag, variant.backend),
         target_dest_dir,
         variant.total_size_bytes,
     );
@@ -946,8 +980,12 @@ async fn link_install_runtime_handler(
                     .collect();
                 let keep_old = {
                     let mut s = task_ctx.settings.write().await;
-                    s.active_runtime_id = Some(rec.id.clone());
-                    let _ = task_ctx.db.save_settings(&s);
+                    if s.active_runtime_id.is_none()
+                        || !bibulm_runtime::is_basalt_backend(&rec.backend)
+                    {
+                        s.active_runtime_id = Some(rec.id.clone());
+                        let _ = task_ctx.db.save_settings(&s);
+                    }
                     s.old_runtimes_to_keep
                 };
                 if let Err(e) =
@@ -1128,7 +1166,7 @@ async fn link_delete_model_handler(
     let Some(local) = ctx.find_local_model(&req.model_id).await else {
         return openai_error(
             StatusCode::NOT_FOUND,
-            &format!("No local GGUF model matching '{}' found.", req.model_id),
+            &format!("No local model matching '{}' found.", req.model_id),
         );
     };
     // Only models inside this device's configured model directories may be deleted remotely.
@@ -1519,6 +1557,9 @@ mod tests {
     fn remote_manage_validators_accept_official_and_reject_untrusted() {
         assert!(is_valid_llama_release_url(
             "https://github.com/ggml-org/llama.cpp/releases/download/b5200/llama-b5200-bin-ubuntu-x64.tar.gz"
+        ));
+        assert!(is_valid_llama_release_url(
+            "https://github.com/jesdga95/basalt/releases/download/v0.7.3/basalt-v0.7.3-windows-x64.zip"
         ));
         assert!(!is_valid_llama_release_url("https://evil.example/llama.zip"));
         assert!(!is_valid_llama_release_url(

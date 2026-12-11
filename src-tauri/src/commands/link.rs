@@ -231,8 +231,20 @@ pub async fn remote_list_runtimes(
 pub async fn remote_fetch_runtime_releases(
     state: State<'_, AppState>,
     peer_id: String,
+    engine: Option<String>,
 ) -> Result<Vec<LlamaRelease>, String> {
-    state.link.remote_fetch_runtime_releases(&peer_id).await
+    state
+        .link
+        .remote_fetch_runtime_releases(&peer_id, engine.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn remote_check_basalt_prerequisites(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<bibulm_runtime::BasaltPrerequisites, String> {
+    state.link.remote_check_basalt_prerequisites(&peer_id).await
 }
 
 #[tauri::command]

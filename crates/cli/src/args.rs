@@ -17,8 +17,8 @@ COMMANDS:
     logout      Remove this machine from your tailnet and forget its identity
     status      Show server, Link, runtime, model and download status
     hardware    Print detected CPU / RAM / GPU hardware
-    runtime     Manage llama.cpp runtimes   (list | releases | install | use | remove)
-    models      Manage GGUF models          (list | search | pull | remove)
+    runtime     Manage llama.cpp & Basalt runtimes (list | releases | install | check-basalt | use | remove)
+    models      Manage GGUF & .basalt models       (list | search | pull | remove)
     service     Generate service files      (service systemd)
 
 GLOBAL OPTIONS:
@@ -63,22 +63,23 @@ OPTIONS:
 ";
 
 pub const RUNTIME_HELP: &str = "\
-bibulm runtime - manage llama.cpp runtimes
+bibulm runtime - manage llama.cpp and Basalt runtimes
 
 USAGE:
     bibulm runtime list
-    bibulm runtime releases
-    bibulm runtime install [--tag <TAG>] [--backend <BACKEND>]
+    bibulm runtime releases [--engine llama.cpp|basalt] [--basalt]
+    bibulm runtime install [--engine llama.cpp|basalt] [--basalt] [--tag <TAG>] [--backend <BACKEND>]
+    bibulm runtime check-basalt
     bibulm runtime use <ID>
     bibulm runtime remove <ID>
 ";
 
 pub const MODELS_HELP: &str = "\
-bibulm models - manage GGUF models
+bibulm models - manage GGUF and .basalt models
 
 USAGE:
     bibulm models list
-    bibulm models search <QUERY>
+    bibulm models search <QUERY> [--format gguf|basalt|all]
     bibulm models pull <REPO_ID> [--quant <QUANT>] [--mmproj]
     bibulm models remove <MODEL_ID>
 ";
@@ -126,11 +127,15 @@ pub struct LoginArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeCmd {
     List,
-    Releases,
+    Releases {
+        engine: String,
+    },
     Install {
+        engine: String,
         tag: Option<String>,
         backend: Option<String>,
     },
+    CheckBasalt,
     Use(String),
     Remove(String),
 }
@@ -138,7 +143,10 @@ pub enum RuntimeCmd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelsCmd {
     List,
-    Search(String),
+    Search {
+        query: String,
+        format: String,
+    },
     Pull {
         repo: String,
         quant: Option<String>,
@@ -376,14 +384,29 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
             if help {
                 return Ok(finish(Command::Help(RUNTIME_HELP)));
             }
+            let engine_opt = nonempty(o.value(&["--engine"])?);
+            let basalt_flag = o.flag(&["--basalt"]);
             let tag = nonempty(o.value(&["--tag"])?);
             let backend = nonempty(o.value(&["--backend"])?);
+            let engine = if basalt_flag
+                || engine_opt
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
+                || backend
+                    .as_deref()
+                    .is_some_and(|b| b.to_ascii_lowercase().starts_with("basalt"))
+            {
+                "basalt".to_string()
+            } else {
+                "llama.cpp".to_string()
+            };
             let pos = o.positionals()?;
             let action = pos.first().map(String::as_str).unwrap_or("");
             let cmd = match action {
                 "list" | "ls" => RuntimeCmd::List,
-                "releases" => RuntimeCmd::Releases,
-                "install" => RuntimeCmd::Install { tag, backend },
+                "releases" => RuntimeCmd::Releases { engine },
+                "install" => RuntimeCmd::Install { engine, tag, backend },
+                "check-basalt" => RuntimeCmd::CheckBasalt,
                 "use" => RuntimeCmd::Use(
                     pos.get(1)
                         .cloned()
@@ -404,15 +427,21 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
             }
             let quant = nonempty(o.value(&["--quant"])?);
             let mmproj = o.flag(&["--mmproj"]);
+            let format = nonempty(o.value(&["--format"])?)
+                .map(|f| f.to_ascii_lowercase())
+                .unwrap_or_else(|| "gguf".to_string());
             let pos = o.positionals()?;
             let action = pos.first().map(String::as_str).unwrap_or("");
             let cmd = match action {
                 "list" | "ls" => ModelsCmd::List,
                 "search" => {
                     if pos.len() < 2 {
-                        return Err("usage: bibulm models search <QUERY>".into());
+                        return Err("usage: bibulm models search <QUERY> [--format gguf|basalt|all]".into());
                     }
-                    ModelsCmd::Search(pos[1..].join(" "))
+                    ModelsCmd::Search {
+                        query: pos[1..].join(" "),
+                        format,
+                    }
                 }
                 "pull" | "download" => ModelsCmd::Pull {
                     repo: pos
@@ -531,9 +560,30 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Runtime(RuntimeCmd::Install {
+                engine: "llama.cpp".into(),
                 tag: Some("b5200".into()),
                 backend: Some("cuda-12.4".into())
             })
+        );
+        assert_eq!(
+            p(&["runtime", "install", "--basalt"]).unwrap().command,
+            Command::Runtime(RuntimeCmd::Install {
+                engine: "basalt".into(),
+                tag: None,
+                backend: None,
+            })
+        );
+        assert_eq!(
+            p(&["runtime", "releases", "--engine", "basalt"])
+                .unwrap()
+                .command,
+            Command::Runtime(RuntimeCmd::Releases {
+                engine: "basalt".into(),
+            })
+        );
+        assert_eq!(
+            p(&["runtime", "check-basalt"]).unwrap().command,
+            Command::Runtime(RuntimeCmd::CheckBasalt)
         );
         assert_eq!(
             p(&["runtime", "use", "b5200-cpu"]).unwrap().command,
@@ -550,8 +600,13 @@ mod tests {
             })
         );
         assert_eq!(
-            p(&["models", "search", "qwen", "coder"]).unwrap().command,
-            Command::Models(ModelsCmd::Search("qwen coder".into()))
+            p(&["models", "search", "gemma", "--format", "basalt"])
+                .unwrap()
+                .command,
+            Command::Models(ModelsCmd::Search {
+                query: "gemma".into(),
+                format: "basalt".into(),
+            })
         );
     }
 

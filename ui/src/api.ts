@@ -3,6 +3,7 @@ import type {
   ApiTokenRecord,
   AppSettings,
   AppUpdateInfo,
+  BasaltPrerequisites,
   BenchmarkRunRecord,
   DiscoveredCliFlag,
   DownloadJobState,
@@ -13,6 +14,7 @@ import type {
   GuardrailLevel,
   HfDownloadFile,
   HfModelDetail,
+  HfModelFormat,
   HfModelSummary,
   HfSortOrder,
   InstalledRuntimeRecord,
@@ -42,6 +44,7 @@ import type {
   RemotePeer,
   RemoteRuntimesResponse,
   RuntimeBackendVariant,
+  RuntimeEngine,
   ServerLogEntry,
   SystemHardwareProfile,
   TelemetrySnapshot,
@@ -125,11 +128,17 @@ export const api = {
   revealInExplorer: (path: string) => invoke<void>('reveal_in_explorer', { path }),
 
   // HuggingFace Search & Downloads
-  searchHfModels: (query: string, sort: HfSortOrder, extraFilter?: string) =>
+  searchHfModels: (
+    query: string,
+    sort: HfSortOrder,
+    extraFilter?: string,
+    modelFormat?: HfModelFormat,
+  ) =>
     invoke<HfModelSummary[]>('search_hf_models', {
       query,
       sort,
       extraFilter: extraFilter ?? null,
+      modelFormat: modelFormat ?? 'gguf',
     }),
   getHfModelDetail: (
     repoId: string,
@@ -150,7 +159,10 @@ export const api = {
   clearCompletedDownloads: () => invoke<void>('clear_completed_downloads'),
 
   // Runtimes
-  fetchGithubReleases: () => invoke<LlamaRelease[]>('fetch_github_releases'),
+  fetchGithubReleases: (engine?: RuntimeEngine) =>
+    invoke<LlamaRelease[]>('fetch_github_releases', { engine: engine ?? 'llama.cpp' }),
+  checkBasaltPrerequisites: () =>
+    invoke<BasaltPrerequisites>('check_basalt_prerequisites_cmd'),
   listInstalledRuntimes: () => invoke<InstalledRuntimeRecord[]>('list_installed_runtimes'),
   installRuntime: (variant: RuntimeBackendVariant, releaseNotes: string | null) =>
     invoke<InstalledRuntimeRecord>('install_runtime', { variant, releaseNotes }),
@@ -240,8 +252,13 @@ export const api = {
     invoke<RemoteLoadResponse>('remote_unload_model', { peerId, modelId }),
   remoteListRuntimes: (peerId: string) =>
     invoke<RemoteRuntimesResponse>('remote_list_runtimes', { peerId }),
-  remoteFetchRuntimeReleases: (peerId: string) =>
-    invoke<LlamaRelease[]>('remote_fetch_runtime_releases', { peerId }),
+  remoteFetchRuntimeReleases: (peerId: string, engine?: RuntimeEngine) =>
+    invoke<LlamaRelease[]>('remote_fetch_runtime_releases', {
+      peerId,
+      engine: engine ?? 'llama.cpp',
+    }),
+  remoteCheckBasaltPrerequisites: (peerId: string) =>
+    invoke<BasaltPrerequisites>('remote_check_basalt_prerequisites', { peerId }),
   remoteInstallRuntime: (
     peerId: string,
     variant: RuntimeBackendVariant,
@@ -410,20 +427,132 @@ export function placementTotals(
   };
 }
 
+export function isBasaltRuntime(
+  rt?: { backend?: string | null; server_exe?: string | null; id?: string | null } | null,
+): boolean {
+  if (!rt) return false;
+  const backend = (rt.backend ?? '').toLowerCase();
+  const exe = (rt.server_exe ?? '').toLowerCase();
+  const id = (rt.id ?? '').toLowerCase();
+  return (
+    backend.startsWith('basalt') ||
+    id.startsWith('basalt-') ||
+    exe.endsWith('basalt.exe') ||
+    exe.endsWith('/basalt') ||
+    exe.endsWith('\\basalt') ||
+    exe === 'basalt'
+  );
+}
+
+export function getBasaltKvOptions(architecture?: string | null): {
+  defaultKv: string;
+  options: { value: string; label: string }[];
+} {
+  const arch = (architecture ?? '').trim().toLowerCase();
+  if (arch.startsWith('gemma4') || arch.startsWith('hy4')) {
+    return {
+      defaultKv: 'fp16',
+      options: [
+        { value: 'fp16', label: 'fp16 (default)' },
+        { value: 'fp8', label: 'fp8' },
+      ],
+    };
+  }
+  if (arch.startsWith('deepseek') || arch.startsWith('ernie')) {
+    return {
+      defaultKv: 'fp8',
+      options: [
+        { value: 'fp8', label: 'fp8 (default)' },
+        { value: 'fp16', label: 'fp16' },
+      ],
+    };
+  }
+  if (arch.startsWith('inkling')) {
+    return {
+      defaultKv: 'fp16',
+      options: [
+        { value: 'fp16', label: 'fp16 (default)' },
+        { value: 'fp8', label: 'fp8' },
+        { value: 'int8', label: 'int8' },
+        { value: 'nvfp4', label: 'nvfp4' },
+      ],
+    };
+  }
+  if (arch.startsWith('qwen4')) {
+    return {
+      defaultKv: 'fp16',
+      options: [
+        { value: 'fp16', label: 'fp16 (default)' },
+        { value: 'int8', label: 'int8 (recommended)' },
+        { value: 'nvfp4', label: 'nvfp4' },
+        { value: 'q4_0', label: 'q4_0' },
+        { value: 'k8v4', label: 'k8v4' },
+        { value: 'k8v5', label: 'k8v5' },
+      ],
+    };
+  }
+  if (arch.startsWith('qwen')) {
+    return {
+      defaultKv: 'fp16',
+      options: [
+        { value: 'fp16', label: 'fp16 (default)' },
+        { value: 'int8', label: 'int8 (recommended)' },
+        { value: 'nvfp4', label: 'nvfp4' },
+        { value: 'k8v5', label: 'k8v5' },
+      ],
+    };
+  }
+  if (arch.startsWith('glm')) {
+    return {
+      defaultKv: 'fp16',
+      options: [{ value: 'fp16', label: 'fp16 (default)' }],
+    };
+  }
+  return {
+    defaultKv: 'fp16',
+    options: [
+      { value: 'fp16', label: 'fp16 (default)' },
+      { value: 'fp8', label: 'fp8' },
+      { value: 'int8', label: 'int8' },
+      { value: 'nvfp4', label: 'nvfp4' },
+      { value: 'q4_0', label: 'q4_0' },
+    ],
+  };
+}
+
+export function hasBlackwellSm12x(profile?: SystemHardwareProfile | null): {
+  matched: boolean;
+  smLabel: string | null;
+} {
+  if (!profile) return { matched: false, smLabel: null };
+  const bw = profile.gpus.find(
+    (g) =>
+      g.vendor === 'NVIDIA' &&
+      g.compute_capability_major === 12 &&
+      (g.compute_capability_minor === 0 || g.compute_capability_minor === 1),
+  );
+  if (!bw) return { matched: false, smLabel: null };
+  return {
+    matched: true,
+    smLabel: `sm_${bw.compute_capability_major}${bw.compute_capability_minor}`,
+  };
+}
+
 export function defaultLoadConfigForModel(
   model: LocalModelEntry,
   settings?: AppSettings | null,
 ): LoadConfig {
+  const isBasalt = model.format === 'basalt' || model.path.toLowerCase().endsWith('.basalt');
   const maxCtx = model.max_context_length ?? 32768;
   return {
     model_path: model.path,
     model_alias: model.id,
     runtime_id: null,
-    enable_vision: Boolean(model.mmproj_path),
+    enable_vision: isBasalt ? model.supports_vision : Boolean(model.mmproj_path),
     mmproj_path: model.mmproj_path,
     offload_mmproj: true,
     ple_path: model.ple_path ?? null,
-    ctx_size: Math.min(16384, maxCtx),
+    ctx_size: isBasalt ? Math.min(8192, maxCtx) : Math.min(16384, maxCtx),
     batch_size: 2048,
     ubatch_size: 512,
     parallel_slots: 1,
@@ -443,8 +572,8 @@ export function defaultLoadConfigForModel(
     tensor_split: null,
     offload_kv_cache: settings?.default_offload_kv_cache ?? true,
     flash_attention: 'on',
-    cache_type_k: 'q8_0',
-    cache_type_v: 'q8_0',
+    cache_type_k: isBasalt ? null : 'q8_0',
+    cache_type_v: isBasalt ? null : 'q8_0',
     use_mmap: true,
     use_mlock: false,
     direct_io: false,

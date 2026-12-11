@@ -19,6 +19,9 @@ pub async fn discover_runtime_cli_flags(server_exe: &Path) -> Result<Vec<Discove
         return Err(format!("Runtime binary not found: {}", server_exe.display()));
     }
     let mut cmd = Command::new(server_exe);
+    if crate::github::is_basalt_executable(server_exe) {
+        cmd.arg("serve");
+    }
     cmd.arg("--help")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

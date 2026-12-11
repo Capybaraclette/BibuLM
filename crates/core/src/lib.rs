@@ -1,6 +1,7 @@
 //! Core domain types, native GGUF header parser, VRAM/RAM/MoE estimator,
 //! load configurations, placement reports, and SQLite persistence shared across all BibuLM crates.
 
+pub mod basalt;
 pub mod config;
 pub mod db;
 pub mod estimator;
@@ -9,6 +10,10 @@ pub mod load_params;
 pub mod placement;
 pub mod secrets;
 
+pub use basalt::{
+    BasaltError, BasaltMetadata, basalt_default_kv_format, basalt_supported_kv_formats,
+    parse_basalt_file,
+};
 pub use config::{
     AppSettings, DirectServerEntry, ExternalModelSource, ExternalSourceKind, GuardrailLevel,
     LinkAccessPolicy, LinkConfig, canonical_file_within, data_dir_settings_default,
@@ -35,7 +40,7 @@ pub use load_params::{
     CliFlagValue, FlashAttentionMode, KvQuantType, LoadConfig, ModelAliasRule, MoeOffloadMode,
     ReasoningConfig, ReasoningEffort, ReasoningFormat, RopeScalingType, SamplingParams,
     ServerConfig, SplitMode, TensorOverride, apply_sampling_to_openai_body,
-    spec_type_is_native_mtp, spec_type_uses_external_draft,
+    sanitize_openai_body_for_basalt, spec_type_is_native_mtp, spec_type_uses_external_draft,
 };
 pub use placement::{
     BufferAllocation, MemoryComponentBreakdown, MemoryPlacementReport, PlacementStatus,

@@ -2,7 +2,7 @@ use crate::quick_test::{
     BenchError, StreamUsage, drain_complete_sse_lines, post_chat_stream, sse_data_json,
 };
 use futures_util::StreamExt;
-use bibulm_core::{SamplingParams, apply_sampling_to_openai_body};
+use bibulm_core::{SamplingParams, apply_sampling_to_openai_body, sanitize_openai_body_for_basalt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -26,6 +26,8 @@ pub struct PlaygroundTurnRequest {
     pub reasoning_effort: Option<String>,
     pub sampling: Option<SamplingParams>,
     pub tools_json: Option<String>,
+    #[serde(default)]
+    pub is_basalt: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +128,9 @@ where
                 return Err(BenchError::Process("Tools JSON must be an array of OpenAI tool definitions.".into()));
             }
             obj.insert("tools".into(), parsed);
+        }
+        if req.is_basalt {
+            sanitize_openai_body_for_basalt(obj);
         }
     }
 

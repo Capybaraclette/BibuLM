@@ -584,6 +584,37 @@ pub fn apply_sampling_to_openai_body(
     }
 }
 
+/// Normalizes an OpenAI-compatible JSON request body for `basalt serve`, which rejects
+/// llama.cpp-specific or gated optional samplers (`typical_p`, `xtc_*`, `dry_*`, `mirostat*`, `timings_per_token`).
+pub fn sanitize_openai_body_for_basalt(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(rp) = obj.remove("repeat_penalty")
+        && !obj.contains_key("repetition_penalty")
+    {
+        obj.insert("repetition_penalty".to_string(), rp);
+    }
+    if let Some(rl) = obj.remove("repeat_last_n")
+        && !obj.contains_key("penalty_last_n")
+    {
+        obj.insert("penalty_last_n".to_string(), rl);
+    }
+    for key in [
+        "typical_p",
+        "dry_multiplier",
+        "dry_base",
+        "dry_allowed_length",
+        "xtc_probability",
+        "xtc_threshold",
+        "dynatemp_range",
+        "mirostat",
+        "mirostat_tau",
+        "mirostat_eta",
+        "timings_per_token",
+        "grammar",
+    ] {
+        obj.remove(key);
+    }
+}
+
 fn default_true_alias() -> bool {
     true
 }
@@ -740,5 +771,26 @@ mod tests {
         cfg.mtp_spec_type = Some("draft-mtp".into());
         assert!(cfg.uses_native_mtp());
         assert!(!cfg.uses_external_draft());
+    }
+
+    #[test]
+    fn sanitize_openai_body_for_basalt_maps_penalties_and_strips_llamacpp_keys() {
+        let mut val = serde_json::json!({
+            "model": "qwen4",
+            "temperature": 0.7,
+            "repeat_penalty": 1.05,
+            "repeat_last_n": 64,
+            "typical_p": 0.9,
+            "xtc_probability": 0.1,
+            "timings_per_token": true
+        });
+        let obj = val.as_object_mut().unwrap();
+        sanitize_openai_body_for_basalt(obj);
+        assert_eq!(obj.get("repetition_penalty").and_then(|v| v.as_f64()), Some(1.05));
+        assert_eq!(obj.get("penalty_last_n").and_then(|v| v.as_i64()), Some(64));
+        assert!(!obj.contains_key("repeat_penalty"));
+        assert!(!obj.contains_key("typical_p"));
+        assert!(!obj.contains_key("xtc_probability"));
+        assert!(!obj.contains_key("timings_per_token"));
     }
 }

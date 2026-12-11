@@ -5,7 +5,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use bibulm_core::apply_sampling_to_openai_body;
+use bibulm_core::{apply_sampling_to_openai_body, sanitize_openai_body_for_basalt};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -97,6 +97,15 @@ pub async fn handle_anthropic_messages(
                         .unwrap_or_else(|| s.default_sampling.clone())
                 };
                 apply_sampling_to_openai_body(obj, &defaults, false);
+                if loaded.engine == "basalt" {
+                    let target_alias = loaded
+                        .alias
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&loaded.model_id);
+                    obj.insert("model".into(), json!(target_alias));
+                    sanitize_openai_body_for_basalt(obj);
+                }
             }
 
             ctx.supervisor.begin_request(&loaded.model_id).await;

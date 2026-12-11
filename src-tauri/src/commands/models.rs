@@ -7,12 +7,14 @@ use bibulm_core::{
     estimate_memory_usage_with_context, estimate_memory_usage_with_sizes, parse_gguf_file,
 };
 use bibulm_models::{
-    DownloadJobState, HfDownloadFile, HfModelDetail, HfModelSummary, HfSortOrder, LocalModelEntry,
-    delete_local_model, get_hf_model_detail, scan_local_models_with_external,
-    search_hf_gguf_models,
+    DownloadJobState, HfDownloadFile, HfModelDetail, HfModelFormat, HfModelSummary, HfSortOrder,
+    LocalModelEntry, delete_local_model, get_hf_model_detail, scan_local_models_with_external,
+    search_hf_models_by_format,
 };
 use bibulm_runtime::{
-    build_editable_llama_args, build_llama_server_args, format_cli_args, format_cli_preview,
+    build_basalt_serve_args, build_editable_basalt_args, build_editable_llama_args,
+    build_llama_server_args, format_cli_args, format_cli_preview, is_basalt_runtime,
+    select_runtime_for_model,
 };
 use std::path::PathBuf;
 use tauri::State;
@@ -142,30 +144,82 @@ pub async fn preview_llama_cli(
     state: State<'_, AppState>,
     config: LoadConfig,
 ) -> Result<String, String> {
-    let active_rt_id = config.runtime_id.clone().or_else(|| {
-        state
-            .settings
-            .try_read()
-            .ok()
-            .and_then(|s| s.active_runtime_id.clone())
-    });
+    let active_rt_id = state
+        .settings
+        .try_read()
+        .ok()
+        .and_then(|s| s.active_runtime_id.clone());
     let runtimes = state.db.list_runtimes().unwrap_or_default();
-    let server_exe = active_rt_id
-        .as_deref()
-        .and_then(|id| runtimes.iter().find(|r| r.id == id))
-        .or_else(|| runtimes.first())
-        .map(|r| PathBuf::from(&r.server_exe));
+    let matched_rt = select_runtime_for_model(
+        &runtimes,
+        config.runtime_id.as_deref(),
+        active_rt_id.as_deref(),
+        &config.model_path,
+    )
+    .ok();
+    let is_basalt = config
+        .model_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
+        || matched_rt.is_some_and(|r| {
+            is_basalt_runtime(&r.backend, std::path::Path::new(&r.server_exe))
+        });
 
-    let args = build_llama_server_args(&config, "127.0.0.1", 51000);
-    Ok(format_cli_preview(server_exe.as_deref(), &args))
+    let server_exe = matched_rt
+        .map(|r| PathBuf::from(&r.server_exe))
+        .unwrap_or_else(|| {
+            PathBuf::from(match (is_basalt, cfg!(windows)) {
+                (true, true) => "basalt.exe",
+                (true, false) => "basalt",
+                (false, true) => "llama-server.exe",
+                (false, false) => "llama-server",
+            })
+        });
+
+    let args = if is_basalt {
+        build_basalt_serve_args(&config, "127.0.0.1", 51000)
+    } else {
+        build_llama_server_args(&config, "127.0.0.1", 51000)
+    };
+    Ok(format_cli_preview(Some(&server_exe), &args))
 }
 
 #[tauri::command]
-pub async fn format_llama_cli_args(config: LoadConfig) -> Result<String, String> {
+pub async fn format_llama_cli_args(
+    state: State<'_, AppState>,
+    config: LoadConfig,
+) -> Result<String, String> {
     if let Some(raw) = config.custom_cli_args {
         return Ok(raw);
     }
-    let args = build_editable_llama_args(&config);
+    let active_rt_id = state
+        .settings
+        .try_read()
+        .ok()
+        .and_then(|s| s.active_runtime_id.clone());
+    let runtimes = state.db.list_runtimes().unwrap_or_default();
+    let matched_rt = select_runtime_for_model(
+        &runtimes,
+        config.runtime_id.as_deref(),
+        active_rt_id.as_deref(),
+        &config.model_path,
+    )
+    .ok();
+    let is_basalt = config
+        .model_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
+        || matched_rt.is_some_and(|r| {
+            is_basalt_runtime(&r.backend, std::path::Path::new(&r.server_exe))
+        });
+
+    let args = if is_basalt {
+        build_editable_basalt_args(&config)
+    } else {
+        build_editable_llama_args(&config)
+    };
     Ok(format_cli_args(&args))
 }
 
@@ -310,9 +364,15 @@ pub async fn search_hf_models(
     query: String,
     sort: HfSortOrder,
     extra_filter: Option<String>,
+    model_format: Option<String>,
 ) -> Result<Vec<HfModelSummary>, String> {
     let token = state.settings.read().await.hf_token.clone();
-    search_hf_gguf_models(&query, sort, extra_filter.as_deref(), 30, token.as_deref())
+    let fmt = match model_format.as_deref() {
+        Some("basalt") => HfModelFormat::Basalt,
+        Some("all") => HfModelFormat::All,
+        _ => HfModelFormat::Gguf,
+    };
+    search_hf_models_by_format(&query, sort, fmt, extra_filter.as_deref(), 30, token.as_deref())
         .await
         .map_err(|e| e.to_string())
 }

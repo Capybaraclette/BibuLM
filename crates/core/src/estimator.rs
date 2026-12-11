@@ -649,6 +649,25 @@ pub fn estimate_memory_usage_with_sizes(
     mmproj_size_bytes: Option<u64>,
     draft_size_bytes: Option<u64>,
 ) -> MemoryEstimate {
+    let is_basalt = config
+        .model_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
+        || meta
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
+    if is_basalt {
+        return estimate_basalt_memory_usage(
+            meta,
+            config,
+            live_ctx,
+            guardrail,
+            mmproj_size_bytes,
+        );
+    }
     let avail_vram_mib = live_ctx.available_vram_mib;
     let avail_ram_mib = live_ctx.available_ram_mib;
     let total_layers = meta.effective_layer_count().unwrap_or(32).max(1);
@@ -907,7 +926,50 @@ pub fn estimate_memory_usage_with_sizes(
         FitVerdict::PartialOffload
     };
 
-    let guardrail_warning = guardrail.thresholds().and_then(|(vram_max, ram_max)| {
+    let guardrail_warning = evaluate_guardrail_warning(
+        guardrail,
+        &live_ctx,
+        total_vram_mib,
+        total_ram_mib,
+    );
+
+    MemoryEstimate {
+        weights_vram_mib,
+        weights_ram_mib,
+        kv_cache_vram_mib: kv_vram_mib,
+        kv_cache_ram_mib: kv_ram_mib,
+        compute_vram_mib,
+        compute_ram_mib,
+        total_vram_mib,
+        total_ram_mib,
+        vram_utilization_pct,
+        ram_utilization_pct,
+        fit_verdict,
+        recommended_n_cpu_moe,
+        guardrail_warning,
+        breakdown,
+        vision_available_mib,
+        mtp_available_mib,
+        ple_available_mib,
+        hardware_vram_total_mib: live_ctx.hardware_vram_total_mib,
+        current_vram_used_mib: live_ctx.current_vram_used_mib,
+        available_vram_mib: live_ctx.available_vram_mib,
+        hardware_ram_total_mib: live_ctx.hardware_ram_total_mib,
+        current_ram_used_mib: live_ctx.current_ram_used_mib,
+        available_ram_mib: live_ctx.available_ram_mib,
+        vram_sample_count: live_ctx.vram_sample_count,
+    }
+}
+
+fn evaluate_guardrail_warning(
+    guardrail: GuardrailLevel,
+    live_ctx: &LiveMemoryContext,
+    total_vram_mib: f64,
+    total_ram_mib: f64,
+) -> Option<String> {
+    let avail_vram_mib = live_ctx.available_vram_mib;
+    let avail_ram_mib = live_ctx.available_ram_mib;
+    guardrail.thresholds().and_then(|(vram_max, ram_max)| {
         if avail_vram_mib > 0.0 && total_vram_mib > avail_vram_mib * vram_max {
             if live_ctx.current_vram_used_mib > 1.0 && live_ctx.hardware_vram_total_mib > 0.0 {
                 Some(format!(
@@ -946,7 +1008,150 @@ pub fn estimate_memory_usage_with_sizes(
         } else {
             None
         }
-    });
+    })
+}
+
+fn estimate_basalt_memory_usage(
+    meta: &GgufMetadata,
+    config: &LoadConfig,
+    live_ctx: LiveMemoryContext,
+    guardrail: GuardrailLevel,
+    mmproj_size_bytes: Option<u64>,
+) -> MemoryEstimate {
+    let avail_vram_mib = live_ctx.available_vram_mib;
+    let avail_ram_mib = live_ctx.available_ram_mib;
+    let tokens = extra_args_tokens(config);
+
+    let kv_str = cli_flag_scalar(config, &["--kv"])
+        .or_else(|| extra_flag_last_value(&tokens, &["--kv"]))
+        .map(|s| s.trim().to_ascii_lowercase());
+    let default_kv = crate::basalt_default_kv_format(meta.architecture.as_deref());
+    let kv_q = match kv_str.as_deref().unwrap_or(default_kv) {
+        "fp16" | "f16" => KvQuantType::F16,
+        "int8" | "q8_0" => KvQuantType::Q8_0,
+        "fp8" | "f8_e4m3" => KvQuantType::F8E4m3,
+        "nvfp4" | "q4_0" | "k8v4" | "k8v5" => KvQuantType::Q4_0,
+        _ => KvQuantType::F16,
+    };
+
+    let has_no_kv_pool = matches!(
+        config.cli_flags.get("--no-kv-pool"),
+        Some(CliFlagValue::Flag(true))
+    ) || tokens.contains(&"--no-kv-pool");
+
+    let mut kv_cfg = config.clone();
+    kv_cfg.cache_type_k = Some(kv_q);
+    kv_cfg.cache_type_v = Some(kv_q);
+    kv_cfg.offload_kv_cache = true;
+    kv_cfg.unified_kv_cache = true;
+    kv_cfg.flash_attention = FlashAttentionMode::On;
+    kv_cfg.parallel_slots = if has_no_kv_pool {
+        config.parallel_slots.max(1)
+    } else {
+        1
+    };
+
+    let spec_disabled = cli_flag_scalar(config, &["--spec"])
+        .or_else(|| extra_flag_last_value(&tokens, &["--spec"]))
+        .is_some_and(|v| v.trim() == "0");
+
+    let kv_vram_mib = (estimate_kv_cache_bytes(meta, &kv_cfg) * 1.15) / MIB;
+    let kv_ram_mib = 0.0;
+
+    let dense_ram_mib = meta.tensor_summary.token_embd_bytes as f64 / MIB;
+    let dense_vram_mib = if meta.tensor_summary.total_tensor_bytes > 0 {
+        meta.tensor_summary.total_hot_bytes() as f64 / MIB
+    } else {
+        (meta.total_size_bytes as f64 / MIB - dense_ram_mib).max(0.0)
+    };
+
+    let mtp_available_mib = meta.tensor_summary.total_mtp_bytes() as f64 / MIB;
+    let (mtp_vram_mib, mtp_ram_mib) = if spec_disabled {
+        (0.0, 0.0)
+    } else {
+        (mtp_available_mib, 0.0)
+    };
+
+    let vision_available_mib = mmproj_size_bytes.map(|b| b as f64 / MIB).unwrap_or(0.0);
+    let (vision_vram_mib, vision_ram_mib) = if config.enable_vision && vision_available_mib > 0.0 {
+        (0.0, vision_available_mib)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let ple_ram_mib = meta.tensor_summary.per_layer_embd_bytes as f64 / MIB;
+    let ple_available_mib = ple_ram_mib;
+
+    let vram_reserve_mib = cli_flag_scalar(config, &["--vram-reserve-mib"])
+        .or_else(|| extra_flag_last_value(&tokens, &["--vram-reserve-mib"]))
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|v| v.max(256.0))
+        .unwrap_or(1024.0);
+    let compute_vram_mib = vram_reserve_mib;
+    let compute_ram_mib = 180.0;
+
+    let total_experts_mib = meta.tensor_summary.total_routed_expert_bytes() as f64 / MIB;
+    let vram_for_experts =
+        (avail_vram_mib - (dense_vram_mib + mtp_vram_mib + kv_vram_mib + compute_vram_mib)).max(0.0);
+    let moe_experts_vram_mib = total_experts_mib.min(vram_for_experts);
+    let moe_experts_ram_mib = (total_experts_mib - moe_experts_vram_mib).max(0.0);
+
+    let breakdown = MemoryComponentBreakdown {
+        dense_vram_mib,
+        dense_ram_mib,
+        moe_experts_vram_mib,
+        moe_experts_ram_mib,
+        mtp_vram_mib,
+        mtp_ram_mib,
+        ple_vram_mib: 0.0,
+        ple_ram_mib,
+        ple_disk_mib: 0.0,
+        vision_vram_mib,
+        vision_ram_mib,
+        kv_cache_vram_mib: kv_vram_mib,
+        kv_cache_ram_mib: kv_ram_mib,
+        compute_vram_mib,
+        compute_ram_mib,
+        source: "estimated_basalt".to_string(),
+    };
+
+    let weights_vram_mib = dense_vram_mib + moe_experts_vram_mib + mtp_vram_mib + vision_vram_mib;
+    let weights_ram_mib =
+        dense_ram_mib + moe_experts_ram_mib + mtp_ram_mib + ple_ram_mib + vision_ram_mib;
+    let total_vram_mib = breakdown.total_vram_mib();
+    let total_ram_mib = breakdown.total_ram_mib();
+
+    let vram_utilization_pct = if avail_vram_mib > 0.0 {
+        (total_vram_mib / avail_vram_mib) * 100.0
+    } else {
+        0.0
+    };
+    let ram_utilization_pct = if avail_ram_mib > 0.0 {
+        (total_ram_mib / avail_ram_mib) * 100.0
+    } else {
+        0.0
+    };
+
+    let fit_verdict = if avail_vram_mib <= 0.0 {
+        if total_ram_mib > avail_ram_mib && avail_ram_mib > 0.0 {
+            FitVerdict::TooLarge
+        } else {
+            FitVerdict::CpuOnly
+        }
+    } else if total_vram_mib > avail_vram_mib * 1.02 || total_ram_mib > avail_ram_mib * 0.98 {
+        FitVerdict::TooLarge
+    } else if moe_experts_ram_mib > 1.0 {
+        FitVerdict::MoeHybrid
+    } else {
+        FitVerdict::FullGpu
+    };
+
+    let guardrail_warning = evaluate_guardrail_warning(
+        guardrail,
+        &live_ctx,
+        total_vram_mib,
+        total_ram_mib,
+    );
 
     MemoryEstimate {
         weights_vram_mib,
@@ -960,7 +1165,7 @@ pub fn estimate_memory_usage_with_sizes(
         vram_utilization_pct,
         ram_utilization_pct,
         fit_verdict,
-        recommended_n_cpu_moe,
+        recommended_n_cpu_moe: None,
         guardrail_warning,
         breakdown,
         vision_available_mib,
@@ -1184,6 +1389,7 @@ mod tests {
                 per_layer_mtp_bytes: BTreeMap::new(),
                 non_layer_mtp_bytes: 0,
                 per_layer_embd_bytes: 0,
+                token_embd_bytes: 0,
                 total_tensor_bytes: total,
                 total_parameters: 30_000_000_000,
             },
@@ -1547,5 +1753,71 @@ mod tests {
         let _ = fs::remove_file(&ext_path);
         assert!((est_field.ple_available_mib - expected_ext_mib).abs() < 0.001);
         assert!((est_field.breakdown.ple_vram_mib - expected_ext_mib).abs() < 0.001);
+    }
+
+    #[test]
+    fn estimates_basalt_gemma4_12b_vram_and_ram_and_flags_tight_ctx() {
+        let mut per_layer_hot = BTreeMap::new();
+        // ~10.48 GiB across 48 layers + ~1.0 GiB output head => ~11.48 GiB dense VRAM
+        let per_layer_bytes = (10730u64 * 1024 * 1024) / 48;
+        for il in 0..48u32 {
+            per_layer_hot.insert(il, per_layer_bytes);
+        }
+        let token_embd_bytes = 2013265920u64; // ~1920 MiB (~1.88 GiB)
+        let non_layer_hot_bytes = 1024u64 * 1024 * 1024;
+        let mtp_bytes = 128u64 * 1024 * 1024;
+
+        let mut meta = sample_moe_meta();
+        meta.path = PathBuf::from("Gemma-4-12B-it-F8.basalt");
+        meta.architecture = Some("gemma4".into());
+        meta.block_count = Some(48);
+        meta.effective_block_count = Some(48);
+        meta.head_count = Some(16);
+        meta.head_count_kv = Some(8);
+        meta.head_count_kv_per_layer = (0..48).map(|i| if (i + 1) % 6 == 0 { 1 } else { 8 }).collect();
+        meta.key_length = Some(512);
+        meta.value_length = Some(512);
+        meta.key_length_swa = Some(256);
+        meta.value_length_swa = Some(256);
+        meta.sliding_window = Some(1024);
+        meta.sliding_window_pattern_layers = (0..48).map(|i| (i + 1) % 6 != 0).collect();
+        meta.is_moe = false;
+        meta.has_mtp = true;
+        meta.nextn_predict_layers = Some(1);
+        meta.tensor_summary = TensorMemorySummary {
+            non_layer_hot_bytes,
+            per_layer_hot_bytes: per_layer_hot,
+            per_layer_routed_expert_bytes: BTreeMap::new(),
+            per_layer_mtp_bytes: BTreeMap::new(),
+            non_layer_mtp_bytes: mtp_bytes,
+            per_layer_embd_bytes: 0,
+            token_embd_bytes,
+            total_tensor_bytes: non_layer_hot_bytes
+                + per_layer_bytes * 48
+                + mtp_bytes
+                + token_embd_bytes,
+            total_parameters: 12_000_000_000,
+        };
+
+        let mut cfg = LoadConfig::new("Gemma-4-12B-it-F8.basalt");
+        cfg.ctx_size = 32768;
+
+        // With 13500 MiB free VRAM (e.g. 16 GiB card with desktop apps), ctx=32768 exceeds free VRAM
+        let est_32k = estimate_memory_usage(&meta, &cfg, 13500.0, 32000.0, GuardrailLevel::Balanced);
+        assert_eq!(est_32k.breakdown.source, "estimated_basalt");
+        assert!((est_32k.breakdown.dense_ram_mib - 1920.0).abs() < 2.0);
+        assert!(est_32k.breakdown.dense_vram_mib > 11700.0);
+        assert!(est_32k.kv_cache_vram_mib > 1000.0);
+        assert_eq!(est_32k.fit_verdict, FitVerdict::TooLarge);
+        assert!(est_32k.guardrail_warning.is_some());
+
+        // Dropping --max-context to 8192 or setting --kv int8 shrinks KV significantly
+        cfg.ctx_size = 8192;
+        let est_8k = estimate_memory_usage(&meta, &cfg, 16000.0, 32000.0, GuardrailLevel::Balanced);
+        assert!(est_8k.kv_cache_vram_mib < est_32k.kv_cache_vram_mib * 0.65);
+
+        cfg.cli_flags.insert("--kv".into(), CliFlagValue::Value("int8".into()));
+        let est_int8 = estimate_memory_usage(&meta, &cfg, 16000.0, 32000.0, GuardrailLevel::Balanced);
+        assert!(est_int8.kv_cache_vram_mib < est_8k.kv_cache_vram_mib * 0.65);
     }
 }

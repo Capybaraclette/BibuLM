@@ -41,14 +41,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onConfigureLoad,
 }) => {
   const [query, setQuery] = useState('');
-  const [capFilter, setCapFilter] = useState<'all' | 'moe' | 'reasoning' | 'vision' | 'embedding'>(
-    'all',
-  );
+  const [capFilter, setCapFilter] = useState<
+    'all' | 'basalt' | 'moe' | 'reasoning' | 'vision' | 'embedding'
+  >('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<LocalModelEntry | null>(null);
 
   const handleAddFolder = async () => {
-    const selected = await open({ directory: true, multiple: false, title: 'Add GGUF Models Folder' });
+    const selected = await open({ directory: true, multiple: false, title: 'Add Models Folder (GGUF / .basalt)' });
     if (typeof selected === 'string' && !settings.models_dirs.includes(selected)) {
       await onSaveSettings({
         ...settings,
@@ -65,6 +65,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   };
 
   const filtered = models.filter((m) => {
+    if (capFilter === 'basalt' && m.format !== 'basalt') return false;
     if (capFilter === 'moe' && !m.is_moe) return false;
     if (capFilter === 'reasoning' && !m.supports_reasoning) return false;
     if (capFilter === 'vision' && !m.supports_vision) return false;
@@ -86,10 +87,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {/* Unified Header Toolbar */}
       <PageHeader
         icon={<Library className="w-4 h-4" />}
-        title={`Local GGUF Library (${models.length})`}
+        title={`Local Model Library (${models.length})`}
         subtitle={
           <>
-            Native Rust GGUF header inspection · {formatBytes(totalSize)} across{' '}
+            Native Rust GGUF &amp; .basalt inspection · {formatBytes(totalSize)} across{' '}
             {settings.models_dirs.length} director{settings.models_dirs.length === 1 ? 'y' : 'ies'}
           </>
         }
@@ -122,6 +123,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           {(
             [
               { id: 'all', label: 'All Models' },
+              { id: 'basalt', label: 'Basalt (.basalt)' },
               { id: 'moe', label: 'MoE' },
               { id: 'reasoning', label: 'Reasoning' },
               { id: 'vision', label: 'Vision (mmproj)' },
@@ -147,11 +149,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         {filtered.length === 0 ? (
           <div className="bibulm-card border-dashed py-16 px-4 text-center space-y-2">
             <div className="text-[14px] font-medium text-[var(--label-primary)]">
-              No GGUF models found
+              No local models found
             </div>
             <p className="text-[12px] text-[var(--label-secondary)] max-w-md mx-auto">
               Download models from the <strong>Model Search</strong> tab, or click{' '}
-              <strong>Add Folder</strong> to link any local directory containing GGUF model files.
+              <strong>Add Folder</strong> to link any local directory containing <code className="font-mono">.gguf</code> or <code className="font-mono">.basalt</code> model files.
             </p>
           </div>
         ) : (
@@ -171,6 +173,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     <span className="text-[14px] font-semibold text-[var(--label-primary)]">
                       {m.display_name}
                     </span>
+                    {m.format === 'basalt' && (
+                      <span className="apple-badge apple-badge-accent font-mono text-[10px] font-semibold">
+                        BASALT
+                      </span>
+                    )}
                     {m.source && (
                       <span className="apple-badge apple-badge-accent text-[10px]">
                         {m.source}

@@ -2,14 +2,15 @@ use super::hardware::compute_live_memory_context;
 use crate::state::AppState;
 use bibulm_core::{
     AppSettings, GuardrailLevel, InstalledRuntimeRecord, LoadConfig,
-    estimate_memory_usage_with_context, parse_gguf_file,
+    estimate_memory_usage_with_context, parse_basalt_file, parse_gguf_file,
 };
 use bibulm_models::DownloadJobState;
 use bibulm_runtime::{
-    DiscoveredCliFlag, LlamaRelease, LlamaServerMetrics, LoadedModelInfo,
-    RuntimeBackendVariant, ServerLogEntry, discover_runtime_cli_flags, fetch_llama_cpp_releases,
-    fetch_llama_server_metrics, install_runtime_variant, prune_old_runtimes,
-    register_custom_runtime, uninstall_runtime,
+    BasaltPrerequisites, DiscoveredCliFlag, LlamaRelease, LlamaServerMetrics, LoadedModelInfo,
+    RuntimeBackendVariant, ServerLogEntry, check_basalt_prerequisites, discover_runtime_cli_flags,
+    fetch_basalt_releases, fetch_llama_cpp_releases, fetch_llama_server_metrics,
+    install_runtime_variant, is_basalt_backend, prune_old_runtimes, register_custom_runtime,
+    select_runtime_for_model, uninstall_runtime,
 };
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
@@ -17,10 +18,28 @@ use tauri::{AppHandle, Emitter, State};
 #[tauri::command]
 pub async fn fetch_github_releases(
     state: State<'_, AppState>,
+    engine: Option<String>,
 ) -> Result<Vec<LlamaRelease>, String> {
     let token = state.settings.read().await.github_token.clone();
     let hw_ctx = state.link_hw_snapshot.read().await.to_runtime_match_context();
-    fetch_llama_cpp_releases(token.as_deref(), &hw_ctx)
+    if engine.as_deref() == Some("basalt") {
+        fetch_basalt_releases(token.as_deref(), &hw_ctx)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        fetch_llama_cpp_releases(token.as_deref(), &hw_ctx)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn check_basalt_prerequisites_cmd(
+    state: State<'_, AppState>,
+) -> Result<BasaltPrerequisites, String> {
+    let runtimes_dir = state.settings.read().await.runtimes_dir.clone();
+    let hw_ctx = state.link_hw_snapshot.read().await.to_runtime_match_context();
+    tokio::task::spawn_blocking(move || check_basalt_prerequisites(&runtimes_dir, &hw_ctx))
         .await
         .map_err(|e| e.to_string())
 }
@@ -40,8 +59,13 @@ pub async fn install_runtime(
     release_notes: Option<String>,
 ) -> Result<InstalledRuntimeRecord, String> {
     let settings = state.settings.read().await.clone();
+    let engine_label = if is_basalt_backend(&variant.backend) {
+        "Basalt"
+    } else {
+        "llama.cpp"
+    };
     let base_job = DownloadJobState::runtime_install(
-        format!("llama.cpp {} ({})", variant.tag, variant.backend),
+        format!("{engine_label} {} ({})", variant.tag, variant.backend),
         settings.runtimes_dir.join(&variant.id).to_string_lossy().into_owned(),
         variant.total_size_bytes,
     );
@@ -74,8 +98,10 @@ pub async fn install_runtime(
         .collect();
     let keep_old = {
         let mut s = state.settings.write().await;
-        s.active_runtime_id = Some(rec.id.clone());
-        let _ = state.db.save_settings(&s);
+        if s.active_runtime_id.is_none() || !is_basalt_backend(&rec.backend) {
+            s.active_runtime_id = Some(rec.id.clone());
+            let _ = state.db.save_settings(&s);
+        }
         s.old_runtimes_to_keep
     };
     let _ = prune_old_runtimes(&state.db, &rec, keep_old, &in_use);
@@ -173,18 +199,13 @@ pub async fn load_model_cmd(
 
     let settings = state.settings.read().await.clone();
     let runtimes = state.db.list_runtimes().map_err(|e| e.to_string())?;
-    let preferred_rt = config
-        .runtime_id
-        .as_deref()
-        .or(settings.active_runtime_id.as_deref());
-    let runtime = preferred_rt
-        .and_then(|id| runtimes.iter().find(|r| r.id == id))
-        .or_else(|| runtimes.first())
-        .cloned()
-        .ok_or_else(|| {
-            "No llama.cpp runtime installed. Open the Runtime tab to download an official ggml-org/llama.cpp build or add a custom llama-server binary."
-                .to_string()
-        })?;
+    let runtime = select_runtime_for_model(
+        &runtimes,
+        config.runtime_id.as_deref(),
+        settings.active_runtime_id.as_deref(),
+        &config.model_path,
+    )?
+    .clone();
 
     let live_ctx = compute_live_memory_context(
         &state,
@@ -196,9 +217,18 @@ pub async fn load_model_cmd(
     let config_for_est = config.clone();
     let guardrail = settings.guardrail_level;
     let estimate = tokio::task::spawn_blocking(move || {
-        parse_gguf_file(&model_path_clone).ok().map(|meta| {
-            estimate_memory_usage_with_context(&meta, &config_for_est, live_ctx, guardrail)
-        })
+        let meta = if model_path_clone
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
+        {
+            parse_basalt_file(&model_path_clone)
+                .ok()
+                .map(|m| m.to_gguf_metadata())
+        } else {
+            parse_gguf_file(&model_path_clone).ok()
+        };
+        meta.map(|m| estimate_memory_usage_with_context(&m, &config_for_est, live_ctx, guardrail))
     })
     .await
     .ok()

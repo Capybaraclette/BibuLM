@@ -18,6 +18,26 @@ pub struct GpuDeviceInfo {
     pub cuda_version: Option<String>,
     pub cuda_version_major: Option<u32>,
     pub cuda_version_minor: Option<u32>,
+    #[serde(default)]
+    pub compute_capability_major: Option<u32>,
+    #[serde(default)]
+    pub compute_capability_minor: Option<u32>,
+}
+
+impl GpuDeviceInfo {
+    /// True when this is an NVIDIA Blackwell GPU with compute capability `sm_120` or `sm_121`.
+    pub fn is_blackwell_sm12x(&self) -> bool {
+        self.vendor == "NVIDIA"
+            && self.compute_capability_major == Some(12)
+            && matches!(self.compute_capability_minor, Some(0) | Some(1))
+    }
+
+    pub fn compute_capability_label(&self) -> Option<String> {
+        Some(format!(
+            "sm_{}{}",
+            self.compute_capability_major?, self.compute_capability_minor?
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -68,6 +88,14 @@ pub fn detect_gpus(nvml: Option<&Nvml>) -> Vec<GpuDeviceInfo> {
                         .map(|a| a.shared_system_memory)
                         .unwrap_or(0);
 
+                    let cc = dev.cuda_compute_capability().ok();
+                    let compute_capability_major = cc
+                        .as_ref()
+                        .and_then(|c| (c.major >= 0).then_some(c.major as u32));
+                    let compute_capability_minor = cc
+                        .as_ref()
+                        .and_then(|c| (c.minor >= 0).then_some(c.minor as u32));
+
                     gpus.push(GpuDeviceInfo {
                         device_id: idx,
                         name,
@@ -79,6 +107,8 @@ pub fn detect_gpus(nvml: Option<&Nvml>) -> Vec<GpuDeviceInfo> {
                         cuda_version: cuda_version.clone(),
                         cuda_version_major: cuda_major,
                         cuda_version_minor: cuda_minor,
+                        compute_capability_major,
+                        compute_capability_minor,
                     });
                 }
             }
@@ -115,6 +145,8 @@ pub fn detect_gpus(nvml: Option<&Nvml>) -> Vec<GpuDeviceInfo> {
             cuda_version: None,
             cuda_version_major: None,
             cuda_version_minor: None,
+            compute_capability_major: None,
+            compute_capability_minor: None,
         });
     }
 
@@ -466,6 +498,8 @@ fn detect_linux_drm_gpus(existing: &[GpuDeviceInfo]) -> Vec<GpuDeviceInfo> {
             cuda_version: None,
             cuda_version_major: None,
             cuda_version_minor: None,
+            compute_capability_major: None,
+            compute_capability_minor: None,
         });
         next_id += 1;
     }

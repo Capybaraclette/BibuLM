@@ -90,18 +90,23 @@ impl SystemHardwareProfile {
                     .as_deref()
                     .map(|v| format!(", Driver {v}"))
                     .unwrap_or_default();
+                let sm_str = gpu
+                    .compute_capability_label()
+                    .map(|s| format!(", {s}"))
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "GPU #{}: {} — {:.2} GB VRAM ({}{}{})",
+                    "GPU #{}: {} — {:.2} GB VRAM ({}{}{}{})",
                     gpu.device_id,
                     gpu.name,
                     gpu.vram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     gpu.backend,
                     cuda_str,
+                    sm_str,
                     drv_str
                 ));
             }
         }
-        lines.push(format!("Recommended llama.cpp backend: {}", self.recommended_backend));
+        lines.push(format!("Recommended engine/backend: {}", self.recommended_backend));
         lines.join("\n")
     }
 }
@@ -378,6 +383,12 @@ fn mean_u64(samples: &VecDeque<u64>) -> f64 {
 }
 
 fn recommend_backend(gpus: &[GpuDeviceInfo]) -> String {
+    if let Some(bw) = gpus
+        .iter()
+        .find(|g| g.is_blackwell_sm12x() && g.cuda_version_major.is_none_or(|m| m >= 13))
+    {
+        return format!("basalt (sm_12{})", bw.compute_capability_minor.unwrap_or(0));
+    }
     if let Some(nv) = gpus.iter().find(|g| g.vendor == "NVIDIA") {
         if let (Some(maj), Some(min)) = (nv.cuda_version_major, nv.cuda_version_minor) {
             return format!("cuda-{maj}.{min}");
@@ -432,5 +443,30 @@ mod tests {
         assert_eq!(b2.sample_count, 1);
         assert!((b2.vram_used_avg_mib - 2.0 * 1024.0).abs() < 1.0);
         assert!((b2.vram_available_mib - 14.0 * 1024.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn recommends_basalt_for_blackwell_sm120_and_sm121_gpus() {
+        let make_nv = |sm_min: u32, cuda_maj: u32, cuda_min: u32| GpuDeviceInfo {
+            device_id: 0,
+            name: "NVIDIA Blackwell".into(),
+            vendor: "NVIDIA".into(),
+            backend: "CUDA".into(),
+            vram_total_bytes: 32 * 1024 * 1024 * 1024,
+            shared_mem_total_bytes: 0,
+            driver_version: Some("580.95".into()),
+            cuda_version: Some(format!("{cuda_maj}.{cuda_min}")),
+            cuda_version_major: Some(cuda_maj),
+            cuda_version_minor: Some(cuda_min),
+            compute_capability_major: Some(12),
+            compute_capability_minor: Some(sm_min),
+        };
+
+        assert_eq!(recommend_backend(&[make_nv(0, 13, 0)]), "basalt (sm_120)");
+        assert_eq!(recommend_backend(&[make_nv(1, 13, 4)]), "basalt (sm_121)");
+
+        let mut ada = make_nv(9, 12, 8);
+        ada.compute_capability_major = Some(8);
+        assert_eq!(recommend_backend(&[ada]), "cuda-12.8");
     }
 }

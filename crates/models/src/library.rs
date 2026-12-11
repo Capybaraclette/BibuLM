@@ -1,6 +1,7 @@
 use bibulm_core::{
     ExternalSourceKind, GgufMetadata, discover_external_model_sources, discover_split_shards,
-    infer_quant_from_filename, is_ple_companion_path, is_secondary_split_shard, parse_gguf_file,
+    infer_quant_from_filename, is_ple_companion_path, is_secondary_split_shard, parse_basalt_file,
+    parse_gguf_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -8,11 +9,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-/// Represents a locally installed GGUF model inspected natively in Rust.
+fn default_gguf_format() -> String {
+    "gguf".to_string()
+}
+
+/// Represents a locally installed GGUF or `.basalt` model inspected natively in Rust.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LocalModelEntry {
     pub id: String,
     pub display_name: String,
+    #[serde(default = "default_gguf_format")]
+    pub format: String,
     pub path: PathBuf,
     #[serde(default)]
     pub source: Option<String>,
@@ -137,13 +144,16 @@ fn scan_gguf_dir(
             continue;
         };
         let lower = file_name.to_ascii_lowercase();
-        if !lower.ends_with(".gguf") {
+        let is_basalt = lower.ends_with(".basalt");
+        let is_gguf = lower.ends_with(".gguf");
+        if !is_gguf && !is_basalt {
             continue;
         }
         // Skip vision projectors, companion PLE/ngram tables, and secondary split shards.
-        if lower.contains("mmproj")
-            || is_secondary_split_shard(file_name)
-            || is_ple_companion_path(&path.to_string_lossy())
+        if is_gguf
+            && (lower.contains("mmproj")
+                || is_secondary_split_shard(file_name)
+                || is_ple_companion_path(&path.to_string_lossy()))
         {
             continue;
         }
@@ -153,17 +163,28 @@ fn scan_gguf_dir(
             continue;
         }
 
-        let mmproj_path = find_sibling_mmproj(path);
-        let mmproj_size_bytes = mmproj_path
-            .as_deref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| m.len());
         let id = build_model_id(root, path);
         let fallback_name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("model")
             .to_string();
+
+        if is_basalt {
+            entries.push(build_entry_from_basalt(
+                id,
+                path.to_path_buf(),
+                source.clone(),
+                fallback_name,
+            ));
+            continue;
+        }
+
+        let mmproj_path = find_sibling_mmproj(path);
+        let mmproj_size_bytes = mmproj_path
+            .as_deref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len());
 
         if let Some(model_entry) = build_entry_from_gguf(
             root,
@@ -319,6 +340,108 @@ fn scan_ollama_dir(
     }
 }
 
+fn build_entry_from_basalt(
+    id: String,
+    path: PathBuf,
+    source: Option<String>,
+    fallback_name: String,
+) -> LocalModelEntry {
+    match parse_basalt_file(&path) {
+        Ok(meta) => {
+            let display_name = meta
+                .name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback_name);
+            let chat_template_preview = meta
+                .chat_template
+                .as_deref()
+                .map(|t| t.chars().take(4000).collect());
+            let gguf_meta = meta.to_gguf_metadata();
+            let routed_expert_layers = gguf_meta.tensor_summary.routed_expert_layer_count();
+            let mtp_bytes = gguf_meta.tensor_summary.total_mtp_bytes();
+            let mmproj_size_bytes = (meta.vision_bytes > 0).then_some(meta.vision_bytes);
+            LocalModelEntry {
+                id,
+                display_name,
+                format: "basalt".to_string(),
+                path,
+                source,
+                shard_count: 1,
+                mmproj_path: None,
+                mmproj_size_bytes,
+                ple_path: None,
+                ple_size_bytes: None,
+                size_bytes: meta.total_size_bytes,
+                architecture: meta.architecture,
+                quantization: meta.quantization,
+                parameter_count: meta.parameter_count,
+                is_moe: meta.is_moe,
+                expert_count: meta.expert_count,
+                expert_used_count: meta.expert_used_count,
+                routed_expert_layers,
+                has_mtp: meta.has_mtp,
+                mtp_layer_count: if meta.has_mtp { 1 } else { 0 },
+                mtp_bytes,
+                layer_count: meta.layer_count,
+                head_count: meta.head_count,
+                head_count_kv: meta.head_count_kv,
+                max_context_length: meta.context_length,
+                supports_reasoning: meta.supports_reasoning,
+                supports_reasoning_effort: meta.supports_reasoning_effort,
+                supports_enable_thinking: meta.supports_enable_thinking,
+                supports_tools: meta.supports_tools,
+                supports_vision: meta.has_vision,
+                is_embedding: false,
+                has_chat_template: meta.chat_template.is_some(),
+                chat_template_preview,
+                gguf: Some(gguf_meta),
+            }
+        }
+        Err(_) => {
+            let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let quantization =
+                infer_quant_from_filename(&path).or_else(|| Some("BASALT".to_string()));
+            LocalModelEntry {
+                id,
+                display_name: fallback_name,
+                format: "basalt".to_string(),
+                path,
+                source,
+                shard_count: 1,
+                mmproj_path: None,
+                mmproj_size_bytes: None,
+                ple_path: None,
+                ple_size_bytes: None,
+                size_bytes,
+                architecture: None,
+                quantization,
+                parameter_count: None,
+                is_moe: false,
+                expert_count: None,
+                expert_used_count: None,
+                routed_expert_layers: 0,
+                has_mtp: false,
+                mtp_layer_count: 0,
+                mtp_bytes: 0,
+                layer_count: None,
+                head_count: None,
+                head_count_kv: None,
+                max_context_length: None,
+                supports_reasoning: false,
+                supports_reasoning_effort: false,
+                supports_enable_thinking: false,
+                supports_tools: false,
+                supports_vision: false,
+                is_embedding: false,
+                has_chat_template: false,
+                chat_template_preview: None,
+                gguf: None,
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_entry_from_gguf(
     scan_root: &Path,
@@ -370,6 +493,7 @@ fn build_entry_from_gguf(
             Some(LocalModelEntry {
                 id,
                 display_name: preferred_name.unwrap_or(fallback_name),
+                format: "gguf".to_string(),
                 path,
                 source,
                 shard_count: 1,
@@ -432,6 +556,7 @@ fn build_entry_from_parsed_gguf(
     LocalModelEntry {
         id,
         display_name,
+        format: "gguf".to_string(),
         path,
         source,
         shard_count,
@@ -586,7 +711,12 @@ fn build_model_id(root: &Path, path: &Path) -> String {
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
     if let Some(last) = parts.last_mut() {
-        if let Some(stripped) = last.strip_suffix(".gguf").or_else(|| last.strip_suffix(".GGUF")) {
+        if let Some(stripped) = last
+            .strip_suffix(".gguf")
+            .or_else(|| last.strip_suffix(".GGUF"))
+            .or_else(|| last.strip_suffix(".basalt"))
+            .or_else(|| last.strip_suffix(".BASALT"))
+        {
             *last = stripped.to_string();
         }
         if let Some((prefix, _)) = bibulm_core::parse_split_shard_pattern(&format!("{last}.gguf")) {
@@ -819,6 +949,42 @@ mod tests {
         let results3 = scan_local_models(std::slice::from_ref(&embedded_dir));
         assert_eq!(results3.len(), 1);
         assert!(results3[0].ple_path.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scans_basalt_files_alongside_gguf() {
+        let tmp = std::env::temp_dir().join(format!("bibulm_basalt_scan_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("plain.gguf"), minimal_gguf_bytes()).unwrap();
+
+        // Build minimal v2 .basalt pack with meta + experts section
+        let meta = r#"{"name":"Qwen4-35B-A3B","gguf_kv":{"general.architecture":"qwen4moe","qwen4moe.context_length":262144,"qwen4moe.block_count":48}}"#;
+        let meta_bytes = meta.as_bytes();
+        let meta_off = 65536u64;
+        let total = meta_off as usize + meta_bytes.len();
+        let mut basalt = vec![0u8; total];
+        basalt[0..8].copy_from_slice(b"BASALTMF");
+        basalt[8..12].copy_from_slice(&2u32.to_le_bytes());
+        basalt[12..16].copy_from_slice(&2u32.to_le_bytes());
+        basalt[16..24].copy_from_slice(&(total as u64).to_le_bytes());
+        basalt[64..68].copy_from_slice(b"meta");
+        basalt[64 + 64..64 + 72].copy_from_slice(&meta_off.to_le_bytes());
+        basalt[64 + 72..64 + 80].copy_from_slice(&(meta_bytes.len() as u64).to_le_bytes());
+        basalt[192..199].copy_from_slice(b"experts");
+        basalt[meta_off as usize..].copy_from_slice(meta_bytes);
+        fs::write(tmp.join("Qwen4-35B-A3B-NVFP4.basalt"), &basalt).unwrap();
+
+        let results = scan_local_models(std::slice::from_ref(&tmp));
+        assert_eq!(results.len(), 2);
+        let b = results.iter().find(|m| m.format == "basalt").unwrap();
+        assert_eq!(b.id, "qwen4-35b-a3b-nvfp4");
+        assert_eq!(b.display_name, "Qwen4-35B-A3B");
+        assert_eq!(b.architecture.as_deref(), Some("qwen4moe"));
+        assert_eq!(b.quantization.as_deref(), Some("NVFP4"));
+        assert_eq!(b.max_context_length, Some(262144));
+        assert!(b.is_moe);
 
         let _ = fs::remove_dir_all(&tmp);
     }

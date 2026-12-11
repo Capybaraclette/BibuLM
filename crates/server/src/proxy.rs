@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use bibulm_core::{SamplingParams, apply_sampling_to_openai_body};
+use bibulm_core::{SamplingParams, apply_sampling_to_openai_body, sanitize_openai_body_for_basalt};
 use bibulm_runtime::ModelSupervisor;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -90,6 +90,18 @@ pub async fn proxy_openai_post(
                         .unwrap_or_else(|| s.default_sampling.clone())
                 };
                 apply_sampling_defaults(&mut payload, &defaults, path.ends_with("/responses"));
+            }
+
+            if loaded.engine == "basalt"
+                && let Some(obj) = payload.as_object_mut()
+            {
+                let target_alias = loaded
+                    .alias
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&loaded.model_id);
+                obj.insert("model".into(), json!(target_alias));
+                sanitize_openai_body_for_basalt(obj);
             }
 
             ctx.supervisor.begin_request(&loaded.model_id).await;

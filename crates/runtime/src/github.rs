@@ -1,8 +1,29 @@
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use thiserror::Error;
 
 const GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=25";
+pub const BASALT_GITHUB_RELEASES_URL: &str =
+    "https://api.github.com/repos/jesdga95/basalt/releases?per_page=15";
+
+fn default_llama_engine() -> String {
+    "llama.cpp".to_string()
+}
+
+pub fn is_basalt_backend(backend: &str) -> bool {
+    backend.trim().to_ascii_lowercase().starts_with("basalt")
+}
+
+pub fn is_basalt_executable(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("basalt"))
+}
+
+pub fn is_basalt_runtime(backend: &str, server_exe: &Path) -> bool {
+    is_basalt_backend(backend) || is_basalt_executable(server_exe)
+}
 
 #[derive(Debug, Error)]
 pub enum GitHubError {
@@ -51,7 +72,9 @@ impl TargetPlatform {
 pub struct RuntimeBackendVariant {
     pub id: String,
     pub tag: String,
-    /// e.g. `"cuda-12.4"`, `"cuda-13.1"`, `"vulkan"`, `"cpu"`, `"rocm"`, `"sycl"`
+    #[serde(default = "default_llama_engine")]
+    pub engine: String,
+    /// e.g. `"cuda-12.4"`, `"cuda-13.1"`, `"basalt-cuda13-sm120"`, `"vulkan"`, `"cpu"`, `"rocm"`, `"sycl"`
     pub backend: String,
     pub display_name: String,
     pub description: String,
@@ -66,6 +89,8 @@ pub struct RuntimeBackendVariant {
 pub struct LlamaRelease {
     pub tag_name: String,
     pub name: String,
+    #[serde(default = "default_llama_engine")]
+    pub engine: String,
     pub published_at: String,
     pub html_url: String,
     pub release_notes: String,
@@ -97,6 +122,8 @@ pub struct HardwareMatchContext {
     pub has_nvidia: bool,
     pub nvidia_cuda_major: Option<u32>,
     pub nvidia_cuda_minor: Option<u32>,
+    pub nvidia_sm_major: Option<u32>,
+    pub nvidia_sm_minor: Option<u32>,
     pub has_amd_gpu: bool,
     pub has_intel_gpu: bool,
     pub has_any_gpu: bool,
@@ -104,17 +131,51 @@ pub struct HardwareMatchContext {
     pub has_avx2: bool,
 }
 
+impl HardwareMatchContext {
+    pub fn has_blackwell_sm12x(&self) -> bool {
+        self.has_nvidia
+            && self.nvidia_sm_major == Some(12)
+            && matches!(self.nvidia_sm_minor, Some(0) | Some(1))
+    }
+}
+
 /// Fetches official releases directly from `ggml-org/llama.cpp` on GitHub.
 pub async fn fetch_llama_cpp_releases(
     github_token: Option<&str>,
     hw: &HardwareMatchContext,
 ) -> Result<Vec<LlamaRelease>, GitHubError> {
+    fetch_releases_from(GITHUB_RELEASES_URL, "llama.cpp", github_token, |tag, assets| {
+        categorize_platform_assets(tag, assets, hw, TargetPlatform::current())
+    })
+    .await
+}
+
+/// Fetches official releases directly from `jesdga95/basalt` on GitHub.
+pub async fn fetch_basalt_releases(
+    github_token: Option<&str>,
+    hw: &HardwareMatchContext,
+) -> Result<Vec<LlamaRelease>, GitHubError> {
+    fetch_releases_from(BASALT_GITHUB_RELEASES_URL, "basalt", github_token, |tag, assets| {
+        categorize_basalt_assets(tag, assets, hw, TargetPlatform::current())
+    })
+    .await
+}
+
+async fn fetch_releases_from<F>(
+    api_url: &str,
+    engine: &str,
+    github_token: Option<&str>,
+    categorize: F,
+) -> Result<Vec<LlamaRelease>, GitHubError>
+where
+    F: Fn(&str, &[ReleaseAssetInfo]) -> Vec<RuntimeBackendVariant>,
+{
     let client = reqwest::Client::builder()
-        .user_agent("BibuLM/0.3 (ggml-org/llama.cpp manager)")
+        .user_agent("BibuLM/0.3 (runtime release manager)")
         .build()?;
 
     let mut req = client
-        .get(GITHUB_RELEASES_URL)
+        .get(api_url)
         .header("Accept", "application/vnd.github+json");
     if let Some(tok) = github_token.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.bearer_auth(tok);
@@ -147,14 +208,14 @@ pub async fn fetch_llama_cpp_releases(
                 size_bytes: a.size,
             })
             .collect();
-        let platform = TargetPlatform::current();
-        let variants = categorize_platform_assets(&gh.tag_name, &assets, hw, platform);
+        let variants = categorize(&gh.tag_name, &assets);
         if variants.is_empty() {
             continue;
         }
         releases.push(LlamaRelease {
             name: gh.name.filter(|s| !s.is_empty()).unwrap_or_else(|| gh.tag_name.clone()),
             tag_name: gh.tag_name,
+            engine: engine.to_string(),
             published_at: gh.published_at.unwrap_or_default(),
             html_url: gh.html_url,
             release_notes: gh.body.unwrap_or_default(),
@@ -162,6 +223,53 @@ pub async fn fetch_llama_cpp_releases(
         });
     }
     Ok(releases)
+}
+
+/// Categorizes assets from a `jesdga95/basalt` GitHub release for the given OS/arch.
+pub fn categorize_basalt_assets(
+    tag: &str,
+    assets: &[ReleaseAssetInfo],
+    hw: &HardwareMatchContext,
+    platform: TargetPlatform,
+) -> Vec<RuntimeBackendVariant> {
+    let (needle, sm_code, sm_minor, req_cuda, plat_label) = match platform {
+        TargetPlatform::WinX64 => ("-windows-x64.zip", "sm120", 0u32, "13.0", "Windows x64"),
+        TargetPlatform::WinArm64 => ("-windows-arm64.zip", "sm121", 1u32, "13.4", "Windows ARM64"),
+        TargetPlatform::LinuxX64 => ("-linux-x64.tar.gz", "sm120", 0u32, "13.0", "Linux x64"),
+        TargetPlatform::LinuxArm64 => ("-linux-arm64.tar.gz", "sm121", 1u32, "13.0", "Linux ARM64"),
+        TargetPlatform::MacosArm64 | TargetPlatform::MacosX64 => return Vec::new(),
+    };
+
+    let Some(asset) = assets.iter().find(|a| {
+        let low = a.name.to_ascii_lowercase();
+        low.starts_with("basalt-") && low.ends_with(needle)
+    }) else {
+        return Vec::new();
+    };
+
+    let sm_matches = match (hw.nvidia_sm_major, hw.nvidia_sm_minor) {
+        (Some(12), Some(m)) => m == sm_minor,
+        // If NVML couldn't report compute capability (or non-NVIDIA), mark incompatible.
+        _ => false,
+    };
+    let cuda_ok = is_cuda_compatible(req_cuda, hw);
+    let compatible = hw.has_nvidia && sm_matches && cuda_ok;
+
+    vec![RuntimeBackendVariant {
+        id: format!("basalt-{tag}-{sm_code}"),
+        tag: tag.to_string(),
+        engine: "basalt".to_string(),
+        backend: format!("basalt-cuda13-{sm_code}"),
+        display_name: format!("Basalt CUDA {req_cuda}+ ({sm_code}, {plat_label})"),
+        description: format!(
+            "NVIDIA Blackwell ({sm_code}) inference engine for .basalt packs — requires CUDA {req_cuda}+ runtime DLLs & Python 3.12+ .venv"
+        ),
+        cuda_version: Some(req_cuda.to_string()),
+        assets: vec![asset.clone()],
+        total_size_bytes: asset.size_bytes,
+        compatible,
+        recommended: compatible,
+    }]
 }
 
 /// Categorizes Windows x64 assets from a `ggml-org/llama.cpp` release into downloadable backend variants,
@@ -260,6 +368,7 @@ pub fn categorize_platform_assets(
             variants.push(RuntimeBackendVariant {
                 id: format!("{tag}-{backend}"),
                 tag: tag.to_string(),
+                engine: "llama.cpp".to_string(),
                 backend,
                 display_name: format!("CUDA {cuda_ver} llama.cpp ({plat_label})"),
                 description: if paired.len() > 1 {
@@ -281,6 +390,7 @@ pub fn categorize_platform_assets(
             variants.push(RuntimeBackendVariant {
                 id: format!("{tag}-vulkan"),
                 tag: tag.to_string(),
+                engine: "llama.cpp".to_string(),
                 backend: "vulkan".to_string(),
                 display_name: format!("Vulkan llama.cpp ({plat_label})"),
                 description: "Cross-vendor Vulkan GPU build (NVIDIA / AMD / Intel)".to_string(),
@@ -298,6 +408,7 @@ pub fn categorize_platform_assets(
             variants.push(RuntimeBackendVariant {
                 id: format!("{tag}-rocm"),
                 tag: tag.to_string(),
+                engine: "llama.cpp".to_string(),
                 backend: "rocm".to_string(),
                 display_name: format!("ROCm / HIP llama.cpp ({plat_label})"),
                 description: "AMD Radeon ROCm/HIP GPU build".to_string(),
@@ -315,6 +426,7 @@ pub fn categorize_platform_assets(
             variants.push(RuntimeBackendVariant {
                 id: format!("{tag}-sycl"),
                 tag: tag.to_string(),
+                engine: "llama.cpp".to_string(),
                 backend: "sycl".to_string(),
                 display_name: format!("SYCL llama.cpp ({plat_label})"),
                 description: "Intel Arc / oneAPI SYCL GPU build".to_string(),
@@ -331,6 +443,7 @@ pub fn categorize_platform_assets(
             variants.push(RuntimeBackendVariant {
                 id: format!("{tag}-openvino"),
                 tag: tag.to_string(),
+                engine: "llama.cpp".to_string(),
                 backend: "openvino".to_string(),
                 display_name: format!("OpenVINO llama.cpp ({plat_label})"),
                 description: "Intel OpenVINO accelerated build (CPU / iGPU / NPU)".to_string(),
@@ -349,6 +462,7 @@ pub fn categorize_platform_assets(
             let variant = RuntimeBackendVariant {
                 id: id.clone(),
                 tag: tag.to_string(),
+                engine: "llama.cpp".to_string(),
                 backend: "metal".to_string(),
                 display_name: format!("Metal llama.cpp ({plat_label})"),
                 description: "Apple Metal GPU-accelerated build".to_string(),
@@ -404,6 +518,7 @@ pub fn categorize_platform_assets(
             let variant = RuntimeBackendVariant {
                 id: format!("{tag}-{backend}"),
                 tag: tag.to_string(),
+                engine: "llama.cpp".to_string(),
                 backend,
                 display_name: label,
                 description: if platform == TargetPlatform::MacosX64 {
@@ -693,5 +808,79 @@ mod tests {
         assert_eq!(mac_x64.len(), 1);
         assert_eq!(mac_x64[0].backend, "cpu");
         assert!(mac_x64[0].recommended);
+    }
+
+    #[test]
+    fn categorizes_basalt_assets_for_sm120_and_sm121_gpus() {
+        let assets = vec![
+            ReleaseAssetInfo {
+                name: "basalt-v0.7.3-windows-x64.zip".into(),
+                download_url: "https://github.com/jesdga95/basalt/releases/download/v0.7.3/basalt-v0.7.3-windows-x64.zip".into(),
+                size_bytes: 81_687_865,
+            },
+            ReleaseAssetInfo {
+                name: "basalt-v0.7.3-windows-arm64.zip".into(),
+                download_url: "https://github.com/jesdga95/basalt/releases/download/v0.7.3/basalt-v0.7.3-windows-arm64.zip".into(),
+                size_bytes: 79_877_272,
+            },
+            ReleaseAssetInfo {
+                name: "basalt-v0.7.3-linux-x64.tar.gz".into(),
+                download_url: "https://github.com/jesdga95/basalt/releases/download/v0.7.3/basalt-v0.7.3-linux-x64.tar.gz".into(),
+                size_bytes: 84_640_150,
+            },
+            ReleaseAssetInfo {
+                name: "basalt-v0.7.3-linux-arm64.tar.gz".into(),
+                download_url: "https://github.com/jesdga95/basalt/releases/download/v0.7.3/basalt-v0.7.3-linux-arm64.tar.gz".into(),
+                size_bytes: 82_764_290,
+            },
+        ];
+
+        let hw_sm120 = HardwareMatchContext {
+            has_nvidia: true,
+            nvidia_cuda_major: Some(13),
+            nvidia_cuda_minor: Some(0),
+            nvidia_sm_major: Some(12),
+            nvidia_sm_minor: Some(0),
+            has_any_gpu: true,
+            ..Default::default()
+        };
+        let win_x64 = categorize_basalt_assets("v0.7.3", &assets, &hw_sm120, TargetPlatform::WinX64);
+        assert_eq!(win_x64.len(), 1);
+        assert_eq!(win_x64[0].engine, "basalt");
+        assert_eq!(win_x64[0].backend, "basalt-cuda13-sm120");
+        assert!(win_x64[0].compatible);
+        assert!(win_x64[0].recommended);
+
+        let hw_sm121 = HardwareMatchContext {
+            has_nvidia: true,
+            nvidia_cuda_major: Some(13),
+            nvidia_cuda_minor: Some(4),
+            nvidia_sm_major: Some(12),
+            nvidia_sm_minor: Some(1),
+            has_any_gpu: true,
+            ..Default::default()
+        };
+        let lin_arm = categorize_basalt_assets("v0.7.3", &assets, &hw_sm121, TargetPlatform::LinuxArm64);
+        assert_eq!(lin_arm.len(), 1);
+        assert_eq!(lin_arm[0].backend, "basalt-cuda13-sm121");
+        assert!(lin_arm[0].compatible);
+        assert!(lin_arm[0].recommended);
+
+        let hw_ada = HardwareMatchContext {
+            has_nvidia: true,
+            nvidia_cuda_major: Some(13),
+            nvidia_cuda_minor: Some(0),
+            nvidia_sm_major: Some(8),
+            nvidia_sm_minor: Some(9),
+            has_any_gpu: true,
+            ..Default::default()
+        };
+        let ada_win = categorize_basalt_assets("v0.7.3", &assets, &hw_ada, TargetPlatform::WinX64);
+        assert_eq!(ada_win.len(), 1);
+        assert!(!ada_win[0].compatible);
+        assert!(!ada_win[0].recommended);
+
+        let mac = categorize_basalt_assets("v0.7.3", &assets, &hw_sm120, TargetPlatform::MacosArm64);
+        assert!(mac.is_empty());
     }
 }

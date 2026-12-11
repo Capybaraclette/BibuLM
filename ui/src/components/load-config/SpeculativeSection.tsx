@@ -8,7 +8,6 @@ import type {
 } from '../../types';
 import { api, formatBytes } from '../../api';
 import { Toggle } from '../Toggle';
-import { FloatField, NumberField } from './FieldPrimitives';
 
 interface SpeculativeSectionProps {
   model: LocalModelEntry;
@@ -244,13 +243,24 @@ export const SpeculativeSection: React.FC<SpeculativeSectionProps> = ({
               )}
               {externalDraftPicker}
               {config.draft_model_path && (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <NumberField
-                    label="Draft GPU Layers (-ngld)"
-                    value={config.draft_gpu_layers}
-                    placeholder="Auto"
-                    onChange={(v) => onPatch({ draft_gpu_layers: v })}
-                  />
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                  <div className="flex flex-col gap-1">
+                    <span className="text-[11px] text-[var(--label-secondary)]">
+                      Draft GPU Layers (-ngld)
+                    </span>
+                    <input
+                      type="number"
+                      placeholder="Auto"
+                      value={config.draft_gpu_layers ?? ''}
+                      onChange={(e) =>
+                        onPatch({
+                          draft_gpu_layers:
+                            e.target.value === '' ? null : parseInt(e.target.value, 10),
+                        })
+                      }
+                      className="bibulm-input h-7 text-right font-mono tabular-nums"
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -261,7 +271,7 @@ export const SpeculativeSection: React.FC<SpeculativeSectionProps> = ({
           {externalDraftPicker}
 
           {config.draft_model_path && (
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
               <div className="flex flex-col gap-1">
                 <span className="text-[11px] text-[var(--label-secondary)]">
                   Spec Type (--spec-type)
@@ -282,30 +292,78 @@ export const SpeculativeSection: React.FC<SpeculativeSectionProps> = ({
                   <option value="draft-simple">draft-simple</option>
                 </select>
               </div>
-              <NumberField
-                label="Draft GPU Layers (-ngld)"
-                value={config.draft_gpu_layers}
-                placeholder="Auto"
-                onChange={(v) => onPatch({ draft_gpu_layers: v })}
-              />
-              <NumberField
-                label="Draft Max (--spec-draft-n-max)"
-                value={config.draft_max}
-                placeholder="3"
-                onChange={(v) => onPatch({ draft_max: v })}
-              />
-              <NumberField
-                label="Draft Min (--spec-draft-n-min)"
-                value={config.draft_min}
-                placeholder="0"
-                onChange={(v) => onPatch({ draft_min: v })}
-              />
-              <FloatField
-                label="Draft P-Min (--spec-draft-p-min)"
-                value={config.draft_p_min}
-                placeholder="0.0"
-                onChange={(v) => onPatch({ draft_p_min: v })}
-              />
+              <div className="flex flex-col gap-1">
+                <span className="text-[11px] text-[var(--label-secondary)]">
+                  Draft GPU Layers (-ngld)
+                </span>
+                <input
+                  type="number"
+                  placeholder="Auto"
+                  value={config.draft_gpu_layers ?? ''}
+                  onChange={(e) =>
+                    onPatch({
+                      draft_gpu_layers:
+                        e.target.value === '' ? null : parseInt(e.target.value, 10),
+                    })
+                  }
+                  className="bibulm-input h-7 text-right font-mono tabular-nums"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-[11px] text-[var(--label-secondary)]">
+                  Draft Max (--spec-draft-n-max)
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  placeholder="3"
+                  value={config.draft_max ?? ''}
+                  onChange={(e) =>
+                    onPatch({
+                      draft_max: e.target.value === '' ? null : parseInt(e.target.value, 10),
+                    })
+                  }
+                  className="bibulm-input h-7 text-right font-mono tabular-nums"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-[11px] text-[var(--label-secondary)]">
+                  Draft Min (--spec-draft-n-min)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={16}
+                  placeholder="0"
+                  value={config.draft_min ?? ''}
+                  onChange={(e) =>
+                    onPatch({
+                      draft_min: e.target.value === '' ? null : parseInt(e.target.value, 10),
+                    })
+                  }
+                  className="bibulm-input h-7 text-right font-mono tabular-nums"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-[11px] text-[var(--label-secondary)]">
+                  Draft P-Min (--spec-draft-p-min)
+                </span>
+                <input
+                  type="number"
+                  step="any"
+                  min={0}
+                  max={1}
+                  placeholder="0.0"
+                  value={config.draft_p_min ?? ''}
+                  onChange={(e) =>
+                    onPatch({
+                      draft_p_min: e.target.value === '' ? null : parseFloat(e.target.value),
+                    })
+                  }
+                  className="bibulm-input h-7 text-right font-mono tabular-nums"
+                />
+              </div>
             </div>
           )}
         </div>

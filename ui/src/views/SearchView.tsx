@@ -17,12 +17,21 @@ import {
   Server,
   Wrench,
 } from 'lucide-react';
-import type { HfModelDetail, HfModelSummary, HfQuantOption, HfSortOrder, RemotePeer } from '../types';
-import { api, formatBytes, formatMiB, formatRelativeDate } from '../api';
+import type {
+  HfModelDetail,
+  HfModelFormat,
+  HfModelSummary,
+  HfQuantOption,
+  HfSortOrder,
+  RemotePeer,
+  SystemHardwareProfile,
+} from '../types';
+import { api, formatBytes, formatMiB, formatRelativeDate, hasBlackwellSm12x } from '../api';
 import { FitVerdictBadge } from '../components/PlacementBadge';
 import { PageHeader } from '../components/PageHeader';
 
 interface SearchViewProps {
+  hwProfile?: SystemHardwareProfile | null;
   linkPeers: RemotePeer[];
   selectedPeerId: string | null;
   onSelectPeerId: (id: string | null) => void;
@@ -30,7 +39,7 @@ interface SearchViewProps {
   onRemoteDownloadStarted: (peerId: string) => void;
 }
 
-const QUICK_TAGS = [
+const GGUF_QUICK_TAGS = [
   { label: 'Trending GGUF', query: '' },
   { label: 'Qwen3', query: 'Qwen3' },
   { label: 'DeepSeek', query: 'DeepSeek' },
@@ -41,13 +50,24 @@ const QUICK_TAGS = [
   { label: 'Bartowski', query: 'bartowski' },
 ];
 
+const BASALT_QUICK_TAGS = [
+  { label: 'Trending Basalt', query: '' },
+  { label: 'jesdga', query: 'jesdga' },
+  { label: 'Qwen4', query: 'Qwen4' },
+  { label: 'DeepSeek', query: 'DeepSeek' },
+  { label: 'Gemma 4', query: 'Gemma-4' },
+  { label: 'Inkling', query: 'Inkling' },
+];
+
 export const SearchView: React.FC<SearchViewProps> = ({
+  hwProfile,
   linkPeers,
   selectedPeerId,
   onSelectPeerId,
   onDownloadStarted,
   onRemoteDownloadStarted,
 }) => {
+  const [modelFormat, setModelFormat] = useState<HfModelFormat>('gguf');
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<HfSortOrder>('best_match');
   const [results, setResults] = useState<HfModelSummary[]>([]);
@@ -75,14 +95,20 @@ export const SearchView: React.FC<SearchViewProps> = ({
     }
   }, [selectedPeerId, selectedPeer, onSelectPeerId]);
 
-  const runSearch = async (q: string, s: HfSortOrder) => {
+  const blackwell = hasBlackwellSm12x(hwProfile);
+  const quickTags = modelFormat === 'basalt' ? BASALT_QUICK_TAGS : GGUF_QUICK_TAGS;
+
+  const runSearch = async (q: string, s: HfSortOrder, fmt: HfModelFormat = modelFormat) => {
     setSearching(true);
     setSearchError(null);
     try {
-      const list = await api.searchHfModels(q, s);
+      const list = await api.searchHfModels(q, s, undefined, fmt);
       setResults(list);
-      if (list.length > 0 && !selectedRepo) {
+      if (list.length > 0) {
         selectRepo(list[0].repo_id);
+      } else {
+        setSelectedRepo(null);
+        setDetail(null);
       }
     } catch (e) {
       setSearchError(String(e));
@@ -206,7 +232,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
       <PageHeader
         icon={<Search className="w-4 h-4" />}
         title="Model Search"
-        subtitle="Discover HuggingFace GGUF repositories with live VRAM & MoE fit verdicts and resumable downloads."
+        subtitle="Discover HuggingFace GGUF & .basalt repositories with live VRAM & MoE fit verdicts and resumable downloads."
       />
       {manageablePeers.length > 0 && (
         <div className="px-6 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-inset)] flex flex-wrap items-center gap-2 text-[12px] shrink-0">
@@ -256,20 +282,55 @@ export const SearchView: React.FC<SearchViewProps> = ({
       {/* Left Pane: macOS Master-Detail Sidebar List */}
       <div className="w-[380px] shrink-0 border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)] flex flex-col overflow-hidden">
         <div className="p-3 space-y-2.5 border-b border-[var(--border-hairline)]">
+          <div className="apple-segmented w-full">
+            <button
+              type="button"
+              onClick={() => {
+                setModelFormat('gguf');
+                runSearch(query, sort, 'gguf');
+              }}
+              className={`apple-segmented-item flex-1 justify-center ${
+                modelFormat === 'gguf' ? 'apple-segmented-item-active' : ''
+              }`}
+            >
+              GGUF
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setModelFormat('basalt');
+                runSearch(query, sort, 'basalt');
+              }}
+              className={`apple-segmented-item flex-1 justify-center ${
+                modelFormat === 'basalt' ? 'apple-segmented-item-active' : ''
+              }`}
+            >
+              <span>.basalt</span>
+              {blackwell.matched && (
+                <span className="apple-badge apple-badge-accent text-[9px] py-0 px-1 ml-1">
+                  {blackwell.smLabel}
+                </span>
+              )}
+            </button>
+          </div>
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[var(--label-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && runSearch(query, sort)}
-              placeholder="Search HuggingFace GGUF models…"
+              placeholder={
+                modelFormat === 'basalt'
+                  ? 'Search HuggingFace .basalt packs…'
+                  : 'Search HuggingFace GGUF models…'
+              }
               className="w-full bibulm-input h-9 pl-9 pr-3"
             />
           </div>
 
           <div className="flex items-center justify-between gap-2">
             <div className="flex flex-wrap gap-1">
-              {QUICK_TAGS.slice(0, 4).map((t) => (
+              {quickTags.slice(0, 4).map((t) => (
                 <button
                   key={t.label}
                   type="button"
@@ -312,7 +373,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
             </div>
           ) : results.length === 0 ? (
             <div className="py-12 text-center text-[12px] text-[var(--label-tertiary)]">
-              No GGUF models matched.
+              No {modelFormat === 'basalt' ? '.basalt' : 'GGUF'} models matched.
             </div>
           ) : (
             results.map((item) => {
@@ -394,7 +455,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
           </div>
         ) : !detail ? (
           <div className="h-full flex items-center justify-center text-[12px] text-[var(--label-tertiary)]">
-            Select a GGUF repository from the left to inspect quantizations and VRAM fit.
+            Select a repository from the left to inspect quantizations and VRAM fit.
           </div>
         ) : (
           <>
@@ -469,7 +530,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
                   </div>
                 )}
                 <span className="apple-badge apple-badge-accent font-mono font-semibold text-[11px]">
-                  GGUF
+                  {detail.summary.format === 'basalt' ? 'BASALT' : 'GGUF'}
                 </span>
                 <div className="flex flex-wrap gap-1.5 ml-auto">
                   {detail.summary.capabilities.vision && (
@@ -573,7 +634,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
               {detail.quant_options.length === 0 ? (
                 <div className="bibulm-card p-4 text-[12px] text-[var(--label-tertiary)]">
-                  No `.gguf` files found in the main branch of this repository.
+                  No <code className="font-mono">.gguf</code> or <code className="font-mono">.basalt</code> files found in the main branch of this repository.
                 </div>
               ) : (
                 <div className="bibulm-card divide-y divide-[var(--border-hairline)] overflow-hidden">

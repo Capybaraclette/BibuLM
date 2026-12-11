@@ -853,6 +853,7 @@ export const App: React.FC = () => {
           )}
           {tab === 'search' && (
             <SearchView
+              hwProfile={hwProfile}
               linkPeers={linkPeers}
               selectedPeerId={searchTargetPeerId}
               onSelectPeerId={setSearchTargetPeerId}
@@ -872,6 +873,7 @@ export const App: React.FC = () => {
             <RuntimeView
               installed={runtimes}
               settings={settings}
+              hwProfile={hwProfile}
               linkPeers={linkPeers}
               selectedPeerId={runtimeTargetPeerId}
               onSelectPeerId={setRuntimeTargetPeerId}

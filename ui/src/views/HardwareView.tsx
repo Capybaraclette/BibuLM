@@ -6,7 +6,7 @@ import type {
   SystemHardwareProfile,
   TelemetrySnapshot,
 } from '../types';
-import { api, formatBytes } from '../api';
+import { api, formatBytes, hasBlackwellSm12x } from '../api';
 import { Toggle } from '../components/Toggle';
 import { PageHeader } from '../components/PageHeader';
 
@@ -163,11 +163,17 @@ export const HardwareView: React.FC<HardwareViewProps> = ({
               </span>
             </div>
             <div className="flex justify-between items-center">
-              <span className="text-[var(--label-secondary)]">Recommended Backend</span>
+              <span className="text-[var(--label-secondary)]">Recommended Engine / Backend</span>
               <span className="apple-badge apple-badge-accent font-mono uppercase text-[11px]">
                 {profile?.recommended_backend ?? 'cpu'}
               </span>
             </div>
+            {hasBlackwellSm12x(profile).matched && (
+              <div className="text-[11px] text-[var(--accent-text)] bg-[var(--accent-soft)] border border-[var(--accent-border)] rounded-lg px-2.5 py-1.5">
+                Blackwell {hasBlackwellSm12x(profile).smLabel} detected —{' '}
+                <strong>Basalt</strong> engine is recommended for <code className="font-mono">.basalt</code> models.
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -192,8 +198,13 @@ export const HardwareView: React.FC<HardwareViewProps> = ({
                   className="apple-card-inset p-3.5 flex items-center justify-between gap-3"
                 >
                   <div className="space-y-1">
-                    <div className="text-[14px] font-semibold text-[var(--label-primary)]">
-                      {gpu.name}
+                    <div className="text-[14px] font-semibold text-[var(--label-primary)] flex items-center gap-2 flex-wrap">
+                      <span>{gpu.name}</span>
+                      {gpu.compute_capability_major != null && gpu.compute_capability_minor != null && (
+                        <span className="apple-badge apple-badge-accent font-mono text-[10px]">
+                          sm_{gpu.compute_capability_major}{gpu.compute_capability_minor}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-[var(--label-secondary)] font-mono tabular-nums">
                       VRAM: {formatBytes(gpu.vram_total_bytes)} • {gpu.backend}

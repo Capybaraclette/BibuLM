@@ -3,6 +3,229 @@ use bibulm_core::{
 };
 use std::path::Path;
 
+/// Deterministically builds `basalt serve` CLI arguments from a [`LoadConfig`].
+pub fn build_basalt_serve_args(config: &LoadConfig, host: &str, port: u16) -> Vec<String> {
+    build_basalt_serve_args_inner(config, Some((host, port)))
+}
+
+/// Builds editable `basalt serve` CLI arguments without managed `--host`/`--port`.
+pub fn build_editable_basalt_args(config: &LoadConfig) -> Vec<String> {
+    build_basalt_serve_args_inner(config, None)
+}
+
+fn build_basalt_custom_args(raw: &str, endpoint: Option<(&str, u16)>) -> Vec<String> {
+    let parsed = split_extra_args(raw);
+    let mut args = Vec::with_capacity(parsed.len() + 6);
+    let mut iter = parsed.into_iter().peekable();
+
+    if let Some(first) = iter.peek()
+        && !first.starts_with('-')
+        && first
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case("basalt") || n.eq_ignore_ascii_case("basalt.exe"))
+    {
+        iter.next();
+    }
+
+    if !iter.peek().is_some_and(|s| s.eq_ignore_ascii_case("serve")) {
+        args.push("serve".to_string());
+    }
+
+    let mut has_health_loading = false;
+    while let Some(tok) = iter.next() {
+        if endpoint.is_some() && (tok == "--host" || tok == "--port") {
+            let _ = iter.next();
+            continue;
+        }
+        if endpoint.is_some() && (tok.starts_with("--host=") || tok.starts_with("--port=")) {
+            continue;
+        }
+        if tok == "--health-loading" || tok.starts_with("--health-loading=") {
+            has_health_loading = true;
+        }
+        args.push(tok);
+    }
+
+    if let Some((host, port)) = endpoint {
+        args.push("--host".to_string());
+        args.push(host.to_string());
+        args.push("--port".to_string());
+        args.push(port.to_string());
+        if !has_health_loading {
+            args.push("--health-loading".to_string());
+            args.push("503".to_string());
+        }
+    }
+    args
+}
+
+fn build_basalt_serve_args_inner(
+    config: &LoadConfig,
+    endpoint: Option<(&str, u16)>,
+) -> Vec<String> {
+    if let Some(raw) = &config.custom_cli_args {
+        return build_basalt_custom_args(raw, endpoint);
+    }
+
+    let mut args = vec![
+        "serve".to_string(),
+        config.model_path.to_string_lossy().into_owned(),
+    ];
+
+    if let Some(alias) = &config.model_alias
+        && !alias.trim().is_empty()
+    {
+        args.push("--alias".to_string());
+        args.push(alias.clone());
+    }
+
+    if let Some((host, port)) = endpoint {
+        args.push("--host".to_string());
+        args.push(host.to_string());
+        args.push("--port".to_string());
+        args.push(port.to_string());
+        if !config.cli_flags.contains_key("--health-loading") {
+            args.push("--health-loading".to_string());
+            args.push("503".to_string());
+        }
+    }
+
+    args.push("--max-context".to_string());
+    args.push(config.ctx_size.to_string());
+
+    if config.parallel_slots > 1 {
+        args.push("--max-running".to_string());
+        args.push(config.parallel_slots.to_string());
+    }
+
+    if config.enable_vision && !config.cli_flags.contains_key("--vision") {
+        args.push("--vision".to_string());
+        args.push("dynamic".to_string());
+    }
+
+    if !config.cli_flags.contains_key("--gpu") {
+        if !config.devices.is_empty() {
+            args.push("--gpu".to_string());
+            args.push(config.devices.join(","));
+        } else if let Some(mg) = config.main_gpu {
+            args.push("--gpu".to_string());
+            args.push(mg.to_string());
+        }
+    }
+
+    if config.reasoning.effort != ReasoningEffort::Default
+        && !config.cli_flags.contains_key("--reasoning-effort")
+    {
+        let eff = match config.reasoning.effort {
+            ReasoningEffort::Off => "none",
+            ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High | ReasoningEffort::XHigh => "high",
+            ReasoningEffort::Max => "max",
+            ReasoningEffort::Default => "none",
+        };
+        args.push("--reasoning-effort".to_string());
+        args.push(eff.to_string());
+    }
+
+    if let Some(budget) = config.reasoning.budget
+        && budget > 0
+        && !config.cli_flags.contains_key("--reasoning-budget-tokens")
+    {
+        args.push("--reasoning-budget-tokens".to_string());
+        args.push(budget.to_string());
+    }
+
+    if let Some(seed) = config.seed {
+        args.push("--seed".to_string());
+        args.push(seed.to_string());
+    }
+
+    if let Some(rope_scaling) = config.rope_scaling {
+        args.push("--rope-scaling".to_string());
+        args.push(rope_scaling.as_cli_str().to_string());
+    }
+    if let Some(base) = config.rope_freq_base {
+        args.push("--rope-freq-base".to_string());
+        args.push(base.to_string());
+    }
+    if let Some(scale) = config.rope_freq_scale {
+        args.push("--rope-freq-scale".to_string());
+        args.push(scale.to_string());
+    }
+    if let Some(v) = config.yarn_ext_factor {
+        args.push("--yarn-ext-factor".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = config.yarn_attn_factor {
+        args.push("--yarn-attn-factor".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = config.yarn_beta_fast {
+        args.push("--yarn-beta-fast".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = config.yarn_beta_slow {
+        args.push("--yarn-beta-slow".to_string());
+        args.push(v.to_string());
+    }
+
+    append_cli_flags_and_extra(&mut args, config);
+    args
+}
+
+fn append_cli_flags_and_extra(args: &mut Vec<String>, config: &LoadConfig) {
+    // Structured flag overrides (full catalog coverage).
+    for (flag, value) in &config.cli_flags {
+        let key = flag.trim();
+        if key.is_empty() {
+            continue;
+        }
+        match value {
+            CliFlagValue::Flag(true) => {
+                args.push(key.to_string());
+            }
+            CliFlagValue::Flag(false) => {}
+            CliFlagValue::Value(v) => {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    args.push(key.to_string());
+                    args.push(trimmed.to_string());
+                }
+            }
+            CliFlagValue::MultiArg(values) => {
+                let cleaned: Vec<String> = values
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !cleaned.is_empty() {
+                    args.push(key.to_string());
+                    args.extend(cleaned);
+                }
+            }
+            CliFlagValue::Repeatable(values) => {
+                for raw in values {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        args.push(key.to_string());
+                        args.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Raw escape hatch (tokenized safely if user put multiple args in one string).
+    for raw in &config.extra_args {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            args.extend(split_extra_args(trimmed));
+        }
+    }
+}
+
 /// Deterministically builds `llama-server` CLI arguments from a [`LoadConfig`].
 ///
 /// The returned argument list is suitable both for spawning `llama-server.exe` directly
@@ -365,54 +588,7 @@ fn build_llama_server_args_inner(config: &LoadConfig, endpoint: Option<(&str, u1
     // Always enable metrics/slots telemetry in llama-server for diagnostics.
     args.push("--metrics".to_string());
 
-    // Structured llama.cpp flag overrides (full catalog coverage).
-    for (flag, value) in &config.cli_flags {
-        let key = flag.trim();
-        if key.is_empty() {
-            continue;
-        }
-        match value {
-            CliFlagValue::Flag(true) => {
-                args.push(key.to_string());
-            }
-            CliFlagValue::Flag(false) => {}
-            CliFlagValue::Value(v) => {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    args.push(key.to_string());
-                    args.push(trimmed.to_string());
-                }
-            }
-            CliFlagValue::MultiArg(values) => {
-                let cleaned: Vec<String> = values
-                    .iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !cleaned.is_empty() {
-                    args.push(key.to_string());
-                    args.extend(cleaned);
-                }
-            }
-            CliFlagValue::Repeatable(values) => {
-                for raw in values {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        args.push(key.to_string());
-                        args.push(trimmed.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    // Raw escape hatch (tokenized safely if user put multiple args in one string).
-    for raw in &config.extra_args {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            args.extend(split_extra_args(trimmed));
-        }
-    }
+    append_cli_flags_and_extra(&mut args, config);
 
     args
 }
@@ -734,5 +910,58 @@ mod tests {
         cfg.ple_path = None;
         let args_none = build_llama_server_args(&cfg, "127.0.0.1", 51011);
         assert!(!args_none.iter().any(|a| a == "--ple"));
+    }
+
+    #[test]
+    fn builds_basalt_serve_args_with_health_loading_and_custom_override() {
+        let mut cfg = LoadConfig::new("C:/models/Qwen4-35B-A3B-NVFP4.basalt");
+        cfg.model_alias = Some("qwen4".into());
+        cfg.ctx_size = 32768;
+        cfg.parallel_slots = 2;
+        // GGUF default cache_type_k=Q8_0 must NOT leak --kv int8 to Basalt unless --kv is explicitly set
+        cfg.cache_type_k = Some(KvQuantType::Q8_0);
+        cfg.enable_vision = true;
+        cfg.reasoning.effort = ReasoningEffort::High;
+        cfg.reasoning.budget = Some(4096);
+
+        let args = build_basalt_serve_args(&cfg, "127.0.0.1", 52001);
+        assert_eq!(args[0], "serve");
+        assert_eq!(args[1], "C:/models/Qwen4-35B-A3B-NVFP4.basalt");
+        assert!(args.windows(2).any(|w| w == ["--alias", "qwen4"]));
+        assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "52001"]));
+        assert!(args.windows(2).any(|w| w == ["--health-loading", "503"]));
+        assert!(args.windows(2).any(|w| w == ["--max-context", "32768"]));
+        assert!(args.windows(2).any(|w| w == ["--max-running", "2"]));
+        assert!(!args.iter().any(|a| a == "--kv"));
+        assert!(args.windows(2).any(|w| w == ["--vision", "dynamic"]));
+        assert!(args.windows(2).any(|w| w == ["--reasoning-effort", "high"]));
+        assert!(args.windows(2).any(|w| w == ["--reasoning-budget-tokens", "4096"]));
+
+        cfg.cli_flags
+            .insert("--kv".into(), CliFlagValue::Value("fp8".into()));
+        let args_kv = build_basalt_serve_args(&cfg, "127.0.0.1", 52001);
+        assert!(args_kv.windows(2).any(|w| w == ["--kv", "fp8"]));
+
+        let editable = build_editable_basalt_args(&cfg);
+        assert!(!editable.iter().any(|a| a == "--host" || a == "--port"));
+
+        cfg.custom_cli_args = Some(r#""C:\basalt\bin\basalt.exe" serve C:\m.basalt --kv fp8 --port 9999"#.into());
+        let custom = build_basalt_serve_args(&cfg, "127.0.0.1", 52002);
+        assert_eq!(
+            custom,
+            vec![
+                "serve",
+                r"C:\m.basalt",
+                "--kv",
+                "fp8",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "52002",
+                "--health-loading",
+                "503",
+            ]
+        );
     }
 }

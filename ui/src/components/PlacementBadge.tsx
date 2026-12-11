@@ -102,6 +102,11 @@ export const MemorySourceBadge: React.FC<{ source?: string | null }> = ({ source
       cls: '',
       title: 'Estimated natively from GGUF tensor headers and load parameters',
     },
+    estimated_basalt: {
+      label: 'Estimated (Basalt)',
+      cls: '',
+      title: 'Estimated natively from .basalt v2 metadata and Basalt memory rules',
+    },
   };
   const item = map[source];
   if (!item) return null;

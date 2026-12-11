@@ -2,7 +2,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use bibulm_core::{
     BenchmarkRunRecord, LoadConfig, MemoryPlacementReport, SamplingParams,
-    apply_sampling_to_openai_body,
+    apply_sampling_to_openai_body, sanitize_openai_body_for_basalt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ pub struct QuickTestRequest {
     pub max_tokens: u32,
     pub reasoning_effort: Option<String>,
     pub sampling: Option<SamplingParams>,
+    #[serde(default)]
+    pub is_basalt: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +170,9 @@ where
         }
         if let Some(s) = &req.sampling {
             apply_sampling_to_openai_body(obj, s, true);
+        }
+        if req.is_basalt {
+            sanitize_openai_body_for_basalt(obj);
         }
     }
 

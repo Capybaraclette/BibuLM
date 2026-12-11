@@ -1,4 +1,5 @@
-use crate::cli_builder::build_llama_server_args;
+use crate::cli_builder::{build_basalt_serve_args, build_llama_server_args};
+use crate::github::{is_basalt_executable, is_basalt_runtime};
 use crate::placement_parser::parse_placement_line;
 use chrono::{DateTime, Utc};
 use bibulm_core::{
@@ -22,8 +23,9 @@ const LOG_RING_CAPACITY: usize = 2000;
 
 #[derive(Debug, Error)]
 pub enum SupervisorError {
-    #[error("Failed to spawn llama-server at {path}: {source}")]
+    #[error("Failed to spawn {binary} at {path}: {source}")]
     SpawnFailed {
+        binary: String,
         path: String,
         #[source]
         source: std::io::Error,
@@ -32,10 +34,16 @@ pub enum SupervisorError {
     RuntimeNotFound(String),
     #[error("No ephemeral TCP port available")]
     NoFreePort,
-    #[error("llama-server exited early (code {code:?}) before becoming healthy:\n{tail}")]
-    ExitedEarly { code: Option<i32>, tail: String },
-    #[error("Timed out waiting for llama-server to become ready:\n{tail}")]
-    StartupTimeout { tail: String },
+    #[error("{0}")]
+    InvalidConfig(String),
+    #[error("{binary} exited early (code {code:?}) before becoming healthy:\n{tail}")]
+    ExitedEarly {
+        binary: String,
+        code: Option<i32>,
+        tail: String,
+    },
+    #[error("Timed out waiting for {binary} to become ready:\n{tail}")]
+    StartupTimeout { binary: String, tail: String },
     #[error("Model not loaded: {0}")]
     NotLoaded(String),
 }
@@ -49,11 +57,17 @@ pub struct ServerLogEntry {
     pub message: String,
 }
 
+fn default_llama_engine() -> String {
+    "llama.cpp".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedModelInfo {
     pub model_id: String,
     pub display_name: String,
     pub alias: Option<String>,
+    #[serde(default = "default_llama_engine")]
+    pub engine: String,
     pub runtime_id: String,
     pub runtime_tag: String,
     pub port: u16,
@@ -74,6 +88,7 @@ struct ManagedInstance {
     model_id: String,
     display_name: String,
     alias: Option<String>,
+    engine: String,
     runtime_id: String,
     runtime_tag: String,
     port: u16,
@@ -196,15 +211,28 @@ impl ModelSupervisor {
         }
 
         let port = allocate_ephemeral_port().ok_or(SupervisorError::NoFreePort)?;
-        let args = build_llama_server_args(&config, "127.0.0.1", port);
+        let is_basalt = is_basalt_runtime(&runtime_id, server_exe);
+        let engine_bin = if is_basalt { "basalt" } else { "llama-server" };
+        let engine = if is_basalt {
+            "basalt".to_string()
+        } else {
+            "llama.cpp".to_string()
+        };
+        let args = if is_basalt {
+            validate_basalt_launch_args(&config)?;
+            build_basalt_serve_args(&config, "127.0.0.1", port)
+        } else {
+            build_llama_server_args(&config, "127.0.0.1", port)
+        };
 
         self.push_log(
             "INFO",
             "SUPERVISOR",
             format!(
-                "Loading '{}' via {} ({}) on 127.0.0.1:{}",
+                "Loading '{}' via {} [{}] ({}) on 127.0.0.1:{}",
                 display_name,
                 runtime_tag,
+                engine,
                 server_exe.display(),
                 port
             ),
@@ -224,6 +252,7 @@ impl ModelSupervisor {
         configure_runtime_command(&mut cmd, server_exe);
 
         let mut child = cmd.spawn().map_err(|source| SupervisorError::SpawnFailed {
+            binary: engine_bin.to_string(),
             path: server_exe.to_string_lossy().into_owned(),
             source,
         })?;
@@ -234,7 +263,7 @@ impl ModelSupervisor {
         if let (Some(job), Some(p)) = (&self.job_object, pid)
             && let Err(e) = job.assign_pid(p)
         {
-            tracing::warn!("Could not assign llama-server PID {p} to Windows Job Object: {e}");
+            tracing::warn!("Could not assign {engine_bin} PID {p} to Windows Job Object: {e}");
         }
 
         let mut initial_placement = MemoryPlacementReport {
@@ -249,11 +278,13 @@ impl ModelSupervisor {
 
         let startup_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(40)));
 
+        let stream_log_tag = if is_basalt { "BASALT" } else { "LLAMA" };
         // Spawn stdout/stderr pump tasks
         let mut stdout_pump = child.stdout.take().map(|stdout| {
             spawn_stream_pump(
                 stdout,
                 model_id.clone(),
+                stream_log_tag,
                 placement.clone(),
                 self.placement_dirty.clone(),
                 startup_tail.clone(),
@@ -265,6 +296,7 @@ impl ModelSupervisor {
             spawn_stream_pump(
                 stderr,
                 model_id.clone(),
+                stream_log_tag,
                 placement.clone(),
                 self.placement_dirty.clone(),
                 startup_tail.clone(),
@@ -273,7 +305,7 @@ impl ModelSupervisor {
             )
         });
 
-        // Poll `/health` until 200 OK or process exits or 180s timeout.
+        // Poll `/health` until ready or process exits or 180s timeout.
         let health_url = format!("http://127.0.0.1:{port}/health");
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
@@ -283,19 +315,27 @@ impl ModelSupervisor {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                let tail = drain_pumps_and_tail(
+                let mut tail = drain_pumps_and_tail(
                     stdout_pump.take(),
                     stderr_pump.take(),
                     &startup_tail,
                 )
                 .await;
+                if is_basalt {
+                    if status.code() == Some(-1073741515) {
+                        tail.push_str("\nHint: CUDA 13 runtime DLLs (cudart/cublas) were not found on PATH. Install NVIDIA CUDA 13 Toolkit or a llama.cpp CUDA 13 runtime in the Runtime tab.");
+                    } else if tail.contains("No module named") || tail.contains("python") {
+                        tail.push_str("\nHint: Basalt requires Python 3.12+ and its dependencies in a .venv at the Basalt runtime root (`py -3.12 -m venv .venv` and `.venv\\Scripts\\pip install -r requirements.txt`).");
+                    }
+                }
                 self.push_log(
                     "ERROR",
                     "SUPERVISOR",
-                    format!("llama-server exited prematurely ({status}): {tail}"),
+                    format!("{engine_bin} exited prematurely ({status}): {tail}"),
                 )
                 .await;
                 return Err(SupervisorError::ExitedEarly {
+                    binary: engine_bin.to_string(),
                     code: status.code(),
                     tail,
                 });
@@ -304,9 +344,17 @@ impl ModelSupervisor {
             if let Ok(resp) = client.get(&health_url).send().await
                 && resp.status().is_success()
             {
-                // Brief yield so buffered startup log lines drain through stream pumps before snapshot.
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                break;
+                let body = resp.text().await.unwrap_or_default();
+                let still_loading = is_basalt
+                    && serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("loaded").and_then(|b| b.as_bool()))
+                        == Some(false);
+                if !still_loading {
+                    // Brief yield so buffered startup log lines drain through stream pumps before snapshot.
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    break;
+                }
             }
 
             if tokio::time::Instant::now() >= deadline {
@@ -318,7 +366,10 @@ impl ModelSupervisor {
                     &startup_tail,
                 )
                 .await;
-                return Err(SupervisorError::StartupTimeout { tail });
+                return Err(SupervisorError::StartupTimeout {
+                    binary: engine_bin.to_string(),
+                    tail,
+                });
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -329,6 +380,7 @@ impl ModelSupervisor {
             model_id: model_id.clone(),
             display_name: display_name.clone(),
             alias,
+            engine,
             runtime_id,
             runtime_tag,
             port,
@@ -390,8 +442,7 @@ impl ModelSupervisor {
             }
         };
         if let Some(mut inst) = removed {
-            let _ = inst.child.kill().await;
-            let _ = inst.child.wait().await;
+            terminate_instance_process(&mut inst).await;
             self.bump_memory_epoch();
             self.push_log(
                 "INFO",
@@ -416,8 +467,7 @@ impl ModelSupervisor {
         drop(map);
         let had_any = !drained.is_empty();
         for mut inst in drained {
-            let _ = inst.child.kill().await;
-            let _ = inst.child.wait().await;
+            terminate_instance_process(&mut inst).await;
             self.push_log(
                 "INFO",
                 "SUPERVISOR",
@@ -591,6 +641,7 @@ async fn snapshot_instance(inst: &ManagedInstance) -> LoadedModelInfo {
         model_id: inst.model_id.clone(),
         display_name: inst.display_name.clone(),
         alias: inst.alias.clone(),
+        engine: inst.engine.clone(),
         runtime_id: inst.runtime_id.clone(),
         runtime_tag: inst.runtime_tag.clone(),
         port: inst.port,
@@ -609,10 +660,25 @@ async fn snapshot_instance(inst: &ManagedInstance) -> LoadedModelInfo {
 }
 
 /// Configures working directory, shared-library search paths, and parent-death guards
-/// for `llama-server` / `llama-bench` child processes across Windows, Linux, and macOS.
+/// for `llama-server` / `basalt` child processes across Windows, Linux, and macOS.
 pub fn configure_runtime_command(cmd: &mut Command, exe_path: &Path) {
+    let is_basalt = is_basalt_executable(exe_path);
     if let Some(dir) = exe_path.parent() {
-        cmd.current_dir(dir);
+        let cwd = if is_basalt
+            && dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && let Some(parent) = dir.parent()
+            && parent.join("serve").is_dir()
+        {
+            parent
+        } else {
+            dir
+        };
+        cmd.current_dir(cwd);
+
+        #[cfg(target_os = "windows")]
+        if is_basalt {
+            prepend_windows_cuda13_path(cmd, cwd);
+        }
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -665,6 +731,149 @@ pub fn configure_runtime_command(cmd: &mut Command, exe_path: &Path) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn prepend_windows_cuda13_path(cmd: &mut Command, archive_root: &Path) {
+    let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let arch_sub = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+
+    if let Some(cuda_path) = std::env::var_os("CUDA_PATH") {
+        let base = std::path::PathBuf::from(cuda_path);
+        for candidate in [base.join("bin").join(arch_sub), base.join("bin")] {
+            if candidate.is_dir() && !extra_dirs.contains(&candidate) {
+                extra_dirs.push(candidate);
+            }
+        }
+    }
+    let toolkit_root = Path::new(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
+    if let Ok(entries) = std::fs::read_dir(toolkit_root) {
+        let mut v13_dirs: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("v13.") {
+                    Some(e.path())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        v13_dirs.sort();
+        v13_dirs.reverse();
+        for dir in v13_dirs {
+            for candidate in [dir.join("bin").join(arch_sub), dir.join("bin")] {
+                if candidate.is_dir() && !extra_dirs.contains(&candidate) {
+                    extra_dirs.push(candidate);
+                }
+            }
+        }
+    }
+    // Also check sibling installed CUDA 13 runtime directories under BibuLM's runtimes_dir.
+    if let Some(runtimes_dir) = archive_root.parent()
+        && let Ok(entries) = std::fs::read_dir(runtimes_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.contains("cuda-13"))
+                && !extra_dirs.contains(&p)
+            {
+                extra_dirs.push(p);
+            }
+        }
+    }
+    if extra_dirs.is_empty() {
+        return;
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&existing) {
+            if !p.as_os_str().is_empty() && !extra_dirs.contains(&p) {
+                extra_dirs.push(p);
+            }
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(extra_dirs) {
+        cmd.env("PATH", joined);
+    }
+}
+
+fn validate_basalt_launch_args(config: &LoadConfig) -> Result<(), SupervisorError> {
+    let custom_tokens: Vec<String> = config
+        .custom_cli_args
+        .as_deref()
+        .map(crate::cli_builder::split_extra_args)
+        .unwrap_or_default();
+    let extra_tokens: Vec<String> = config
+        .extra_args
+        .iter()
+        .flat_map(|s| crate::cli_builder::split_extra_args(s))
+        .collect();
+
+    let find_flag_val = |flag: &str| -> Option<String> {
+        for tokens in [&custom_tokens, &extra_tokens] {
+            for i in 0..tokens.len() {
+                if tokens[i] == flag
+                    && let Some(val) = tokens.get(i + 1)
+                {
+                    return Some(val.clone());
+                }
+                if let Some(val) = tokens[i].strip_prefix(&format!("{flag}=")) {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        if let Some(bibulm_core::CliFlagValue::Value(v)) = config.cli_flags.get(flag) {
+            return Some(v.clone());
+        }
+        None
+    };
+
+    if let Some(kv) = find_flag_val("--kv").map(|s| s.trim().to_ascii_lowercase())
+        && !kv.is_empty()
+    {
+        let arch = bibulm_core::parse_basalt_file(&config.model_path)
+            .ok()
+            .and_then(|m| m.architecture);
+        let allowed = bibulm_core::basalt_supported_kv_formats(arch.as_deref());
+        if !allowed.contains(&kv.as_str()) {
+            let arch_label = arch.as_deref().unwrap_or("this model");
+            return Err(SupervisorError::InvalidConfig(format!(
+                "Unsupported --kv '{kv}' for Basalt architecture '{arch_label}'. Allowed formats: {}.",
+                allowed.join(", ")
+            )));
+        }
+    }
+
+    let gpu_val = find_flag_val("--gpu").unwrap_or_else(|| config.devices.join(","));
+    if gpu_val.contains(',') && find_flag_val("--gpu-mode").is_none() {
+        return Err(SupervisorError::InvalidConfig(
+            "Multiple GPUs specified in --gpu without --gpu-mode (set --gpu-mode to peer, split, or tensor).".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+async fn terminate_instance_process(inst: &mut ManagedInstance) {
+    #[cfg(target_os = "windows")]
+    if inst.engine == "basalt"
+        && let Some(pid) = inst.pid
+    {
+        // Basalt spawns a Python serve child process; kill the whole tree so VRAM is freed.
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = inst.child.kill().await;
+    let _ = inst.child.wait().await;
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn dir_contains_shared_libs(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -697,6 +906,7 @@ async fn drain_pumps_and_tail(
 fn spawn_stream_pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     stream: R,
     source_label: String,
+    engine_level_tag: &'static str,
     placement: Arc<RwLock<MemoryPlacementReport>>,
     placement_dirty: Arc<AtomicBool>,
     tail: Arc<Mutex<VecDeque<String>>>,
@@ -728,7 +938,7 @@ fn spawn_stream_pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
             } else if trimmed.contains("warn") || trimmed.contains("WARN") {
                 "WARN"
             } else {
-                "LLAMA"
+                engine_level_tag
             };
             let entry = ServerLogEntry {
                 timestamp: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -903,6 +1113,7 @@ mod tests {
                 model_id: model_id.clone(),
                 display_name: "Qwen Test".into(),
                 alias: None,
+                engine: "llama.cpp".into(),
                 runtime_id: "rt-1".into(),
                 runtime_tag: "b5200".into(),
                 port: 43210,
@@ -950,15 +1161,66 @@ mod tests {
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(16)));
 
         let out_pump = child.stdout.take().map(|s| {
-            spawn_stream_pump(s, "t".into(), placement.clone(), dirty.clone(), tail.clone(), tx.clone(), ring.clone())
+            spawn_stream_pump(s, "t".into(), "LLAMA", placement.clone(), dirty.clone(), tail.clone(), tx.clone(), ring.clone())
         });
         let err_pump = child.stderr.take().map(|s| {
-            spawn_stream_pump(s, "t".into(), placement, dirty, tail.clone(), tx, ring)
+            spawn_stream_pump(s, "t".into(), "LLAMA", placement, dirty, tail.clone(), tx, ring)
         });
 
         let status = child.wait().await.unwrap();
         assert_eq!(status.code(), Some(127));
         let drained = drain_pumps_and_tail(out_pump, err_pump, &tail).await;
         assert!(drained.contains("shared lib missing"), "got tail: {drained:?}");
+    }
+
+    #[test]
+    fn basalt_validator_rejects_unsupported_kv_and_multi_gpu_without_mode() {
+        let dir = std::env::temp_dir().join(format!("bibulm_sup_val_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Gemma-4-12B.basalt");
+        let meta_json = serde_json::json!({
+            "gguf_kv": { "general.architecture": "gemma4" }
+        })
+        .to_string();
+        let header_bytes = 64 * 1024usize;
+        let meta_offset = header_bytes as u64;
+        let meta_bytes = meta_json.as_bytes();
+        let mut buf = vec![0u8; header_bytes + meta_bytes.len()];
+        buf[0..8].copy_from_slice(b"BASALTMF");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let total_len = buf.len() as u64;
+        buf[16..24].copy_from_slice(&total_len.to_le_bytes());
+        buf[64..68].copy_from_slice(b"meta");
+        buf[128..136].copy_from_slice(&meta_offset.to_le_bytes());
+        buf[136..144].copy_from_slice(&(meta_bytes.len() as u64).to_le_bytes());
+        buf[header_bytes..].copy_from_slice(meta_bytes);
+        std::fs::write(&path, &buf).unwrap();
+
+        let mut cfg = LoadConfig::new(&path);
+        cfg.cli_flags.insert(
+            "--kv".into(),
+            bibulm_core::CliFlagValue::Value("int8".into()),
+        );
+        let err = validate_basalt_launch_args(&cfg).unwrap_err().to_string();
+        assert!(err.contains("int8") && err.contains("gemma4") && err.contains("fp16, fp8"));
+
+        cfg.cli_flags.insert(
+            "--kv".into(),
+            bibulm_core::CliFlagValue::Value("fp8".into()),
+        );
+        assert!(validate_basalt_launch_args(&cfg).is_ok());
+
+        cfg.devices = vec!["0".into(), "1".into()];
+        let err_gpu = validate_basalt_launch_args(&cfg).unwrap_err().to_string();
+        assert!(err_gpu.contains("--gpu-mode"));
+
+        cfg.cli_flags.insert(
+            "--gpu-mode".into(),
+            bibulm_core::CliFlagValue::Value("split".into()),
+        );
+        assert!(validate_basalt_launch_args(&cfg).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

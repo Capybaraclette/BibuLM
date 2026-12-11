@@ -888,9 +888,28 @@ impl LinkManager {
     pub async fn remote_fetch_runtime_releases(
         &self,
         peer_id_or_slug: &str,
+        engine: Option<&str>,
     ) -> Result<Vec<bibulm_runtime::LlamaRelease>, String> {
         let peer = self.require_manageable_peer(peer_id_or_slug).await?;
-        self.remote_get(&peer, "/link/v1/runtimes/releases", "runtime releases").await
+        let path = if engine == Some("basalt") {
+            "/link/v1/runtimes/releases?engine=basalt"
+        } else {
+            "/link/v1/runtimes/releases"
+        };
+        self.remote_get(&peer, path, "runtime releases").await
+    }
+
+    pub async fn remote_check_basalt_prerequisites(
+        &self,
+        peer_id_or_slug: &str,
+    ) -> Result<bibulm_runtime::BasaltPrerequisites, String> {
+        let peer = self.require_manageable_peer(peer_id_or_slug).await?;
+        self.remote_get(
+            &peer,
+            "/link/v1/runtimes/basalt-prereqs",
+            "basalt prerequisites",
+        )
+        .await
     }
 
     pub async fn remote_install_runtime(

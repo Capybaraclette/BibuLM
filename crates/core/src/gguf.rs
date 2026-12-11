@@ -175,6 +175,9 @@ pub struct TensorMemorySummary {
     /// Excluded from `non_layer_hot_bytes` and `total_hot_bytes()` because llama.cpp streams them lazily from disk or keeps them on CPU.
     #[serde(default)]
     pub per_layer_embd_bytes: u64,
+    /// Vocabulary token embedding tensor bytes (`token_embd.weight`), kept in host RAM by Basalt.
+    #[serde(default)]
+    pub token_embd_bytes: u64,
     /// Total tensor bytes across all parsed shards.
     pub total_tensor_bytes: u64,
     /// Total parameter element count summed across tensors.
@@ -1183,7 +1186,7 @@ pub fn infer_quant_from_filename(path: &Path) -> Option<String> {
         "IQ3_M", "IQ4_NL", "IQ4_XS", "Q1_0", "Q2_K_XL", "Q2_K_S", "Q2_K", "Q2_0", "Q3_K_XL",
         "Q3_K_L", "Q3_K_M", "Q3_K_S", "Q4_K_XL", "Q4_K_M", "Q4_K_S", "Q4_0", "Q4_1", "Q5_K_XL",
         "Q5_K_M", "Q5_K_S", "Q5_0", "Q5_1", "Q6_K_XL", "Q6_K", "Q8_K_XL", "Q8_0", "NVFP4",
-        "MXFP4", "F8_E4M3", "BF16", "F16", "F32",
+        "MXFP4", "MXFP8", "F8_E4M3", "STQ", "EXL3", "FP8", "FP4", "INT8", "BF16", "F16", "F32",
     ];
     for q in KNOWN {
         if upper.contains(q) {

@@ -7,8 +7,8 @@ pub mod playground;
 pub mod quick_test;
 
 pub use llama_bench::{
-    LlamaBenchRequest, LlamaBenchRow, build_llama_bench_args, parse_llama_bench_json,
-    run_llama_bench,
+    LlamaBenchRequest, LlamaBenchRow, build_basalt_bench_args, build_llama_bench_args,
+    parse_basalt_bench_json, parse_llama_bench_json, run_basalt_bench, run_llama_bench,
 };
 pub use playground::{
     PlaygroundMessage, PlaygroundStreamChunk, PlaygroundTurnRequest, PlaygroundTurnResult,

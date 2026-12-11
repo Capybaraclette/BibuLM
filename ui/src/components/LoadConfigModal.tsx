@@ -29,7 +29,7 @@ import type {
   RopeScalingType,
   SplitMode,
 } from '../types';
-import { api, defaultLoadConfigForModel, formatBytes, formatMiB } from '../api';
+import { api, defaultLoadConfigForModel, formatBytes, formatMiB, getBasaltKvOptions, isBasaltRuntime } from '../api';
 import { Toggle } from './Toggle';
 import { LlamaFlagsCatalogPanel } from './LlamaFlagsCatalogPanel';
 import {
@@ -234,6 +234,52 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
 
   const effectiveCpuCores = remoteInspect?.cpu_logical_cores ?? cpuLogicalCores;
   const effectiveRuntimes = remoteInspect ? remoteInspect.runtimes : runtimes;
+  const isBasaltModel =
+    model.format === 'basalt' || model.path.toLowerCase().endsWith('.basalt');
+  const selectedRuntime =
+    effectiveRuntimes.find((r) => r.id === config.runtime_id) ??
+    effectiveRuntimes.find((r) => isBasaltRuntime(r) === isBasaltModel) ??
+    null;
+  const isBasaltEngine = isBasaltModel || isBasaltRuntime(selectedRuntime);
+  const basaltRuntimeMissing =
+    isBasaltModel && !effectiveRuntimes.some((r) => isBasaltRuntime(r));
+  const basaltKvMeta = getBasaltKvOptions(model.architecture);
+  const rawBasaltKv =
+    config.cli_flags?.['--kv']?.kind === 'value' ? config.cli_flags['--kv'].value : '';
+  const basaltKvValue = basaltKvMeta.options.some((o) => o.value === rawBasaltKv)
+    ? rawBasaltKv
+    : '';
+  const basaltSpecValue =
+    config.cli_flags?.['--spec']?.kind === 'value' ? config.cli_flags['--spec'].value : '';
+  const basaltGpuModeValue =
+    config.cli_flags?.['--gpu-mode']?.kind === 'value'
+      ? config.cli_flags['--gpu-mode'].value
+      : '';
+  const showBasaltGpuMode =
+    (config.devices ?? []).length > 1 ||
+    (config.devices ?? []).some((d) => d.toLowerCase() === 'all') ||
+    Boolean(basaltGpuModeValue);
+
+  useEffect(() => {
+    if (!isBasaltEngine || !rawBasaltKv) return;
+    if (!basaltKvMeta.options.some((o) => o.value === rawBasaltKv)) {
+      setConfig((prev) => {
+        const nextFlags = { ...(prev.cli_flags ?? {}) };
+        delete nextFlags['--kv'];
+        return { ...prev, cli_flags: nextFlags, cache_type_k: null, cache_type_v: null };
+      });
+    }
+  }, [isBasaltEngine, rawBasaltKv, model.architecture]);
+
+  useEffect(() => {
+    if (!isBasaltModel || config.runtime_id) return;
+    const match = effectiveRuntimes.find((r) => isBasaltRuntime(r));
+    if (match) {
+      setConfig((prev) =>
+        prev.runtime_id ? prev : { ...prev, runtime_id: match.id },
+      );
+    }
+  }, [isBasaltModel, config.runtime_id, effectiveRuntimes]);
   const effectiveDraftModels = remoteInspect
     ? remoteInspect.draft_models
     : localModels
@@ -349,7 +395,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
               )}
             </div>
             <p className="text-[11px] text-[var(--label-secondary)] mt-0.5">
-              {model.architecture ?? 'GGUF'} • {model.quantization ?? 'Unknown Quant'}
+              {model.architecture ?? (isBasaltModel ? 'BASALT' : 'GGUF')} • {model.quantization ?? 'Unknown Quant'}
               {model.is_moe &&
                 ` • MoE (${model.expert_count ?? '?'}E / ${model.expert_used_count ?? '?'}A)`}
               {model.has_mtp && ` • MTP (${model.mtp_layer_count || 1}L)`}
@@ -365,6 +411,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
         <MemoryPreviewCard
           estimate={estimate}
           config={config}
+          isBasalt={isBasaltEngine}
           guardrailLevel={effectiveGuardrail}
           limitDedicatedVram={settings.limit_offload_to_dedicated_vram}
           forceOverride={forceOverride}
@@ -376,6 +423,226 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
 
         {/* Scrollable Config Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 text-[12px] bg-[var(--bg-surface)]">
+          {basaltRuntimeMissing && (
+            <div className="rounded-xl bg-[var(--signal-amber-soft)] border border-[var(--signal-amber-border)] px-3.5 py-2.5 text-[12px] text-[var(--signal-amber)]">
+              No Basalt runtime is installed yet. Open the <strong>Runtime</strong> tab and install <strong>Basalt (.basalt · sm120/121)</strong> before loading this model.
+            </div>
+          )}
+
+          {isBasaltEngine ? (
+            <div className="space-y-4">
+              <div className="apple-card-inset p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--label-primary)]">
+                    Basalt Engine Configuration
+                  </span>
+                  <span className="apple-badge apple-badge-accent font-mono text-[10px]">
+                    Blackwell sm120/121 · MoE Tiering
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">Runtime</span>
+                    <select
+                      value={config.runtime_id ?? ''}
+                      onChange={(e) => patch({ runtime_id: e.target.value || null })}
+                      className="w-44 apple-select h-7"
+                    >
+                      <option value="">Auto-match Basalt</option>
+                      {effectiveRuntimes
+                        .filter((r) => isBasaltRuntime(r))
+                        .map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.tag} ({r.backend})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">Model Alias (--alias)</span>
+                    <input
+                      value={config.model_alias ?? ''}
+                      onChange={(e) => patch({ model_alias: e.target.value || null })}
+                      placeholder={model.id}
+                      className="w-44 bibulm-input h-7 font-mono"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">KV Quant (--kv)</span>
+                    <select
+                      value={basaltKvValue}
+                      onChange={(e) => {
+                        const nextFlags = { ...(config.cli_flags ?? {}) };
+                        if (e.target.value) {
+                          nextFlags['--kv'] = { kind: 'value', value: e.target.value };
+                        } else {
+                          delete nextFlags['--kv'];
+                        }
+                        patch({ cli_flags: nextFlags, cache_type_k: null, cache_type_v: null });
+                      }}
+                      className="w-44 apple-select h-7"
+                    >
+                      <option value="">Model Default ({basaltKvMeta.defaultKv})</option>
+                      {basaltKvMeta.options.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <NumberField
+                    label="Max Concurrent Slots (--max-running)"
+                    value={config.parallel_slots}
+                    onChange={(v) => patch({ parallel_slots: Math.max(1, v ?? 1) })}
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">GPU IDs (--gpu)</span>
+                    <input
+                      value={(config.devices ?? []).join(',')}
+                      onChange={(e) =>
+                        patch({
+                          devices: e.target.value
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        })
+                      }
+                      placeholder="0 (default) or 0,1 or all"
+                      className="w-44 bibulm-input h-7 font-mono"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">Spec Window (--spec)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={16}
+                      value={basaltSpecValue}
+                      onChange={(e) => {
+                        const nextFlags = { ...(config.cli_flags ?? {}) };
+                        const v = e.target.value.trim();
+                        if (v !== '') {
+                          nextFlags['--spec'] = { kind: 'value', value: v };
+                        } else {
+                          delete nextFlags['--spec'];
+                        }
+                        patch({ cli_flags: nextFlags });
+                      }}
+                      placeholder="Model default (0=off)"
+                      className="w-44 bibulm-input h-7 text-right font-mono tabular-nums"
+                    />
+                  </div>
+                  {showBasaltGpuMode && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--label-secondary)]">Multi-GPU Mode (--gpu-mode)</span>
+                      <select
+                        value={basaltGpuModeValue}
+                        onChange={(e) => {
+                          const nextFlags = { ...(config.cli_flags ?? {}) };
+                          if (e.target.value) {
+                            nextFlags['--gpu-mode'] = { kind: 'value', value: e.target.value };
+                          } else {
+                            delete nextFlags['--gpu-mode'];
+                          }
+                          patch({ cli_flags: nextFlags });
+                        }}
+                        className="w-44 apple-select h-7"
+                      >
+                        <option value="">Select mode…</option>
+                        <option value="peer">peer</option>
+                        <option value="split">split</option>
+                        <option value="tensor">tensor</option>
+                      </select>
+                    </div>
+                  )}
+                  {model.supports_vision && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-[var(--label-secondary)]">Enable Vision (--vision dynamic)</span>
+                      <Toggle
+                        checked={config.enable_vision}
+                        onChange={(v) => patch({ enable_vision: v })}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="font-semibold text-[var(--label-primary)]">
+                      Context Length (--max-context)
+                    </span>
+                    <span className="ml-2 text-[11px] text-[var(--label-tertiary)]">
+                      Model supports up to <code className="text-[var(--label-secondary)]">{maxCtx}</code>
+                    </span>
+                  </div>
+                  <input
+                    type="number"
+                    min={512}
+                    max={maxCtx}
+                    step={512}
+                    value={config.ctx_size}
+                    onChange={(e) =>
+                      patch({ ctx_size: Math.max(512, parseInt(e.target.value || '8192', 10)) })
+                    }
+                    className="w-28 bibulm-input h-7 text-right font-mono tabular-nums"
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={512}
+                  max={maxCtx}
+                  step={512}
+                  value={config.ctx_size}
+                  onChange={(e) => patch({ ctx_size: parseInt(e.target.value, 10) })}
+                  className="w-full"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {ctxPresets.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => patch({ ctx_size: c })}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums transition-colors cursor-pointer ${
+                        config.ctx_size === c
+                          ? 'bg-[var(--accent)] text-white font-medium'
+                          : 'bg-[var(--bg-control)] text-[var(--label-secondary)] hover:text-[var(--label-primary)]'
+                      }`}
+                    >
+                      {c >= 1024 ? `${c / 1024}K` : c}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <ReasoningSection
+                model={model}
+                config={config}
+                isRemote={Boolean(remoteTarget)}
+                onPatch={patch}
+              />
+
+              <div className="space-y-1">
+                <span className="text-[var(--label-secondary)]">
+                  Extra Basalt CLI Arguments (e.g. <code className="font-mono">--resident-budget-gib 32 --gpu-mode peer</code>)
+                </span>
+                <input
+                  value={extraArgsText}
+                  onChange={(e) => {
+                    setExtraArgsText(e.target.value);
+                    patch({
+                      extra_args: e.target.value.trim() ? [e.target.value.trim()] : [],
+                    });
+                  }}
+                  placeholder="e.g. --kv int8 --resident-experts --max-running 2"
+                  className="w-full bibulm-input h-7 font-mono"
+                />
+              </div>
+            </div>
+          ) : (
+            <>
           {model.is_moe && (
             <MoeOffloadSection
               config={config}
@@ -1045,6 +1312,8 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
               </div>
             </div>
           )}
+            </>
+          )}
 
           {/* Live CLI Command Preview / Manual CLI Override */}
           <div className="rounded-xl bg-[var(--bg-terminal)] border border-[var(--border-hairline)] p-3 space-y-2">
@@ -1053,8 +1322,8 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                 <Terminal className="w-3.5 h-3.5 text-[#409cff]" />
                 <span>
                   {config.custom_cli_args != null
-                    ? 'Manual llama-server Launch Arguments'
-                    : 'Generated llama-server Command Preview'}
+                    ? `Manual ${isBasaltEngine ? 'basalt serve' : 'llama-server'} Launch Arguments`
+                    : `Generated ${isBasaltEngine ? 'basalt serve' : 'llama-server'} Command Preview`}
                 </span>
                 {config.custom_cli_args != null && (
                   <span className="apple-badge apple-badge-amber text-[10px] py-0 px-1.5">

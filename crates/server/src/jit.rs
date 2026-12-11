@@ -27,6 +27,8 @@ pub struct LinkHardwareSnapshot {
     pub has_nvidia: bool,
     pub nvidia_cuda_major: Option<u32>,
     pub nvidia_cuda_minor: Option<u32>,
+    pub nvidia_sm_major: Option<u32>,
+    pub nvidia_sm_minor: Option<u32>,
     pub has_amd_gpu: bool,
     pub has_intel_gpu: bool,
     pub has_any_gpu: bool,
@@ -38,13 +40,19 @@ impl LinkHardwareSnapshot {
     /// Static hardware capabilities plus the current memory sample.
     pub fn from_monitor(hw: &mut HardwareMonitor, disabled_gpu_ids: &[u32]) -> Self {
         let prof = hw.profile();
-        let nv = prof.gpus.iter().find(|g| g.vendor == "NVIDIA");
+        let nv = prof
+            .gpus
+            .iter()
+            .find(|g| g.is_blackwell_sm12x())
+            .or_else(|| prof.gpus.iter().find(|g| g.vendor == "NVIDIA"));
         let mut snap = Self {
             gpu_summary: prof.format_summary(),
             cpu_logical_cores: prof.cpu.logical_cores as u32,
             has_nvidia: nv.is_some(),
             nvidia_cuda_major: nv.and_then(|g| g.cuda_version_major),
             nvidia_cuda_minor: nv.and_then(|g| g.cuda_version_minor),
+            nvidia_sm_major: nv.and_then(|g| g.compute_capability_major),
+            nvidia_sm_minor: nv.and_then(|g| g.compute_capability_minor),
             has_amd_gpu: prof.gpus.iter().any(|g| g.vendor == "AMD"),
             has_intel_gpu: prof.gpus.iter().any(|g| g.vendor == "Intel"),
             has_any_gpu: !prof.gpus.is_empty(),
@@ -70,12 +78,14 @@ impl LinkHardwareSnapshot {
         self.vram_sample_count = budget.sample_count;
     }
 
-    /// Hardware capabilities used to pick compatible `llama.cpp` runtime builds.
+    /// Hardware capabilities used to pick compatible `llama.cpp` / Basalt runtime builds.
     pub fn to_runtime_match_context(&self) -> bibulm_runtime::HardwareMatchContext {
         bibulm_runtime::HardwareMatchContext {
             has_nvidia: self.has_nvidia,
             nvidia_cuda_major: self.nvidia_cuda_major,
             nvidia_cuda_minor: self.nvidia_cuda_minor,
+            nvidia_sm_major: self.nvidia_sm_major,
+            nvidia_sm_minor: self.nvidia_sm_minor,
             has_amd_gpu: self.has_amd_gpu,
             has_intel_gpu: self.has_intel_gpu,
             has_any_gpu: self.has_any_gpu,
@@ -427,7 +437,7 @@ impl GatewayContext {
         let Some(local) = self.find_local_model(query).await else {
             return Err((
                 StatusCode::NOT_FOUND,
-                format!("No local GGUF model matching '{query}' found in library."),
+                format!("No local model matching '{query}' found in library."),
             ));
         };
 
@@ -443,6 +453,12 @@ impl GatewayContext {
                 c.mmproj_path = local.mmproj_path.clone();
                 c.ple_path = local.ple_path.clone();
                 c.offload_kv_cache = cfg_snap.default_offload_kv_cache;
+                if local.format == "basalt" {
+                    c.cache_type_k = None;
+                    c.cache_type_v = None;
+                    c.enable_vision = local.supports_vision;
+                    c.ctx_size = c.ctx_size.min(8192);
+                }
                 if let Some(max_ctx) = local.max_context_length {
                     c.ctx_size = c.ctx_size.min(max_ctx);
                 }
@@ -453,26 +469,19 @@ impl GatewayContext {
             load_cfg.model_alias = Some(local.id.clone());
         }
 
-        // 5. Resolve runtime binary (model-pinned > active default > latest installed)
+        // 5. Resolve runtime binary (model-pinned > matching engine active default > matching engine latest)
         let runtimes = self
             .db
             .list_runtimes()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let preferred_rt_id = load_cfg
-            .runtime_id
-            .as_deref()
-            .or(cfg_snap.active_runtime_id.as_deref());
-        let runtime = preferred_rt_id
-            .and_then(|id| runtimes.iter().find(|r| r.id == id))
-            .or_else(|| runtimes.first())
-            .cloned()
-            .ok_or_else(|| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "No llama.cpp runtime installed. Install a release in the Runtime tab first."
-                        .to_string(),
-                )
-            })?;
+        let runtime = bibulm_runtime::select_runtime_for_model(
+            &runtimes,
+            load_cfg.runtime_id.as_deref(),
+            cfg_snap.active_runtime_id.as_deref(),
+            &local.path,
+        )
+        .cloned()
+        .map_err(|msg| (StatusCode::SERVICE_UNAVAILABLE, msg))?;
 
         self.supervisor
             .push_log(
@@ -658,21 +667,14 @@ impl GatewayContext {
             .db
             .list_runtimes()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let preferred_rt_id = load_cfg
-            .runtime_id
-            .as_deref()
-            .or(cfg_snap.active_runtime_id.as_deref());
-        let runtime = preferred_rt_id
-            .and_then(|id| runtimes.iter().find(|r| r.id == id))
-            .or_else(|| runtimes.first())
-            .cloned()
-            .ok_or_else(|| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "No llama.cpp runtime installed. Install a release in the Runtime tab first."
-                        .to_string(),
-                )
-            })?;
+        let runtime = bibulm_runtime::select_runtime_for_model(
+            &runtimes,
+            load_cfg.runtime_id.as_deref(),
+            cfg_snap.active_runtime_id.as_deref(),
+            &local.path,
+        )
+        .cloned()
+        .map_err(|msg| (StatusCode::SERVICE_UNAVAILABLE, msg))?;
 
         self.supervisor
             .push_log(

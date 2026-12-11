@@ -1,7 +1,8 @@
-use crate::github::RuntimeBackendVariant;
+use crate::github::{HardwareMatchContext, RuntimeBackendVariant};
 use chrono::Utc;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use bibulm_core::{Database, DbError, InstalledRuntimeRecord};
 use std::fs::{self, File};
 use std::io;
@@ -24,7 +25,7 @@ pub enum InstallerError {
     Db(#[from] DbError),
     #[error("HTTP status {0} downloading {1}")]
     HttpStatus(u16, String),
-    #[error("Installed archive did not contain llama-server executable")]
+    #[error("Installed archive did not contain llama-server or basalt executable")]
     ServerBinaryNotFound,
     #[error("Invalid custom runtime executable path: {0}")]
     InvalidCustomPath(String),
@@ -35,6 +36,254 @@ pub struct InstallProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub stage: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasaltPrerequisites {
+    pub os: String,
+    pub arch: String,
+    pub os_supported: bool,
+    pub gpu_supported: bool,
+    pub gpu_sm_label: Option<String>,
+    pub cuda_driver_version: Option<String>,
+    pub cuda_driver_ok: bool,
+    pub cuda13_runtime_found: bool,
+    pub cuda13_runtime_source: Option<String>,
+    pub python_found: bool,
+    pub python_version: Option<String>,
+    pub python_ok: bool,
+    pub venv_ready: bool,
+}
+
+/// Checks host OS/arch, Blackwell `sm_120`/`sm_121` GPU, CUDA 13 driver + runtime DLLs/libs,
+/// Python 3.12+, and `.venv` readiness for Basalt.
+pub fn check_basalt_prerequisites(
+    runtimes_dir: &Path,
+    hw: &HardwareMatchContext,
+) -> BasaltPrerequisites {
+    let os = std::env::consts::OS.to_string();
+    let arch = std::env::consts::ARCH.to_string();
+    let os_supported = matches!(os.as_str(), "windows" | "linux")
+        && matches!(arch.as_str(), "x86_64" | "aarch64");
+
+    let gpu_supported = hw.has_blackwell_sm12x();
+    let gpu_sm_label = match (hw.nvidia_sm_major, hw.nvidia_sm_minor) {
+        (Some(maj), Some(min)) => Some(format!("sm_{maj}{min}")),
+        _ => None,
+    };
+
+    let cuda_driver_version = hw.nvidia_cuda_major.map(|maj| match hw.nvidia_cuda_minor {
+        Some(min) => format!("{maj}.{min}"),
+        None => format!("{maj}"),
+    });
+    let cuda_driver_ok = hw.nvidia_cuda_major.is_some_and(|maj| maj >= 13);
+
+    let cuda13_runtime_source = detect_cuda13_runtime_source(runtimes_dir);
+    let cuda13_runtime_found = cuda13_runtime_source.is_some();
+
+    let probed_py = probe_highest_python();
+    let (python_found, python_version, python_ok) = match probed_py {
+        Some((_, _, (maj, min, patch))) => (
+            true,
+            Some(format!("{maj}.{min}.{patch}")),
+            (maj, min) >= (3, 12),
+        ),
+        None => (false, None, false),
+    };
+
+    let venv_ready = has_ready_basalt_venv(runtimes_dir);
+
+    BasaltPrerequisites {
+        os,
+        arch,
+        os_supported,
+        gpu_supported,
+        gpu_sm_label,
+        cuda_driver_version,
+        cuda_driver_ok,
+        cuda13_runtime_found,
+        cuda13_runtime_source,
+        python_found,
+        python_version,
+        python_ok,
+        venv_ready,
+    }
+}
+
+fn dir_contains_cuda13_lib(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if cfg!(windows) {
+            name.starts_with("cudart64_13") && name.ends_with(".dll")
+        } else {
+            name.starts_with("libcudart.so.13")
+        }
+    })
+}
+
+fn detect_cuda13_runtime_source(runtimes_dir: &Path) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let arch_sub = if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "x64"
+        };
+        if let Ok(cuda_path) = std::env::var("CUDA_PATH")
+            && !cuda_path.trim().is_empty()
+        {
+            let root = PathBuf::from(cuda_path.trim());
+            for sub in [root.join("bin").join(arch_sub), root.join("bin")] {
+                if dir_contains_cuda13_lib(&sub) {
+                    return Some(sub.display().to_string());
+                }
+            }
+        }
+        let prog_files = std::env::var("ProgramFiles")
+            .unwrap_or_else(|_| r"C:\Program Files".to_string());
+        let toolkit_root = PathBuf::from(prog_files)
+            .join("NVIDIA GPU Computing Toolkit")
+            .join("CUDA");
+        if let Ok(entries) = fs::read_dir(&toolkit_root) {
+            let mut v13: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.starts_with("v13."))
+                })
+                .collect();
+            v13.sort();
+            v13.reverse();
+            for dir in v13 {
+                for sub in [dir.join("bin").join(arch_sub), dir.join("bin")] {
+                    if dir_contains_cuda13_lib(&sub) {
+                        return Some(sub.display().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for var in ["CUDA_HOME", "CUDA_PATH"] {
+            if let Ok(val) = std::env::var(var)
+                && !val.trim().is_empty()
+            {
+                let p = PathBuf::from(val.trim()).join("lib64");
+                if dir_contains_cuda13_lib(&p) {
+                    return Some(p.display().to_string());
+                }
+            }
+        }
+        if let Ok(ld) = std::env::var("LD_LIBRARY_PATH") {
+            for p in std::env::split_paths(&ld) {
+                if dir_contains_cuda13_lib(&p) {
+                    return Some(p.display().to_string());
+                }
+            }
+        }
+        for fixed in [
+            "/usr/local/cuda/lib64",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/lib64",
+        ] {
+            let p = Path::new(fixed);
+            if dir_contains_cuda13_lib(p) {
+                return Some(fixed.to_string());
+            }
+        }
+        if let Ok(entries) = fs::read_dir("/usr/local") {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("cuda-13"))
+                {
+                    let lib64 = p.join("lib64");
+                    if dir_contains_cuda13_lib(&lib64) {
+                        return Some(lib64.display().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Sibling llama.cpp CUDA 13 runtime directory managed by BibuLM
+    if let Ok(entries) = fs::read_dir(runtimes_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.contains("cuda-13"))
+                && dir_contains_cuda13_lib(&p)
+            {
+                return Some(format!("BibuLM runtime: {}", p.display()));
+            }
+        }
+    }
+
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&path_env) {
+            if dir_contains_cuda13_lib(&p) {
+                return Some(p.display().to_string());
+            }
+        }
+    }
+
+    None
+}
+
+fn has_ready_basalt_venv(runtimes_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(runtimes_dir) else {
+        return false;
+    };
+    let venv_py_rel: &[&str] = if cfg!(windows) {
+        &[".venv", "Scripts", "python.exe"]
+    } else {
+        &[".venv", "bin", "python"]
+    };
+    let has_venv = |dir: &Path| {
+        let mut p = dir.to_path_buf();
+        for seg in venv_py_rel {
+            p.push(seg);
+        }
+        p.is_file()
+    };
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !name.contains("basalt") {
+            continue;
+        }
+        if has_venv(&p) {
+            return true;
+        }
+        if let Ok(sub_entries) = fs::read_dir(&p) {
+            for sub in sub_entries.flatten() {
+                if sub.path().is_dir() && has_venv(&sub.path()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Downloads all zip archives in `variant` (e.g. main binary + companion `cudart` DLLs),
@@ -133,9 +382,21 @@ where
     let _ = fs::remove_dir_all(&temp_dir);
     extract_res?;
 
-    let server_exe = find_executable(&install_dir, &["llama-server.exe", "llama-server"])
+    let is_basalt = crate::github::is_basalt_backend(&variant.backend);
+    let server_candidates: &[&str] = if is_basalt {
+        &["basalt.exe", "basalt"]
+    } else {
+        &["llama-server.exe", "llama-server"]
+    };
+    let bench_candidates: &[&str] = if is_basalt {
+        &["basalt-bench.exe", "basalt-bench"]
+    } else {
+        &["llama-bench.exe", "llama-bench"]
+    };
+
+    let server_exe = find_executable(&install_dir, server_candidates)
         .ok_or(InstallerError::ServerBinaryNotFound)?;
-    let bench_exe = find_executable(&install_dir, &["llama-bench.exe", "llama-bench"]);
+    let bench_exe = find_executable(&install_dir, bench_candidates);
 
     // If llama-server was inside a nested folder while companion libs extracted to root, copy them alongside.
     if let Some(server_dir) = server_exe.parent()
@@ -147,6 +408,30 @@ where
     ensure_executable_permissions(&server_exe);
     if let Some(ref b) = bench_exe {
         ensure_executable_permissions(b);
+    }
+    if is_basalt {
+        for extra in [
+            "basalt-vision.exe",
+            "basalt-vision",
+            "basalt-device.exe",
+            "basalt-device",
+        ] {
+            if let Some(p) = find_executable(&install_dir, &[extra]) {
+                ensure_executable_permissions(&p);
+            }
+        }
+        on_progress(InstallProgress {
+            downloaded_bytes: total_bytes,
+            total_bytes,
+            stage: "Setting up Python 3.12+ environment (.venv)...".to_string(),
+        });
+        let root_for_venv = find_file_named(&install_dir, "requirements.txt")
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| install_dir.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            setup_basalt_python_venv(&root_for_venv);
+        })
+        .await;
     }
     clear_macos_quarantine(&install_dir, true);
 
@@ -174,7 +459,7 @@ where
     Ok(record)
 }
 
-/// Registers a user-provided local `llama-server.exe` binary (or folder containing it).
+/// Registers a user-provided local `llama-server` or `basalt` binary (or folder containing it).
 pub fn register_custom_runtime(
     db: &Database,
     display_name: String,
@@ -183,9 +468,13 @@ pub fn register_custom_runtime(
     let server_exe = if path.is_file() {
         path.to_path_buf()
     } else if path.is_dir() {
-        find_executable(path, &["llama-server.exe", "llama-server"]).ok_or_else(|| {
+        find_executable(
+            path,
+            &["llama-server.exe", "llama-server", "basalt.exe", "basalt"],
+        )
+        .ok_or_else(|| {
             InstallerError::InvalidCustomPath(format!(
-                "No llama-server executable found in {}",
+                "No llama-server or basalt executable found in {}",
                 path.display()
             ))
         })?
@@ -195,27 +484,42 @@ pub fn register_custom_runtime(
         ));
     };
 
+    let is_basalt = crate::github::is_basalt_executable(&server_exe);
     let install_dir = server_exe
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     ensure_executable_permissions(&server_exe);
     clear_macos_quarantine(&server_exe, false);
-    let bench_exe = find_executable(&install_dir, &["llama-bench.exe", "llama-bench"]).map(|p| {
+    let bench_candidates: &[&str] = if is_basalt {
+        &["basalt-bench.exe", "basalt-bench"]
+    } else {
+        &["llama-bench.exe", "llama-bench"]
+    };
+    let bench_exe = find_executable(&install_dir, bench_candidates).map(|p| {
         ensure_executable_permissions(&p);
         clear_macos_quarantine(&p, false);
         p.to_string_lossy().into_owned()
     });
     clear_macos_quarantine_dylibs(&install_dir);
-    let id = format!("custom-{}", &Uuid::new_v4().to_string()[..8]);
+    let id = format!(
+        "{}-{}",
+        if is_basalt { "basalt-custom" } else { "custom" },
+        &Uuid::new_v4().to_string()[..8]
+    );
 
     let record = InstalledRuntimeRecord {
         id,
         tag: "custom".to_string(),
-        backend: "custom".to_string(),
+        backend: if is_basalt {
+            "basalt-custom".to_string()
+        } else {
+            "custom".to_string()
+        },
         display_name: if display_name.trim().is_empty() {
             format!(
-                "Custom ({})",
+                "{} ({})",
+                if is_basalt { "Custom Basalt" } else { "Custom" },
                 install_dir
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -236,7 +540,7 @@ pub fn register_custom_runtime(
     Ok(record)
 }
 
-/// Resolves `llama-bench` executable path for an installed runtime record, falling back to
+/// Resolves `llama-bench` / `basalt-bench` executable path for an installed runtime record, falling back to
 /// scanning `install_dir` / `server_exe` parent for runtimes installed before `bench_exe` discovery.
 pub fn resolve_bench_exe(rec: &InstalledRuntimeRecord) -> Option<PathBuf> {
     if let Some(ref b) = rec.bench_exe {
@@ -245,23 +549,72 @@ pub fn resolve_bench_exe(rec: &InstalledRuntimeRecord) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    let candidates: &[&str] = if crate::github::is_basalt_runtime(&rec.backend, Path::new(&rec.server_exe)) {
+        &["basalt-bench.exe", "basalt-bench"]
+    } else {
+        &["llama-bench.exe", "llama-bench"]
+    };
     if let Some(parent) = Path::new(&rec.server_exe).parent()
-        && let Some(found) = find_executable(parent, &["llama-bench.exe", "llama-bench"])
+        && let Some(found) = find_executable(parent, candidates)
     {
         return Some(found);
     }
     let dir = Path::new(&rec.install_dir);
     if dir.is_dir() {
-        return find_executable(dir, &["llama-bench.exe", "llama-bench"]);
+        return find_executable(dir, candidates);
     }
     None
+}
+
+/// Selects the best installed runtime matching `model_path` (`.basalt` -> Basalt, `.gguf` -> llama.cpp).
+pub fn select_runtime_for_model<'a>(
+    runtimes: &'a [InstalledRuntimeRecord],
+    explicit_id: Option<&str>,
+    active_id: Option<&str>,
+    model_path: &Path,
+) -> Result<&'a InstalledRuntimeRecord, String> {
+    if let Some(id) = explicit_id
+        && let Some(rt) = runtimes.iter().find(|r| r.id == id)
+    {
+        return Ok(rt);
+    }
+
+    let model_is_basalt = model_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
+
+    let matching: Vec<&InstalledRuntimeRecord> = runtimes
+        .iter()
+        .filter(|r| {
+            crate::github::is_basalt_runtime(&r.backend, Path::new(&r.server_exe))
+                == model_is_basalt
+        })
+        .collect();
+
+    if let Some(id) = active_id
+        && let Some(rt) = matching.iter().copied().find(|r| r.id == id)
+    {
+        return Ok(rt);
+    }
+    if let Some(rt) = matching.into_iter().next() {
+        return Ok(rt);
+    }
+
+    if model_is_basalt {
+        Err("No Basalt runtime installed. Open the Runtime tab to install Basalt (recommended for NVIDIA Blackwell sm120/121 GPUs) or add a custom basalt binary.".to_string())
+    } else {
+        Err("No llama.cpp runtime installed. Open the Runtime tab to download an official ggml-org/llama.cpp build or add a custom llama-server binary.".to_string())
+    }
 }
 
 /// Normalizes a runtime backend identifier to its runtime family so versioned backends
 /// (e.g. `cuda-12.4` and `cuda-13.1`, or `cpu-avx2` and `cpu`) count as the same runtime.
 pub fn runtime_family(backend: &str) -> &str {
     let b = backend.trim();
-    if b.eq_ignore_ascii_case("cuda")
+    if b.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("basalt")) {
+        "basalt"
+    } else if b.eq_ignore_ascii_case("cuda")
         || b.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("cuda-"))
     {
         "cuda"
@@ -577,6 +930,137 @@ fn ensure_executable_permissions(path: &Path) {
     let _ = path;
 }
 
+fn find_file_named(dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && let Some(found) = find_file_named(&p, name)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort creation of `.venv` with `requirements.txt` for Basalt Python server dependencies.
+/// Logs warnings on failure instead of aborting installation so offline/custom setups still register.
+fn setup_basalt_python_venv(archive_root: &Path) {
+    let req_txt = archive_root.join("requirements.txt");
+    if !req_txt.is_file() {
+        return;
+    }
+    let venv_dir = archive_root.join(".venv");
+    let venv_pip = if cfg!(windows) {
+        venv_dir.join("Scripts").join("pip.exe")
+    } else {
+        venv_dir.join("bin").join("pip")
+    };
+    if venv_pip.is_file() {
+        return;
+    }
+
+    let Some((py_bin, prefix_args)) = find_python_312_executable() else {
+        tracing::warn!(
+            "Python 3.12+ not found on PATH; skipping automatic Basalt .venv setup in {}",
+            archive_root.display()
+        );
+        return;
+    };
+
+    let mut mk_venv = std::process::Command::new(&py_bin);
+    mk_venv.args(&prefix_args).args(["-m", "venv"]).arg(&venv_dir);
+    hide_console_window(&mut mk_venv);
+    match mk_venv.status() {
+        Ok(st) if st.success() => {}
+        other => {
+            tracing::warn!("Basalt venv creation failed ({other:?})");
+            return;
+        }
+    }
+
+    if venv_pip.is_file() {
+        let mut pip_cmd = std::process::Command::new(&venv_pip);
+        pip_cmd.args(["install", "--disable-pip-version-check", "-r"]).arg(&req_txt);
+        hide_console_window(&mut pip_cmd);
+        if let Ok(st) = pip_cmd.status()
+            && !st.success()
+        {
+            tracing::warn!("Basalt pip install -r requirements.txt exited with {st}");
+        }
+    }
+}
+
+fn probe_highest_python() -> Option<(String, Vec<&'static str>, (u32, u32, u32))> {
+    let candidates: &[(&str, &[&str])] = if cfg!(windows) {
+        &[
+            ("py", &["-3.13"]),
+            ("py", &["-3.12"]),
+            ("python3.13", &[]),
+            ("python3.12", &[]),
+            ("python3", &[]),
+            ("python", &[]),
+        ]
+    } else {
+        &[
+            ("python3.13", &[]),
+            ("python3.12", &[]),
+            ("python3", &[]),
+            ("python", &[]),
+        ]
+    };
+    let mut best: Option<(String, Vec<&'static str>, (u32, u32, u32))> = None;
+    for (bin, prefix) in candidates {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(*prefix).args([
+            "-c",
+            "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')",
+        ]);
+        hide_console_window(&mut cmd);
+        let Ok(out) = cmd.output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let mut parts = s.trim().split('.');
+        let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(maj), Ok(min), Ok(patch)) = (a.parse::<u32>(), b.parse::<u32>(), c.parse::<u32>())
+        else {
+            continue;
+        };
+        let ver = (maj, min, patch);
+        if best.as_ref().is_none_or(|(_, _, cur)| ver > *cur) {
+            best = Some(((*bin).to_string(), prefix.to_vec(), ver));
+        }
+    }
+    best
+}
+
+fn find_python_312_executable() -> Option<(String, Vec<&'static str>)> {
+    let (bin, prefix, (maj, min, _)) = probe_highest_python()?;
+    ((maj, min) >= (3, 12)).then_some((bin, prefix))
+}
+
+fn hide_console_window(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
 fn find_executable(dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
     for c in candidates {
         let direct = dir.join(c);
@@ -792,8 +1276,59 @@ mod tests {
         assert_eq!(runtime_family("cpu"), "cpu");
         assert_eq!(runtime_family("cpu-avx2"), "cpu");
         assert_eq!(runtime_family("cpu-avx512"), "cpu");
+        assert_eq!(runtime_family("basalt-cuda13-sm120"), "basalt");
+        assert_eq!(runtime_family("basalt-cuda13-sm121"), "basalt");
         assert_eq!(runtime_family("vulkan"), "vulkan");
         assert_eq!(runtime_family("rocm"), "rocm");
+    }
+
+    #[test]
+    fn select_runtime_for_model_matches_basalt_and_gguf_separately() {
+        let tmp = std::env::temp_dir().join(format!("bibulm_select_rt_{}", Uuid::new_v4()));
+        let llama_rt = make_record("b5300-cuda-13.1", "cuda-13.1", &tmp.join("llama"), "2026-01-01T00:00:00Z", false);
+        let basalt_rt = InstalledRuntimeRecord {
+            id: "basalt-v0.7.3-sm120".into(),
+            tag: "v0.7.3".into(),
+            backend: "basalt-cuda13-sm120".into(),
+            display_name: "Basalt sm120".into(),
+            install_dir: tmp.join("basalt").to_string_lossy().into_owned(),
+            server_exe: tmp.join("basalt/bin/basalt.exe").to_string_lossy().into_owned(),
+            bench_exe: None,
+            is_custom: false,
+            installed_at: "2026-01-02T00:00:00Z".into(),
+            release_notes: None,
+            size_bytes: 100,
+        };
+        let runtimes = vec![llama_rt.clone(), basalt_rt.clone()];
+
+        let picked_basalt = select_runtime_for_model(
+            &runtimes,
+            None,
+            Some(&llama_rt.id),
+            Path::new("C:/models/Qwen4.basalt"),
+        )
+        .unwrap();
+        assert_eq!(picked_basalt.id, basalt_rt.id);
+
+        let picked_gguf = select_runtime_for_model(
+            &runtimes,
+            None,
+            Some(&basalt_rt.id),
+            Path::new("C:/models/Qwen4.gguf"),
+        )
+        .unwrap();
+        assert_eq!(picked_gguf.id, llama_rt.id);
+
+        let err = select_runtime_for_model(
+            &[llama_rt],
+            None,
+            None,
+            Path::new("C:/models/Qwen4.basalt"),
+        )
+        .unwrap_err();
+        assert!(err.contains("No Basalt runtime installed"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -834,6 +1369,53 @@ mod tests {
         assert!(remaining.contains(&"b5100-vulkan".to_string()));
         assert!(remaining.contains(&"custom-1".to_string()));
         assert_eq!(remaining.len(), 3);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_basalt_prerequisites_reports_gpu_cuda_and_venv_from_runtimes_dir() {
+        let tmp = std::env::temp_dir().join(format!("bibulm_prereqs_{}", Uuid::new_v4()));
+        let basalt_venv_scripts = if cfg!(windows) {
+            tmp.join("basalt-v0.7.3-sm120")
+                .join("basalt-v0.7.3-windows-x64")
+                .join(".venv")
+                .join("Scripts")
+        } else {
+            tmp.join("basalt-v0.7.3-sm120")
+                .join("basalt-v0.7.3-linux-x64")
+                .join(".venv")
+                .join("bin")
+        };
+        fs::create_dir_all(&basalt_venv_scripts).unwrap();
+        let py_stub = basalt_venv_scripts.join(if cfg!(windows) { "python.exe" } else { "python" });
+        fs::write(&py_stub, b"stub").unwrap();
+
+        let cuda13_dir = tmp.join("b13171-cuda-13.5");
+        fs::create_dir_all(&cuda13_dir).unwrap();
+        let dll_stub = cuda13_dir.join(if cfg!(windows) {
+            "cudart64_13.dll"
+        } else {
+            "libcudart.so.13"
+        });
+        fs::write(&dll_stub, b"stub").unwrap();
+
+        let hw = HardwareMatchContext {
+            has_nvidia: true,
+            nvidia_sm_major: Some(12),
+            nvidia_sm_minor: Some(0),
+            nvidia_cuda_major: Some(13),
+            nvidia_cuda_minor: Some(0),
+            ..HardwareMatchContext::default()
+        };
+
+        let prereqs = check_basalt_prerequisites(&tmp, &hw);
+        assert!(prereqs.gpu_supported);
+        assert_eq!(prereqs.gpu_sm_label.as_deref(), Some("sm_120"));
+        assert!(prereqs.cuda_driver_ok);
+        assert_eq!(prereqs.cuda_driver_version.as_deref(), Some("13.0"));
+        assert!(prereqs.cuda13_runtime_found);
+        assert!(prereqs.venv_ready);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -8,7 +8,7 @@ import type {
   LoadedModelInfo,
   LocalModelEntry,
 } from '../../types';
-import { api, formatBytes } from '../../api';
+import { api, formatBytes, getBasaltKvOptions, isBasaltRuntime } from '../../api';
 import { fileNameOnly } from '../load-config/FieldPrimitives';
 
 interface MatrixBenchTabProps {
@@ -33,6 +33,13 @@ function parseStringList(raw: string, fallback: string[]): string[] {
     .map((s) => s.trim())
     .filter(Boolean);
   return items.length > 0 ? items : fallback;
+}
+
+function parseOptionalIntList(raw: string): number[] {
+  return raw
+    .split(',')
+    .map((s) => parseInt(s.trim(), 10))
+    .filter((n) => Number.isFinite(n) && n > 0);
 }
 
 export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
@@ -73,9 +80,20 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
   const [batchSizeRaw, setBatchSizeRaw] = useState('');
   const [plePath, setPlePath] = useState<string | null>(null);
 
+  // Basalt benchmark controls
+  const [basaltPrefillRaw, setBasaltPrefillRaw] = useState('4096, 16384');
+  const [basaltFixtures, setBasaltFixtures] = useState<string[]>(['conv', 'struct', 'prose']);
+  const [basaltKv, setBasaltKv] = useState('');
+  const [basaltSpecRaw, setBasaltSpecRaw] = useState('');
+  const [basaltMaxCtxRaw, setBasaltMaxCtxRaw] = useState('');
+  const [basaltGpuRaw, setBasaltGpuRaw] = useState('');
+  const [basaltReps, setBasaltReps] = useState(1);
+  const [basaltExtraArgsRaw, setBasaltExtraArgsRaw] = useState('');
+
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [rows, setRows] = useState<LlamaBenchRow[]>([]);
+  const [lastRunWasBasalt, setLastRunWasBasalt] = useState(false);
 
   useEffect(() => {
     if (!selectedModelId && defaultModelId) setSelectedModelId(defaultModelId);
@@ -90,9 +108,40 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
     [localModels, selectedModelId],
   );
 
+  const isBasaltModel = Boolean(
+    chosenModel &&
+      (chosenModel.format === 'basalt' || chosenModel.path.toLowerCase().endsWith('.basalt')),
+  );
+
+  const basaltKvMeta = getBasaltKvOptions(chosenModel?.architecture);
+
+  useEffect(() => {
+    if (!isBasaltModel || !basaltKv) return;
+    if (!basaltKvMeta.options.some((o) => o.value === basaltKv)) {
+      setBasaltKv('');
+    }
+  }, [isBasaltModel, basaltKv, chosenModel?.architecture]);
+
+  const compatibleRuntimes = useMemo(
+    () => runtimes.filter((r) => isBasaltRuntime(r) === isBasaltModel),
+    [runtimes, isBasaltModel],
+  );
+
+  useEffect(() => {
+    if (compatibleRuntimes.length === 0) return;
+    if (!compatibleRuntimes.some((r) => r.id === selectedRuntimeId)) {
+      const preferred =
+        compatibleRuntimes.find((r) => r.bench_exe)?.id ?? compatibleRuntimes[0].id;
+      setSelectedRuntimeId(preferred);
+    }
+  }, [compatibleRuntimes, selectedRuntimeId]);
+
   const chosenRuntime = useMemo(
-    () => runtimes.find((r) => r.id === selectedRuntimeId) ?? null,
-    [runtimes, selectedRuntimeId],
+    () =>
+      compatibleRuntimes.find((r) => r.id === selectedRuntimeId) ??
+      compatibleRuntimes[0] ??
+      null,
+    [compatibleRuntimes, selectedRuntimeId],
   );
 
   useEffect(() => {
@@ -145,25 +194,56 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
 
     const parsedThreads = parseInt(threadsRaw.trim(), 10);
     const parsedBatch = parseInt(batchSizeRaw.trim(), 10);
+    const parsedSpec = parseInt(basaltSpecRaw.trim(), 10);
+    const parsedMaxCtx = parseInt(basaltMaxCtxRaw.trim(), 10);
+    const useBasalt = isBasaltModel || isBasaltRuntime(chosenRuntime);
 
     try {
-      const result = await api.runLlamaBenchMatrix(selectedRuntimeId || null, {
-        model_path: chosenModel.path,
-        model_id: chosenModel.id,
-        runtime_tag: chosenRuntime?.tag ?? 'active',
-        prompt_sizes: parseIntList(promptSizesRaw, [128, 512]),
-        gen_sizes: parseIntList(genSizesRaw, [64, 128]),
-        n_gpu_layers: parseIntList(nglRaw, [99]),
-        flash_attn: flashAttnList,
-        cache_types_k: parseStringList(cacheTypesKRaw, ['f16']),
-        cache_types_v: ['f16'],
-        threads: Number.isFinite(parsedThreads) && parsedThreads > 0 ? parsedThreads : null,
-        batch_size: Number.isFinite(parsedBatch) && parsedBatch > 0 ? parsedBatch : null,
-        ubatch_size: null,
-        repetitions: Math.max(1, repetitions),
-        ple_path: plePath || null,
-        extra_args: [],
-      });
+      const result = await api.runLlamaBenchMatrix(
+        chosenRuntime?.id ?? (selectedRuntimeId || null),
+        useBasalt
+          ? {
+              model_path: chosenModel.path,
+              model_id: chosenModel.id,
+              runtime_tag: chosenRuntime?.tag ?? 'active',
+              prompt_sizes: parseOptionalIntList(basaltPrefillRaw),
+              gen_sizes: [],
+              n_gpu_layers: [],
+              flash_attn: [],
+              cache_types_k: [],
+              cache_types_v: [],
+              threads: null,
+              batch_size: null,
+              ubatch_size: null,
+              repetitions: Math.max(1, basaltReps),
+              ple_path: null,
+              extra_args: basaltExtraArgsRaw.trim() ? [basaltExtraArgsRaw.trim()] : [],
+              basalt_fixtures: basaltFixtures,
+              basalt_kv: basaltKv || null,
+              basalt_spec: Number.isFinite(parsedSpec) && parsedSpec >= 0 ? parsedSpec : null,
+              basalt_max_context:
+                Number.isFinite(parsedMaxCtx) && parsedMaxCtx > 0 ? parsedMaxCtx : null,
+              basalt_gpu: basaltGpuRaw.trim() || null,
+            }
+          : {
+              model_path: chosenModel.path,
+              model_id: chosenModel.id,
+              runtime_tag: chosenRuntime?.tag ?? 'active',
+              prompt_sizes: parseIntList(promptSizesRaw, [128, 512]),
+              gen_sizes: parseIntList(genSizesRaw, [64, 128]),
+              n_gpu_layers: parseIntList(nglRaw, [99]),
+              flash_attn: flashAttnList,
+              cache_types_k: parseStringList(cacheTypesKRaw, ['f16']),
+              cache_types_v: ['f16'],
+              threads: Number.isFinite(parsedThreads) && parsedThreads > 0 ? parsedThreads : null,
+              batch_size: Number.isFinite(parsedBatch) && parsedBatch > 0 ? parsedBatch : null,
+              ubatch_size: null,
+              repetitions: Math.max(1, repetitions),
+              ple_path: plePath || null,
+              extra_args: [],
+            },
+      );
+      setLastRunWasBasalt(useBasalt);
       setRows(result);
     } catch (e) {
       setError(String(e));
@@ -172,7 +252,14 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
     }
   };
 
+  const toggleBasaltFixture = (fx: string) => {
+    setBasaltFixtures((prev) =>
+      prev.includes(fx) ? prev.filter((x) => x !== fx) : [...prev, fx],
+    );
+  };
+
   const maxSpeed = Math.max(...rows.map((r) => r.avg_ts), 1);
+  const showDraftCols = rows.some((r) => r.accept_pct != null || r.draft_len != null);
 
   return (
     <div className="space-y-4">
@@ -181,23 +268,48 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
           <div>
             <div className="text-[13px] font-semibold text-[var(--label-primary)] flex items-center gap-1.5">
               <BarChart3 className="w-4 h-4 text-[var(--accent-text)]" />
-              <span>llama-bench Sweep Matrix</span>
+              <span>{isBasaltModel ? 'basalt-bench Suite' : 'llama-bench Sweep Matrix'}</span>
             </div>
             <div className="text-[11px] text-[var(--label-secondary)] mt-0.5">
-              Runs official <code className="font-mono text-[var(--label-primary)]">llama-bench -o json</code>{' '}
-              sweeps across prompt sizes, generation lengths, GPU layers, Flash Attention, and KV
-              quantization.
+              {isBasaltModel ? (
+                <>
+                  Runs native <code className="font-mono text-[var(--label-primary)]">basalt-bench -o json</code>{' '}
+                  across decode fixtures (<code className="font-mono">conv, struct, prose</code>) and
+                  prefill depths with speculative acceptance stats.
+                </>
+              ) : (
+                <>
+                  Runs official <code className="font-mono text-[var(--label-primary)]">llama-bench -o json</code>{' '}
+                  sweeps across prompt sizes, generation lengths, GPU layers, Flash Attention, and KV
+                  quantization.
+                </>
+              )}
             </div>
           </div>
 
           <button
             type="button"
             onClick={handleRunMatrix}
-            disabled={!chosenModel || running || !chosenRuntime?.bench_exe}
+            disabled={
+              !chosenModel ||
+              running ||
+              !chosenRuntime?.bench_exe ||
+              (isBasaltModel &&
+                basaltFixtures.length === 0 &&
+                parseOptionalIntList(basaltPrefillRaw).length === 0)
+            }
             className="bibulm-btn-primary px-4 font-semibold"
           >
             {running ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-            <span>{running ? 'Running Matrix…' : 'Run llama-bench Sweep'}</span>
+            <span>
+              {running
+                ? isBasaltModel
+                  ? 'Running basalt-bench…'
+                  : 'Running Matrix…'
+                : isBasaltModel
+                  ? 'Run basalt-bench'
+                  : 'Run llama-bench Sweep'}
+            </span>
           </button>
         </div>
 
@@ -209,7 +321,7 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
             </label>
             {localModels.length === 0 ? (
               <div className="apple-card-inset flex items-center justify-between p-2 text-[var(--label-secondary)]">
-                <span>No local GGUF models indexed.</span>
+                <span>No local GGUF or Basalt models indexed.</span>
                 <button
                   type="button"
                   onClick={onOpenQuickLoad}
@@ -226,7 +338,8 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
               >
                 {localModels.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.display_name} ({m.quantization ?? 'GGUF'} · {formatBytes(m.size_bytes)})
+                    {m.display_name} ({m.format === 'basalt' ? 'BASALT' : 'GGUF'} ·{' '}
+                    {m.quantization ?? 'Auto'} · {formatBytes(m.size_bytes)})
                   </option>
                 ))}
               </select>
@@ -235,24 +348,32 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
 
           <div className="space-y-1">
             <label className="text-[11px] text-[var(--label-secondary)] font-medium flex items-center justify-between">
-              <span>llama.cpp Runtime</span>
+              <span>{isBasaltModel ? 'Basalt Runtime' : 'llama.cpp Runtime'}</span>
               {chosenRuntime && (
                 <span
                   className={`apple-badge font-mono text-[10px] py-0 px-1.5 ${
                     chosenRuntime.bench_exe ? 'apple-badge-green' : 'apple-badge-amber'
                   }`}
                 >
-                  {chosenRuntime.bench_exe ? 'llama-bench ready' : 'bench_exe missing'}
+                  {chosenRuntime.bench_exe
+                    ? isBasaltModel
+                      ? 'basalt-bench ready'
+                      : 'llama-bench ready'
+                    : 'bench_exe missing'}
                 </span>
               )}
             </label>
             <select
-              value={selectedRuntimeId}
+              value={chosenRuntime?.id ?? ''}
               onChange={(e) => setSelectedRuntimeId(e.target.value)}
               className="w-full apple-select"
             >
-              {runtimes.length === 0 && <option value="">No runtime installed</option>}
-              {runtimes.map((r) => (
+              {compatibleRuntimes.length === 0 && (
+                <option value="">
+                  {isBasaltModel ? 'No Basalt runtime installed' : 'No llama.cpp runtime installed'}
+                </option>
+              )}
+              {compatibleRuntimes.map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.display_name} ({r.backend} · {r.tag})
                 </option>
@@ -266,8 +387,9 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
               The selected runtime (<code className="font-mono">{chosenRuntime.tag}</code>) does not
-              contain a <code className="font-mono">llama-bench</code> binary. Install or update a
-              runtime release that bundles <code className="font-mono">llama-bench</code>.
+              contain a{' '}
+              <code className="font-mono">{isBasaltModel ? 'basalt-bench' : 'llama-bench'}</code>{' '}
+              binary. Install or update a runtime release that bundles it.
             </span>
           </div>
         )}
@@ -334,102 +456,218 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
           );
         })()}
 
-        {/* Sweep Grid Parameters */}
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 text-[12px]">
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--label-secondary)]">Prompt sizes (-p)</label>
-            <input
-              value={promptSizesRaw}
-              onChange={(e) => setPromptSizesRaw(e.target.value)}
-              placeholder="128, 512"
-              className="w-full bibulm-input font-mono"
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--label-secondary)]">Gen sizes (-n)</label>
-            <input
-              value={genSizesRaw}
-              onChange={(e) => setGenSizesRaw(e.target.value)}
-              placeholder="64, 128"
-              className="w-full bibulm-input font-mono"
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--label-secondary)]">GPU layers (-ngl)</label>
-            <input
-              value={nglRaw}
-              onChange={(e) => setNglRaw(e.target.value)}
-              placeholder="0, 32, 99"
-              className="w-full bibulm-input font-mono"
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--label-secondary)]">KV type_k (-ctk)</label>
-            <input
-              value={cacheTypesKRaw}
-              onChange={(e) => setCacheTypesKRaw(e.target.value)}
-              placeholder="f16, q8_0"
-              className="w-full bibulm-input font-mono"
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--label-secondary)]">Flash Attn (-fa)</label>
-            <div className="h-[30px] px-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] flex items-center gap-3">
-              <label className="flex items-center gap-1 cursor-pointer text-[11px] text-[var(--label-primary)]">
+        {isBasaltModel ? (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 text-[12px]">
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">
+                  Prefill depths (-p)
+                </label>
                 <input
-                  type="checkbox"
-                  checked={faOff}
-                  onChange={(e) => setFaOff(e.target.checked)}
-                  className="accent-[var(--accent)]"
+                  value={basaltPrefillRaw}
+                  onChange={(e) => setBasaltPrefillRaw(e.target.value)}
+                  placeholder="4096, 16384"
+                  className="w-full bibulm-input font-mono"
                 />
-                Off
-              </label>
-              <label className="flex items-center gap-1 cursor-pointer text-[11px] text-[var(--label-primary)]">
+              </div>
+              <div className="space-y-1 lg:col-span-2">
+                <label className="text-[11px] text-[var(--label-secondary)]">
+                  Decode fixtures (-t)
+                </label>
+                <div className="h-[30px] px-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] flex items-center gap-3">
+                  {['conv', 'struct', 'prose', 'grammar'].map((fx) => (
+                    <label
+                      key={fx}
+                      className="flex items-center gap-1 cursor-pointer text-[11px] text-[var(--label-primary)] font-mono"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={basaltFixtures.includes(fx)}
+                        onChange={() => toggleBasaltFixture(fx)}
+                        className="accent-[var(--accent)]"
+                      />
+                      {fx}
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">KV format (--kv)</label>
+                <select
+                  value={basaltKv}
+                  onChange={(e) => setBasaltKv(e.target.value)}
+                  className="w-full apple-select"
+                >
+                  <option value="">Model default ({basaltKvMeta.defaultKv})</option>
+                  {basaltKvMeta.options.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">
+                  Spec window (--spec)
+                </label>
                 <input
-                  type="checkbox"
-                  checked={faOn}
-                  onChange={(e) => setFaOn(e.target.checked)}
-                  className="accent-[var(--accent)]"
+                  type="number"
+                  min={0}
+                  max={16}
+                  value={basaltSpecRaw}
+                  onChange={(e) => setBasaltSpecRaw(e.target.value)}
+                  placeholder="Default (8)"
+                  className="w-full bibulm-input font-mono text-right tabular-nums"
                 />
-                On
-              </label>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">
+                  Repetitions (-r)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={basaltReps}
+                  onChange={(e) => setBasaltReps(parseInt(e.target.value || '1', 10))}
+                  className="w-full bibulm-input font-mono text-right tabular-nums"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[12px]">
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">
+                  Max Context (--max-context)
+                </label>
+                <input
+                  value={basaltMaxCtxRaw}
+                  onChange={(e) => setBasaltMaxCtxRaw(e.target.value)}
+                  placeholder="Auto (sized to fixtures)"
+                  className="w-full bibulm-input h-7 font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">GPUs (--gpu)</label>
+                <input
+                  value={basaltGpuRaw}
+                  onChange={(e) => setBasaltGpuRaw(e.target.value)}
+                  placeholder="0 (default) or 0,1 or all"
+                  className="w-full bibulm-input h-7 font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">
+                  Extra Engine Args (after --)
+                </label>
+                <input
+                  value={basaltExtraArgsRaw}
+                  onChange={(e) => setBasaltExtraArgsRaw(e.target.value)}
+                  placeholder="e.g. --vram-reserve-mib 512"
+                  className="w-full bibulm-input h-7 font-mono"
+                />
+              </div>
             </div>
           </div>
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--label-secondary)]">Repetitions (-r)</label>
-            <input
-              type="number"
-              min={1}
-              max={10}
-              value={repetitions}
-              onChange={(e) => setRepetitions(parseInt(e.target.value || '3', 10))}
-              className="w-full bibulm-input font-mono text-right tabular-nums"
-            />
-          </div>
-        </div>
+        ) : (
+          <>
+            {/* Sweep Grid Parameters */}
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 text-[12px]">
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">Prompt sizes (-p)</label>
+                <input
+                  value={promptSizesRaw}
+                  onChange={(e) => setPromptSizesRaw(e.target.value)}
+                  placeholder="128, 512"
+                  className="w-full bibulm-input font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">Gen sizes (-n)</label>
+                <input
+                  value={genSizesRaw}
+                  onChange={(e) => setGenSizesRaw(e.target.value)}
+                  placeholder="64, 128"
+                  className="w-full bibulm-input font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">GPU layers (-ngl)</label>
+                <input
+                  value={nglRaw}
+                  onChange={(e) => setNglRaw(e.target.value)}
+                  placeholder="0, 32, 99"
+                  className="w-full bibulm-input font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">KV type_k (-ctk)</label>
+                <input
+                  value={cacheTypesKRaw}
+                  onChange={(e) => setCacheTypesKRaw(e.target.value)}
+                  placeholder="f16, q8_0"
+                  className="w-full bibulm-input font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">Flash Attn (-fa)</label>
+                <div className="h-[30px] px-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] flex items-center gap-3">
+                  <label className="flex items-center gap-1 cursor-pointer text-[11px] text-[var(--label-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={faOff}
+                      onChange={(e) => setFaOff(e.target.checked)}
+                      className="accent-[var(--accent)]"
+                    />
+                    Off
+                  </label>
+                  <label className="flex items-center gap-1 cursor-pointer text-[11px] text-[var(--label-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={faOn}
+                      onChange={(e) => setFaOn(e.target.checked)}
+                      className="accent-[var(--accent)]"
+                    />
+                    On
+                  </label>
+                </div>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">Repetitions (-r)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={repetitions}
+                  onChange={(e) => setRepetitions(parseInt(e.target.value || '3', 10))}
+                  className="w-full bibulm-input font-mono text-right tabular-nums"
+                />
+              </div>
+            </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-[12px]">
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--label-secondary)]">Threads (optional)</label>
-            <input
-              value={threadsRaw}
-              onChange={(e) => setThreadsRaw(e.target.value)}
-              placeholder="Auto"
-              className="w-full bibulm-input h-7 font-mono"
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--label-secondary)]">
-              Batch size (optional)
-            </label>
-            <input
-              value={batchSizeRaw}
-              onChange={(e) => setBatchSizeRaw(e.target.value)}
-              placeholder="Auto"
-              className="w-full bibulm-input h-7 font-mono"
-            />
-          </div>
-        </div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-[12px]">
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">Threads (optional)</label>
+                <input
+                  value={threadsRaw}
+                  onChange={(e) => setThreadsRaw(e.target.value)}
+                  placeholder="Auto"
+                  className="w-full bibulm-input h-7 font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-[var(--label-secondary)]">
+                  Batch size (optional)
+                </label>
+                <input
+                  value={batchSizeRaw}
+                  onChange={(e) => setBatchSizeRaw(e.target.value)}
+                  placeholder="Auto"
+                  className="w-full bibulm-input h-7 font-mono"
+                />
+              </div>
+            </div>
+          </>
+        )}
 
         {error && (
           <div className="p-3 rounded-lg bg-[var(--signal-red-soft)] border border-[var(--signal-red-border)] text-[12px] text-[var(--signal-red)] font-mono">
@@ -457,6 +695,9 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                   <th className="px-3 py-2 font-semibold text-right">NGL</th>
                   <th className="px-3 py-2 font-semibold text-center">FA</th>
                   <th className="px-3 py-2 font-semibold">KV Type</th>
+                  {showDraftCols && (
+                    <th className="px-3 py-2 font-semibold text-right">Draft / Acc</th>
+                  )}
                   <th className="px-3 py-2 font-semibold text-right">Throughput (tok/s)</th>
                   <th className="px-3 py-2 font-semibold w-40">Relative</th>
                 </tr>
@@ -480,14 +721,23 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                         p{row.n_prompt} / n{row.n_gen}
                       </td>
                       <td className="px-3 py-2 text-right font-mono text-[var(--label-secondary)] tabular-nums">
-                        {row.n_gpu_layers}
+                        {lastRunWasBasalt ? '—' : row.n_gpu_layers}
                       </td>
                       <td className="px-3 py-2 text-center font-mono text-[var(--label-secondary)]">
-                        {row.flash_attn ? 'on' : 'off'}
+                        {lastRunWasBasalt ? '—' : row.flash_attn ? 'on' : 'off'}
                       </td>
                       <td className="px-3 py-2 font-mono text-[var(--label-tertiary)]">
-                        {row.type_k}/{row.type_v}
+                        {row.type_k === row.type_v ? row.type_k : `${row.type_k}/${row.type_v}`}
                       </td>
+                      {showDraftCols && (
+                        <td className="px-3 py-2 text-right font-mono text-[var(--label-secondary)] tabular-nums">
+                          {row.accept_pct != null
+                            ? `${row.accept_pct.toFixed(0)}%${
+                                row.draft_len != null ? ` (${row.draft_len.toFixed(1)}t)` : ''
+                              }`
+                            : '—'}
+                        </td>
+                      )}
                       <td className="px-3 py-2 text-right font-mono font-bold text-[var(--label-primary)] tabular-nums">
                         {row.avg_ts.toFixed(2)}{' '}
                         <span className="text-[10px] font-normal text-[var(--label-tertiary)]">

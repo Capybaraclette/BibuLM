@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   Activity,
+  AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -15,23 +17,29 @@ import {
   RefreshCw,
   Server,
   Sparkles,
+  Terminal,
   Trash2,
+  XCircle,
 } from 'lucide-react';
 import type {
   AppSettings,
+  BasaltPrerequisites,
   InstalledRuntimeRecord,
   LlamaRelease,
   RemotePeer,
   RemoteRuntimesResponse,
   RuntimeBackendVariant,
+  RuntimeEngine,
+  SystemHardwareProfile,
 } from '../types';
-import { api, formatBytes, formatRelativeDate } from '../api';
+import { api, formatBytes, formatRelativeDate, hasBlackwellSm12x, isBasaltRuntime } from '../api';
 import { Toggle } from '../components/Toggle';
 import { PageHeader } from '../components/PageHeader';
 
 interface RuntimeViewProps {
   installed: InstalledRuntimeRecord[];
   settings: AppSettings;
+  hwProfile: SystemHardwareProfile | null;
   linkPeers: RemotePeer[];
   selectedPeerId: string | null;
   onSelectPeerId: (id: string | null) => void;
@@ -70,6 +78,7 @@ function formatPlatformLabel(raw?: string | null): string {
 export const RuntimeView: React.FC<RuntimeViewProps> = ({
   installed,
   settings,
+  hwProfile,
   linkPeers,
   selectedPeerId,
   onSelectPeerId,
@@ -79,6 +88,7 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
   onSaveSettings,
   onSetActiveRuntime,
 }) => {
+  const [engineTab, setEngineTab] = useState<RuntimeEngine>('llama.cpp');
   const [releases, setReleases] = useState<LlamaRelease[]>([]);
   const [selectedTag, setSelectedTag] = useState<string>('');
   const [loadingReleases, setLoadingReleases] = useState(false);
@@ -91,6 +101,16 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
 
   const [remoteData, setRemoteData] = useState<RemoteRuntimesResponse | null>(null);
   const [loadingRemote, setLoadingRemote] = useState(false);
+  const [basaltPrereqs, setBasaltPrereqs] = useState<BasaltPrerequisites | null>(null);
+  const [loadingPrereqs, setLoadingPrereqs] = useState(false);
+  const [showPrereqGuide, setShowPrereqGuide] = useState(false);
+  const [guideOs, setGuideOs] = useState<'windows' | 'linux' | 'macos'>(() =>
+    typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('linux')
+      ? 'linux'
+      : typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('mac')
+        ? 'macos'
+        : 'windows',
+  );
 
   const onlinePeers = linkPeers.filter((p) => p.online);
   const selectedPeer = selectedPeerId
@@ -98,12 +118,47 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
     : null;
   const isRemote = Boolean(selectedPeer);
   const remoteManageable = Boolean(selectedPeer?.allow_remote_manage);
+  const blackwell = hasBlackwellSm12x(hwProfile);
 
   useEffect(() => {
     if (selectedPeerId && !selectedPeer) {
       onSelectPeerId(null);
     }
   }, [selectedPeerId, selectedPeer, onSelectPeerId]);
+
+  const refreshBasaltPrereqs = useCallback(async () => {
+    if (engineTab !== 'basalt') return;
+    if (selectedPeer && !selectedPeer.allow_remote_manage) return;
+    setLoadingPrereqs(true);
+    try {
+      const res = selectedPeer
+        ? await api.remoteCheckBasaltPrerequisites(selectedPeer.node_id)
+        : await api.checkBasaltPrerequisites();
+      setBasaltPrereqs(res);
+      if (res.os === 'linux') setGuideOs('linux');
+      else if (res.os === 'macos' || res.os === 'darwin') setGuideOs('macos');
+      else if (res.os === 'windows') setGuideOs('windows');
+      if (
+        !res.os_supported ||
+        !res.gpu_supported ||
+        !res.cuda_driver_ok ||
+        !res.cuda13_runtime_found ||
+        !res.python_ok
+      ) {
+        setShowPrereqGuide(true);
+      }
+    } catch {
+      setBasaltPrereqs(null);
+    } finally {
+      setLoadingPrereqs(false);
+    }
+  }, [engineTab, selectedPeer?.node_id, selectedPeer?.allow_remote_manage]);
+
+  useEffect(() => {
+    if (engineTab === 'basalt') {
+      refreshBasaltPrereqs();
+    }
+  }, [engineTab, refreshBasaltPrereqs]);
 
   const loadDataForTarget = useCallback(async () => {
     setInstallError(null);
@@ -121,7 +176,7 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
       try {
         const [rtRes, relRes] = await Promise.all([
           api.remoteListRuntimes(selectedPeer.node_id),
-          api.remoteFetchRuntimeReleases(selectedPeer.node_id),
+          api.remoteFetchRuntimeReleases(selectedPeer.node_id, engineTab),
         ]);
         setRemoteData(rtRes);
         setReleases(relRes);
@@ -140,7 +195,7 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
     setRemoteData(null);
     setLoadingReleases(true);
     try {
-      const list = await api.fetchGithubReleases();
+      const list = await api.fetchGithubReleases(engineTab);
       setReleases(list);
       setSelectedTag((cur) =>
         list.some((r) => r.tag_name === cur) ? cur : (list[0]?.tag_name ?? ''),
@@ -150,7 +205,7 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
     } finally {
       setLoadingReleases(false);
     }
-  }, [selectedPeer?.node_id, selectedPeer?.allow_remote_manage]);
+  }, [selectedPeer?.node_id, selectedPeer?.allow_remote_manage, engineTab]);
 
   useEffect(() => {
     loadDataForTarget();
@@ -250,12 +305,18 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
       typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('windows');
     const selected = await open({
       multiple: false,
-      title: isWindows ? 'Select custom llama-server.exe' : 'Select custom llama-server binary',
+      title: isWindows
+        ? 'Select custom llama-server.exe or basalt.exe'
+        : 'Select custom llama-server or basalt binary',
       ...(isWindows ? { filters: [{ name: 'Executable', extensions: ['exe'] }] } : {}),
     });
     if (typeof selected === 'string') {
       try {
-        const rec = await api.registerCustomRuntime('Custom llama.cpp', selected);
+        const isBasalt = selected.toLowerCase().endsWith('basalt.exe') || selected.toLowerCase().endsWith('/basalt');
+        const rec = await api.registerCustomRuntime(
+          isBasalt ? 'Custom Basalt' : 'Custom llama.cpp',
+          selected,
+        );
         await onRefreshInstalled();
         await onSetActiveRuntime(rec.id);
       } catch (e) {
@@ -269,7 +330,7 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
       <PageHeader
         icon={<Activity className="w-4 h-4" />}
         title="Runtime Manager"
-        subtitle="Download official ggml-org/llama.cpp builds (CUDA + CUDART, Vulkan, ROCm, SYCL, OpenVINO, CPU) locally or on a linked server."
+        subtitle="Download official ggml-org/llama.cpp builds or jesdga95/basalt (Blackwell sm120/121) locally or on a linked server."
         actions={
           <>
             {!isRemote && (
@@ -491,6 +552,13 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                               <span className="font-semibold text-[var(--label-primary)]">
                                 {rt.display_name}
                               </span>
+                              <span
+                                className={`apple-badge font-mono text-[10px] ${
+                                  isBasaltRuntime(rt) ? 'apple-badge-accent' : ''
+                                }`}
+                              >
+                                {isBasaltRuntime(rt) ? 'basalt' : 'llama.cpp'}
+                              </span>
                               <span className="apple-badge font-mono text-[10px]">{rt.tag}</span>
                               {rt.is_custom && (
                                 <span className="apple-badge apple-badge-purple text-[10px]">
@@ -547,6 +615,258 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
 
               {/* Upstream GitHub Releases Browser */}
               <div className="space-y-3">
+                <div className="bibulm-card p-3 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--label-tertiary)] mr-1">
+                      Inference Engine
+                    </span>
+                    <div className="apple-segmented">
+                      <button
+                        type="button"
+                        onClick={() => setEngineTab('llama.cpp')}
+                        className={`apple-segmented-item ${
+                          engineTab === 'llama.cpp' ? 'apple-segmented-item-active' : ''
+                        }`}
+                      >
+                        <span>llama.cpp (GGUF)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEngineTab('basalt')}
+                        className={`apple-segmented-item ${
+                          engineTab === 'basalt' ? 'apple-segmented-item-active' : ''
+                        }`}
+                      >
+                        <span>Basalt (.basalt · sm120/121)</span>
+                        {!isRemote && blackwell.matched && (
+                          <span className="apple-badge apple-badge-accent text-[10px] py-0 px-1.5 ml-1">
+                            <Sparkles className="w-2.5 h-2.5" /> Recommended
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  {!isRemote && blackwell.matched && engineTab === 'basalt' && (
+                    <span className="text-[11px] text-[var(--accent-text)]">
+                      NVIDIA Blackwell ({blackwell.smLabel}) detected — requires CUDA 13 &amp; Python 3.12+
+                    </span>
+                  )}
+                </div>
+
+                {engineTab === 'basalt' && (
+                  <div className="bibulm-card p-3.5 space-y-3 text-[12px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Terminal className="w-4 h-4 text-[var(--accent-text)]" />
+                        <span className="font-semibold text-[var(--label-primary)]">
+                          Basalt Prerequisites ({selectedPeer ? selectedPeer.device_name : 'This Machine'})
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={refreshBasaltPrereqs}
+                          disabled={loadingPrereqs}
+                          className="bibulm-btn-secondary h-7 px-2.5 text-[11px]"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${loadingPrereqs ? 'animate-spin' : ''}`} />
+                          <span>Re-check</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowPrereqGuide((v) => !v)}
+                          className="bibulm-btn-secondary h-7 px-2.5 text-[11px]"
+                        >
+                          {showPrereqGuide ? (
+                            <ChevronDown className="w-3 h-3" />
+                          ) : (
+                            <ChevronRight className="w-3 h-3" />
+                          )}
+                          <span>Setup Guide</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {basaltPrereqs ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {basaltPrereqs.os_supported ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-[var(--signal-red)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">OS Platform</div>
+                            <div className="text-[var(--label-secondary)] font-mono truncate">
+                              {basaltPrereqs.os} / {basaltPrereqs.arch}
+                            </div>
+                            <div className="text-[10px] text-[var(--label-tertiary)]">
+                              {basaltPrereqs.os_supported
+                                ? 'Supported (Win/Linux)'
+                                : 'macOS unsupported (CUDA 13)'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {basaltPrereqs.gpu_supported ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5 text-[var(--signal-amber)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">
+                              Blackwell GPU
+                            </div>
+                            <div className="text-[var(--label-secondary)] font-mono truncate">
+                              {basaltPrereqs.gpu_sm_label ?? 'Not detected'}
+                            </div>
+                            <div className="text-[10px] text-[var(--label-tertiary)]">
+                              Requires sm_120 or sm_121
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {basaltPrereqs.cuda_driver_ok && basaltPrereqs.cuda13_runtime_found ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-[var(--signal-red)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">
+                              CUDA 13 Driver &amp; DLLs
+                            </div>
+                            <div className="text-[var(--label-secondary)] font-mono truncate">
+                              Driver {basaltPrereqs.cuda_driver_version ?? '—'} ·{' '}
+                              {basaltPrereqs.cuda13_runtime_found ? 'Libs OK' : 'Libs missing'}
+                            </div>
+                            <div
+                              className="text-[10px] text-[var(--label-tertiary)] truncate"
+                              title={basaltPrereqs.cuda13_runtime_source ?? undefined}
+                            >
+                              {basaltPrereqs.cuda13_runtime_source ??
+                                'Install CUDA 13 or llama.cpp CUDA 13'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {basaltPrereqs.python_ok ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-[var(--signal-red)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">
+                              Python 3.12+ &amp; .venv
+                            </div>
+                            <div className="text-[var(--label-secondary)] font-mono truncate">
+                              {basaltPrereqs.python_version ?? 'Not found'}
+                              {basaltPrereqs.venv_ready ? ' · .venv ready' : ''}
+                            </div>
+                            <div className="text-[10px] text-[var(--label-tertiary)]">
+                              {basaltPrereqs.python_ok
+                                ? basaltPrereqs.venv_ready
+                                  ? 'Python environment ready'
+                                  : 'Auto .venv created on install'
+                                : 'Python 3.12+ required'}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : loadingPrereqs ? (
+                      <div className="text-[11px] text-[var(--label-secondary)] flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Checking Python &amp; CUDA 13 environment…</span>
+                      </div>
+                    ) : null}
+
+                    {showPrereqGuide && (
+                      <div className="rounded-xl bg-[var(--bg-surface-inset)] border border-[var(--border-hairline)] p-3 space-y-2 text-[11px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-[var(--label-primary)]">
+                            Quick Install Guide (Windows / Linux / macOS)
+                          </span>
+                          <div className="apple-segmented">
+                            {(['windows', 'linux', 'macos'] as const).map((osKey) => (
+                              <button
+                                key={osKey}
+                                type="button"
+                                onClick={() => setGuideOs(osKey)}
+                                className={`apple-segmented-item py-0.5 px-2.5 text-[11px] ${
+                                  guideOs === osKey ? 'apple-segmented-item-active' : ''
+                                }`}
+                              >
+                                {osKey === 'windows'
+                                  ? 'Windows'
+                                  : osKey === 'linux'
+                                    ? 'Linux'
+                                    : 'macOS'}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {guideOs === 'windows' && (
+                          <div className="space-y-1 text-[var(--label-secondary)]">
+                            <div>
+                              1. <strong>GPU &amp; Driver</strong>: NVIDIA Blackwell (<code className="font-mono">sm_120</code> RTX 50xx / <code className="font-mono">sm_121</code> RTX Spark ARM64) with Driver R580+ (R616+ on ARM64).
+                            </div>
+                            <div>
+                              2. <strong>CUDA 13 DLLs</strong>: Install{' '}
+                              <code className="font-mono">NVIDIA CUDA Toolkit 13.x</code>, or simply install any{' '}
+                              <code className="font-mono">llama.cpp CUDA 13</code> runtime in the <strong>llama.cpp</strong> tab (BibuLM automatically shares its <code className="font-mono">cudart64_13.dll</code>).
+                            </div>
+                            <div>
+                              3. <strong>Python 3.12+</strong>:{' '}
+                              <code className="font-mono select-all">winget install Python.Python.3.12</code>{' '}
+                              (BibuLM auto-creates <code className="font-mono">.venv</code> on install; manually:{' '}
+                              <code className="font-mono select-all">
+                                py -3.12 -m venv .venv &amp;&amp; .venv\Scripts\pip install -r requirements.txt
+                              </code>).
+                            </div>
+                          </div>
+                        )}
+
+                        {guideOs === 'linux' && (
+                          <div className="space-y-1 text-[var(--label-secondary)]">
+                            <div>
+                              1. <strong>Distro &amp; Driver</strong>: Ubuntu 24.04+ (<code className="font-mono">glibc &gt;= 2.38</code>, x64 <code className="font-mono">sm_120</code> or DGX Spark ARM64 <code className="font-mono">sm_121</code>), NVIDIA Driver <code className="font-mono">580.95.05+</code>.
+                            </div>
+                            <div>
+                              2. <strong>CUDA 13</strong>:{' '}
+                              <code className="font-mono select-all">sudo apt install cuda-toolkit-13-0</code> (or <code className="font-mono">llama.cpp CUDA 13</code> libs in BibuLM).
+                            </div>
+                            <div>
+                              3. <strong>Python 3.12+</strong>:{' '}
+                              <code className="font-mono select-all">
+                                sudo apt install python3.12 python3.12-venv
+                              </code>{' '}
+                              (manually:{' '}
+                              <code className="font-mono select-all">
+                                python3.12 -m venv .venv &amp;&amp; .venv/bin/pip install -r requirements.txt
+                              </code>).
+                            </div>
+                          </div>
+                        )}
+
+                        {guideOs === 'macos' && (
+                          <div className="text-[var(--signal-amber)]">
+                            <strong>Basalt is not supported on macOS.</strong> Basalt runs exclusively on NVIDIA Blackwell (<code className="font-mono">sm_120</code> / <code className="font-mono">sm_121</code>) with CUDA 13 on Windows and Linux. On macOS (Apple Silicon), use <strong>llama.cpp (Metal)</strong> with GGUF models instead.
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!isRemote && engineTab === 'basalt' && !blackwell.matched && (
+                  <div className="rounded-xl bg-[var(--signal-amber-soft)] border border-[var(--signal-amber-border)] px-3.5 py-2.5 text-[11px] text-[var(--signal-amber)]">
+                    Switch filter below to &ldquo;Show all builds&rdquo; if inspecting or pre-downloading Basalt packages manually.
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
                     <h2 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--label-tertiary)]">
@@ -589,7 +909,13 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                 {loadingReleases ? (
                   <div className="bibulm-card py-12 flex flex-col items-center gap-2 text-[12px] text-[var(--label-secondary)]">
                     <Loader2 className="w-5 h-5 animate-spin text-[var(--accent)]" />
-                    <span>Fetching latest builds from github.com/ggml-org/llama.cpp…</span>
+                    <span>
+                      Fetching latest builds from{' '}
+                      {engineTab === 'basalt'
+                        ? 'github.com/jesdga95/basalt'
+                        : 'github.com/ggml-org/llama.cpp'}
+                      …
+                    </span>
                   </div>
                 ) : releaseError ? (
                   <div className="rounded-xl bg-[var(--signal-red-soft)] border border-[var(--signal-red-border)] p-4 text-[12px] text-[var(--signal-red)]">
@@ -690,7 +1016,9 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                   </div>
                 ) : (
                   <div className="bibulm-card py-10 px-4 text-center space-y-2 text-[12px] text-[var(--label-secondary)]">
-                    <div>No matching llama.cpp releases found from GitHub.</div>
+                    <div>
+                      No matching {engineTab === 'basalt' ? 'Basalt' : 'llama.cpp'} releases found from GitHub.
+                    </div>
                     <button
                       type="button"
                       onClick={loadDataForTarget}

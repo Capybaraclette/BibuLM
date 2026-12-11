@@ -7,6 +7,7 @@ import { ComponentBreakdownView, FitVerdictBadge } from '../PlacementBadge';
 interface MemoryPreviewCardProps {
   estimate: MemoryEstimate | null;
   config: LoadConfig;
+  isBasalt?: boolean;
   guardrailLevel: GuardrailLevel;
   limitDedicatedVram: boolean;
   forceOverride: boolean;
@@ -19,6 +20,7 @@ interface MemoryPreviewCardProps {
 export const MemoryPreviewCard: React.FC<MemoryPreviewCardProps> = ({
   estimate,
   config,
+  isBasalt = false,
   guardrailLevel,
   limitDedicatedVram,
   forceOverride,
@@ -128,6 +130,7 @@ export const MemoryPreviewCard: React.FC<MemoryPreviewCardProps> = ({
           compact
           visionDisabledSavedMib={!config.enable_vision ? estimate.vision_available_mib : 0}
           mtpDisabledAvailableMib={
+            !isBasalt &&
             !(
               config.mtp_enabled &&
               (!config.mtp_spec_type ||

@@ -584,9 +584,13 @@ export interface AppUpdateProgress {
   message: string;
 }
 
+export type RuntimeEngine = 'llama.cpp' | 'basalt';
+export type HfModelFormat = 'gguf' | 'basalt' | 'all';
+
 export interface LocalModelEntry {
   id: string;
   display_name: string;
+  format?: 'gguf' | 'basalt' | string;
   path: string;
   source: string | null;
   shard_count: number;
@@ -624,6 +628,7 @@ export interface LoadedModelInfo {
   model_id: string;
   display_name: string;
   alias: string | null;
+  engine?: RuntimeEngine | string;
   runtime_id: string;
   runtime_tag: string;
   port: number;
@@ -662,6 +667,8 @@ export interface GpuDeviceInfo {
   cuda_version: string | null;
   cuda_version_major: number | null;
   cuda_version_minor: number | null;
+  compute_capability_major?: number | null;
+  compute_capability_minor?: number | null;
 }
 
 export interface SystemHardwareProfile {
@@ -739,6 +746,7 @@ export interface ReleaseAssetInfo {
 export interface RuntimeBackendVariant {
   id: string;
   tag: string;
+  engine?: RuntimeEngine | string;
   backend: string;
   display_name: string;
   description: string;
@@ -752,10 +760,27 @@ export interface RuntimeBackendVariant {
 export interface LlamaRelease {
   tag_name: string;
   name: string;
+  engine?: RuntimeEngine | string;
   published_at: string;
   html_url: string;
   release_notes: string;
   variants: RuntimeBackendVariant[];
+}
+
+export interface BasaltPrerequisites {
+  os: string;
+  arch: string;
+  os_supported: boolean;
+  gpu_supported: boolean;
+  gpu_sm_label: string | null;
+  cuda_driver_version: string | null;
+  cuda_driver_ok: boolean;
+  cuda13_runtime_found: boolean;
+  cuda13_runtime_source: string | null;
+  python_found: boolean;
+  python_version: string | null;
+  python_ok: boolean;
+  venv_ready: boolean;
 }
 
 export type HfSortOrder =
@@ -776,6 +801,7 @@ export interface HfModelSummary {
   repo_id: string;
   author: string;
   name: string;
+  format?: 'gguf' | 'basalt' | string;
   downloads: number;
   likes: number;
   last_modified: string;
@@ -798,6 +824,7 @@ export interface HfDownloadFile {
 export interface HfQuantOption {
   id: string;
   label: string;
+  format?: 'gguf' | 'basalt' | string;
   quantization: string;
   total_size_bytes: number;
   shard_count: number;
@@ -930,6 +957,11 @@ export interface LlamaBenchRequest {
   repetitions: number;
   ple_path?: string | null;
   extra_args: string[];
+  basalt_fixtures?: string[];
+  basalt_kv?: string | null;
+  basalt_spec?: number | null;
+  basalt_max_context?: number | null;
+  basalt_gpu?: string | null;
 }
 
 export interface LlamaBenchRow {
@@ -945,4 +977,6 @@ export interface LlamaBenchRow {
   stddev_ts: number;
   avg_ns: number;
   test_label: string;
+  accept_pct?: number | null;
+  draft_len?: number | null;
 }

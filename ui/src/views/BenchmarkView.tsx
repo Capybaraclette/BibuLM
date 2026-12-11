@@ -345,8 +345,8 @@ export const BenchmarkView: React.FC<BenchmarkViewProps> = ({
                 No Model Loaded — Memory Placement &amp; Speed Inspector Ready
               </div>
               <div className="text-[12px] text-[var(--label-secondary)]">
-                Load any GGUF model to inspect exact GPU VRAM vs System RAM component breakdown and
-                measure TTFT, prompt eval (pp), and generation (tg) speeds.
+                Load any GGUF or Basalt model to inspect exact GPU VRAM vs System RAM component
+                breakdown and measure TTFT, prompt eval (pp), and generation (tg) speeds.
               </div>
             </div>
             <button onClick={onOpenQuickLoad} className="bibulm-btn-primary shrink-0">
@@ -368,7 +368,7 @@ export const BenchmarkView: React.FC<BenchmarkViewProps> = ({
             },
             {
               id: 'matrix',
-              label: 'Matrix (llama-bench)',
+              label: 'Matrix (llama / basalt-bench)',
               icon: <BarChart3 className="w-3.5 h-3.5" />,
             },
             {

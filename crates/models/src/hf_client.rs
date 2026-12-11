@@ -18,6 +18,19 @@ pub enum HfError {
     ApiStatus { status: u16, body: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HfModelFormat {
+    #[default]
+    Gguf,
+    Basalt,
+    All,
+}
+
+fn default_gguf_format() -> String {
+    "gguf".to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HfSortOrder {
@@ -41,6 +54,8 @@ pub struct HfModelSummary {
     pub repo_id: String,
     pub author: String,
     pub name: String,
+    #[serde(default = "default_gguf_format")]
+    pub format: String,
     pub downloads: u64,
     pub likes: u64,
     pub last_modified: String,
@@ -65,6 +80,8 @@ pub struct HfDownloadFile {
 pub struct HfQuantOption {
     pub id: String,
     pub label: String,
+    #[serde(default = "default_gguf_format")]
+    pub format: String,
     pub quantization: String,
     pub total_size_bytes: u64,
     pub shard_count: usize,
@@ -142,9 +159,75 @@ pub async fn search_hf_gguf_models(
     limit: usize,
     hf_token: Option<&str>,
 ) -> Result<Vec<HfModelSummary>, HfError> {
+    search_hf_models_by_format(
+        query,
+        sort,
+        HfModelFormat::Gguf,
+        extra_filter,
+        limit,
+        hf_token,
+    )
+    .await
+}
+
+/// Searches HuggingFace Hub for GGUF, `.basalt`, or both model formats.
+pub async fn search_hf_models_by_format(
+    query: &str,
+    sort: HfSortOrder,
+    format: HfModelFormat,
+    extra_filter: Option<&str>,
+    limit: usize,
+    hf_token: Option<&str>,
+) -> Result<Vec<HfModelSummary>, HfError> {
+    match format {
+        HfModelFormat::Gguf => {
+            query_hf_models(query, sort, "gguf", extra_filter, limit, hf_token).await
+        }
+        HfModelFormat::Basalt => {
+            query_hf_models(query, sort, "basalt", extra_filter, limit, hf_token).await
+        }
+        HfModelFormat::All => {
+            let per = (limit / 2).max(10);
+            let (gguf_res, basalt_res) = tokio::join!(
+                query_hf_models(query, sort, "gguf", extra_filter, per, hf_token),
+                query_hf_models(query, sort, "basalt", extra_filter, per, hf_token),
+            );
+            let mut merged = gguf_res?;
+            if let Ok(basalt_list) = basalt_res {
+                let mut seen: std::collections::HashSet<String> =
+                    merged.iter().map(|m| m.repo_id.clone()).collect();
+                for item in basalt_list {
+                    if seen.insert(item.repo_id.clone()) {
+                        merged.push(item);
+                    }
+                }
+            }
+            match sort {
+                HfSortOrder::MostDownloads => merged.sort_by(|a, b| b.downloads.cmp(&a.downloads)),
+                HfSortOrder::MostLikes => merged.sort_by(|a, b| b.likes.cmp(&a.likes)),
+                HfSortOrder::RecentlyUpdated => {
+                    merged.sort_by(|a, b| b.last_modified.cmp(&a.last_modified))
+                }
+                HfSortOrder::BestMatch => {}
+            }
+            merged.truncate(limit);
+            Ok(merged)
+        }
+    }
+}
+
+async fn query_hf_models(
+    query: &str,
+    sort: HfSortOrder,
+    tag_filter: &str,
+    extra_filter: Option<&str>,
+    limit: usize,
+    hf_token: Option<&str>,
+) -> Result<Vec<HfModelSummary>, HfError> {
     let client = build_client()?;
     let mut url = format!(
-        "{HF_API_BASE}/models?filter=gguf&limit={}&full=true",
+        "{HF_API_BASE}/models?filter={}&limit={}&full=true",
+        percent_encode(tag_filter),
         limit.clamp(1, 50)
     );
     let q = query.trim();
@@ -254,6 +337,9 @@ pub async fn get_hf_model_detail(
         avail_ram_bytes,
     );
 
+    if quant_options.iter().any(|q| q.format == "basalt") {
+        summary.format = "basalt".to_string();
+    }
     if !mmproj_files.is_empty() {
         summary.capabilities.vision = true;
     }
@@ -290,11 +376,21 @@ fn raw_to_summary(raw: RawHfModel) -> HfModelSummary {
         .or_else(|| infer_param_label_from_name(&name));
 
     let capabilities = detect_capabilities(&raw.id, &raw.tags, architecture.as_deref());
+    let has_basalt_tag = raw.tags.iter().any(|t| t.eq_ignore_ascii_case("basalt"));
+    let has_gguf_tag = raw.tags.iter().any(|t| t.eq_ignore_ascii_case("gguf"));
+    let format = if has_basalt_tag
+        || (!has_gguf_tag && raw.id.to_ascii_lowercase().ends_with("-basalt"))
+    {
+        "basalt".to_string()
+    } else {
+        "gguf".to_string()
+    };
 
     HfModelSummary {
         repo_id: raw.id,
         author,
         name,
+        format,
         downloads: raw.downloads,
         likes: raw.likes,
         last_modified: raw.last_modified,
@@ -368,7 +464,8 @@ fn group_gguf_tree(
             continue;
         }
         let low = entry.path.to_ascii_lowercase();
-        if !low.ends_with(".gguf") {
+        let is_basalt = low.ends_with(".basalt");
+        if !low.ends_with(".gguf") && !is_basalt {
             continue;
         }
         let file_name = Path::new(&entry.path)
@@ -395,17 +492,19 @@ fn group_gguf_tree(
             sha256,
         };
 
-        if file_name.to_ascii_lowercase().contains("mmproj") {
+        if !is_basalt && file_name.to_ascii_lowercase().contains("mmproj") {
             mmproj_files.push(dl_file);
             continue;
         }
-        if is_ple_companion_path(&entry.path) {
+        if !is_basalt && is_ple_companion_path(&entry.path) {
             ple_files.push(dl_file);
             continue;
         }
 
         // Group split shards (`foo-00001-of-00003.gguf`) under their shared key
-        let group_key = if let Some((prefix, total)) = parse_split_shard_pattern(&file_name) {
+        let group_key = if !is_basalt
+            && let Some((prefix, total)) = parse_split_shard_pattern(&file_name)
+        {
             let parent = Path::new(&entry.path)
                 .parent()
                 .and_then(|p| p.to_str())
@@ -428,8 +527,14 @@ fn group_gguf_tree(
         let total_size_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
         let shard_count = files.len();
         let primary_name = &files[0].file_name;
-        let quantization = infer_quant_from_filename(Path::new(primary_name))
-            .unwrap_or_else(|| "GGUF".to_string());
+        let is_basalt = primary_name.to_ascii_lowercase().ends_with(".basalt");
+        let quantization = infer_quant_from_filename(Path::new(primary_name)).unwrap_or_else(|| {
+            if is_basalt {
+                "BASALT".to_string()
+            } else {
+                "GGUF".to_string()
+            }
+        });
         let fit_verdict =
             estimate_hf_file_fit(total_size_bytes, is_moe, avail_vram_bytes, avail_ram_bytes);
 
@@ -439,6 +544,11 @@ fn group_gguf_tree(
                 format!("{quantization} · {shard_count} shards")
             } else {
                 primary_name.clone()
+            },
+            format: if is_basalt {
+                "basalt".to_string()
+            } else {
+                "gguf".to_string()
             },
             quantization,
             total_size_bytes,
@@ -590,5 +700,38 @@ mod tests {
         assert_eq!(ple_files.len(), 1);
         assert_eq!(ple_files[0].file_name, "Qwen4-35B-A3B-ngram-BF16.gguf");
         assert_eq!(ple_files[0].path, "ngram/Qwen4-35B-A3B-ngram-BF16.gguf");
+    }
+
+    #[test]
+    fn groups_basalt_pack_files_and_infers_quant() {
+        let entries = vec![
+            RawHfTreeEntry {
+                entry_type: "file".into(),
+                path: "Qwen4-35B-A3B-NVFP4.basalt".into(),
+                size: 34_384_266_513,
+                lfs: None,
+            },
+            RawHfTreeEntry {
+                entry_type: "file".into(),
+                path: "Qwen4-35B-A3B-MXFP8.basalt".into(),
+                size: 61_871_688_510,
+                lfs: None,
+            },
+        ];
+
+        let (quants, mmprojs, ple_files) = group_gguf_tree(
+            "jesdga/Qwen4-35B-A3B-Basalt",
+            &entries,
+            true,
+            24 * 1024 * 1024 * 1024,
+            64 * 1024 * 1024 * 1024,
+        );
+        assert_eq!(quants.len(), 2);
+        assert!(mmprojs.is_empty());
+        assert!(ple_files.is_empty());
+        assert_eq!(quants[0].format, "basalt");
+        assert_eq!(quants[0].quantization, "NVFP4");
+        assert_eq!(quants[1].format, "basalt");
+        assert_eq!(quants[1].quantization, "MXFP8");
     }
 }

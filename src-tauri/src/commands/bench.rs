@@ -2,11 +2,11 @@ use crate::state::AppState;
 use chrono::Utc;
 use bibulm_bench::{
     LlamaBenchRequest, LlamaBenchRow, PlaygroundTurnRequest, PlaygroundTurnResult,
-    QuickTestRequest, QuickTestResult, run_llama_bench, run_playground_turn,
-    run_quick_speed_test, run_quick_speed_test_against_url,
+    QuickTestRequest, QuickTestResult, run_basalt_bench, run_llama_bench, run_playground_turn,
+    run_quick_speed_test_against_url,
 };
 use bibulm_core::{BenchmarkRunRecord, LoadConfig, MemoryPlacementReport};
-use bibulm_runtime::resolve_bench_exe;
+use bibulm_runtime::{is_basalt_runtime, resolve_bench_exe, select_runtime_for_model};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
@@ -16,7 +16,7 @@ pub async fn run_quick_benchmark(
     app: AppHandle,
     state: State<'_, AppState>,
     model_id: String,
-    request: QuickTestRequest,
+    mut request: QuickTestRequest,
 ) -> Result<QuickTestResult, String> {
     if let Some(loaded) = state.supervisor.resolve_loaded(&model_id).await {
         let disabled = state.settings.read().await.disabled_gpu_ids.clone();
@@ -29,10 +29,16 @@ pub async fn run_quick_benchmark(
             )
         };
 
+        request.is_basalt = loaded.engine == "basalt";
+        let request_model = loaded.alias.clone().unwrap_or_else(|| loaded.model_id.clone());
+        let url = format!("http://127.0.0.1:{}/v1/chat/completions", loaded.port);
+
         state.supervisor.begin_request(&loaded.model_id).await;
         let app_stream = app.clone();
-        let result = run_quick_speed_test(
-            loaded.port,
+        let result = run_quick_speed_test_against_url(
+            &url,
+            &[],
+            request_model,
             loaded.model_id.clone(),
             loaded.runtime_tag.clone(),
             loaded.load_config.clone(),
@@ -97,16 +103,18 @@ pub async fn run_playground_turn_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
     model_id: String,
-    request: PlaygroundTurnRequest,
+    mut request: PlaygroundTurnRequest,
 ) -> Result<PlaygroundTurnResult, String> {
     if let Some(loaded) = state.supervisor.resolve_loaded(&model_id).await {
         let url = format!("http://127.0.0.1:{}/v1/chat/completions", loaded.port);
+        request.is_basalt = loaded.engine == "basalt";
+        let request_model = loaded.alias.clone().unwrap_or_else(|| loaded.model_id.clone());
         state.supervisor.begin_request(&loaded.model_id).await;
         let app_stream = app.clone();
         let res = run_playground_turn(
             &url,
             &[],
-            loaded.model_id.clone(),
+            request_model,
             request,
             move |chunk| {
                 let _ = app_stream.emit("playground-stream-chunk", &chunk);
@@ -165,31 +173,46 @@ pub async fn run_llama_bench_matrix(
 
     let active_rt_id = state.settings.read().await.active_runtime_id.clone();
     let runtimes = state.db.list_runtimes().map_err(|e| e.to_string())?;
-    let preferred = runtime_id.as_deref().or(active_rt_id.as_deref());
-    let runtime = preferred
-        .and_then(|id| runtimes.iter().find(|r| r.id == id))
-        .or_else(|| runtimes.first())
-        .ok_or_else(|| "No llama.cpp runtime installed.".to_string())?;
+    let runtime = select_runtime_for_model(
+        &runtimes,
+        runtime_id.as_deref(),
+        active_rt_id.as_deref(),
+        &request.model_path,
+    )
+    .map_err(|e| e.to_string())?;
 
     let bench_exe = resolve_bench_exe(runtime).ok_or_else(|| {
         format!(
-            "llama-bench executable was not found in runtime '{}' ({}).",
+            "Benchmark executable (llama-bench / basalt-bench) was not found in runtime '{}' ({}).",
             runtime.tag, runtime.install_dir
         )
     })?;
 
-    let rows = run_llama_bench(&bench_exe, &request)
-        .await
-        .map_err(|e| e.to_string())?;
+    let is_basalt = is_basalt_runtime(&runtime.backend, &bench_exe)
+        || request
+            .model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
+
+    let rows = if is_basalt {
+        run_basalt_bench(&bench_exe, &request)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        run_llama_bench(&bench_exe, &request)
+            .await
+            .map_err(|e| e.to_string())?
+    };
 
     // Persist representative summary into SQLite benchmark history
     let best_pp = rows
         .iter()
-        .filter(|r| r.n_prompt > 0 && r.n_gen == 0)
+        .filter(|r| r.test_label.starts_with("pp") || (r.n_prompt > 0 && r.n_gen == 0))
         .max_by(|a, b| a.avg_ts.total_cmp(&b.avg_ts));
     let best_tg = rows
         .iter()
-        .filter(|r| r.n_gen > 0)
+        .filter(|r| !r.test_label.starts_with("pp") || r.n_gen > 0)
         .max_by(|a, b| a.avg_ts.total_cmp(&b.avg_ts));
 
     if best_pp.is_some() || best_tg.is_some() {
@@ -197,7 +220,8 @@ pub async fn run_llama_bench_matrix(
         cfg.gpu_layers = request.n_gpu_layers.first().copied();
         cfg.ple_path = request.ple_path.clone();
         let summary_preset = format!(
-            "llama-bench matrix ({} configs)",
+            "{} ({} configs)",
+            if is_basalt { "basalt-bench" } else { "llama-bench matrix" },
             rows.len()
         );
         let rec = BenchmarkRunRecord {
@@ -205,7 +229,11 @@ pub async fn run_llama_bench_matrix(
             created_at: Utc::now().to_rfc3339(),
             model_id: request.model_id.clone(),
             runtime_tag: runtime.tag.clone(),
-            kind: "llama_bench".to_string(),
+            kind: if is_basalt {
+                "basalt_bench".to_string()
+            } else {
+                "llama_bench".to_string()
+            },
             prompt_preset: summary_preset,
             prompt_tokens: best_pp.map(|r| r.n_prompt).unwrap_or(0),
             reasoning_tokens: 0,

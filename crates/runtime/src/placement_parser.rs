@@ -123,7 +123,52 @@ pub fn parse_placement_line(report: &mut MemoryPlacementReport, raw_line: &str) 
         changed |= upsert_buffer(&mut report.compute_buffers, alloc);
     }
 
+    // 5b. Basalt placement lines:
+    //     `[server] placed ram 1.9GiB 2.7s` / `[server] placed cuda0 11.5GiB 10.4s`
+    if let Some(alloc) = parse_basalt_placed_line(line) {
+        changed |= upsert_buffer(&mut report.model_buffers, alloc);
+    }
+
     changed
+}
+
+fn parse_basalt_placed_line(line: &str) -> Option<BufferAllocation> {
+    let after = line.split("placed ").nth(1)?;
+    let mut parts = after.split_whitespace();
+    let target = parts.next()?.trim().trim_end_matches(':');
+    let size_tok = parts.next()?.trim();
+    if target.is_empty() || size_tok.is_empty() {
+        return None;
+    }
+
+    let low_size = size_tok.to_ascii_lowercase();
+    let (num_str, mult) = if let Some(s) = low_size.strip_suffix("gib") {
+        (s, 1024.0)
+    } else if let Some(s) = low_size.strip_suffix("gb") {
+        (s, 1024.0)
+    } else if let Some(s) = low_size.strip_suffix("mib") {
+        (s, 1.0)
+    } else if let Some(s) = low_size.strip_suffix("mb") {
+        (s, 1.0)
+    } else {
+        return None;
+    };
+    let size_mib = num_str.parse::<f64>().ok()? * mult;
+
+    let low_target = target.to_ascii_lowercase();
+    let (backend, is_gpu) = if low_target == "ram" || low_target == "host" || low_target == "cpu" {
+        ("RAM".to_string(), false)
+    } else if low_target.starts_with("cuda") {
+        (low_target.to_ascii_uppercase(), true)
+    } else {
+        return None;
+    };
+
+    Some(BufferAllocation {
+        backend,
+        is_gpu,
+        size_mib,
+    })
 }
 
 fn parse_memory_breakdown_row(report: &mut MemoryPlacementReport, line: &str) -> bool {
@@ -382,5 +427,18 @@ alloc_compute_meta:  CUDA0 compute buffer size =  110.25 MiB\n";
         assert_eq!(report.gpu_compute_mib(), 320.0);
         assert!((report.gpu_vision_mib() - 930.75).abs() < 0.01);
         assert_eq!(report.status(), PlacementStatus::GpuOnly);
+    }
+
+    #[test]
+    fn parses_basalt_placed_ram_and_cuda_lines() {
+        let log = "\
+[server] planning weight allocation
+[server] placed ram 1.9GiB 2.7s
+[server] placed cuda0 11.5GiB 10.4s
+";
+        let report = parse_placement_logs(log);
+        assert!((report.cpu_model_mib() - 1.9 * 1024.0).abs() < 0.1);
+        assert!((report.gpu_model_mib() - 11.5 * 1024.0).abs() < 0.1);
+        assert_eq!(report.status(), PlacementStatus::HybridGpuCpu);
     }
 }
