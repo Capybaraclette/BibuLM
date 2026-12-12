@@ -4,10 +4,10 @@
 
 <h1 align="center">BibuLM</h1>
 
-<h3 align="center">Full llama.cpp control. Native, fast, and open source.</h3>
+<h3 align="center">Full llama.cpp &amp; Basalt control. Native, fast, and open source.</h3>
 
 <p align="center">
-  A lightweight, native <b>Rust + WebView</b> (Tauri v2) desktop workbench and <b>BibuLM-server</b> for running, benchmarking, and serving local LLMs directly on upstream <code>llama.cpp</code>.
+  A lightweight, native <b>Rust + WebView</b> (Tauri v2) desktop workbench and <b>BibuLM-server</b> for running, benchmarking, and serving local LLMs directly on upstream <code>llama.cpp</code> and <code>Basalt</code>.
   <br><b>No black-box wrappers, no telemetry, no lock-in.</b>
 </p>
 
@@ -27,7 +27,7 @@
 
 ## Why BibuLM
 
-Today, running local LLMs with a desktop interface forces an awkward trade-off: existing open-source tools are often incomplete — hiding or lagging behind real `llama.cpp` capabilities — while the more complete desktop options are closed source. BibuLM is built to give you both: complete, first-class control over `llama.cpp`, entirely in the open.
+Today, running local LLMs with a desktop interface forces an awkward trade-off: existing open-source tools are often incomplete — hiding or lagging behind real inference engine capabilities — while the more complete desktop options are closed source. BibuLM is built to give you both: complete, first-class control over `llama.cpp` and `Basalt`, entirely in the open.
 
 <table>
 <tr>
@@ -35,15 +35,15 @@ Today, running local LLMs with a desktop interface forces an awkward trade-off: 
 
 ### Complete control, fully open source
 
-No dumbed-down presets and no closed-source binary walls. BibuLM is MIT-licensed and exposes real `llama.cpp` parameters directly — from KV cache quantization and Flash Attention to custom tensor overrides and raw CLI flags.
+No dumbed-down presets and no closed-source binary walls. BibuLM is MIT-licensed and exposes real `llama.cpp` and `Basalt` parameters directly — from KV cache quantization and Flash Attention to custom tensor overrides, speculative decoding, and raw CLI flags.
 
-### Direct upstream `llama.cpp`
+### Direct upstream `llama.cpp` &amp; `Basalt`
 
-Pull official `ggml-org/llama.cpp` releases directly inside the app — CUDA (with auto-matched CUDART DLLs), Vulkan, ROCm/HIP, SYCL, OpenVINO, or CPU — keep multiple versions side-by-side, or register your own compiled binary.
+Pull official `ggml-org/llama.cpp` releases (CUDA with auto-matched CUDART DLLs, Vulkan, ROCm/HIP, SYCL, OpenVINO, or CPU) and `jesdga95/basalt` builds (NVIDIA Blackwell `sm_120`/`sm_121` with CUDA 13 &amp; Python `.venv` setup) directly inside the app — keep multiple versions side-by-side, or register your own compiled binary.
 
 ### Built for modern models
 
-A pure-Rust GGUF v2/v3 inspector reads model metadata in milliseconds, estimates exact VRAM vs. RAM placement before loading, lets you disable vision (`mmproj`) whenever you don't need it to save VRAM, and exposes full thinking/reasoning controls.
+Pure-Rust GGUF v2/v3 and `.basalt` v2 inspectors read model metadata in milliseconds, estimate exact VRAM vs. RAM placement before loading, let you disable vision (`mmproj`) whenever you don't need it to save VRAM, and expose full thinking/reasoning controls.
 
 </td>
 <td width="50%" valign="top">
@@ -58,7 +58,7 @@ Use **BibuLM Link** to connect your laptop, desktop, and **BibuLM-server** GPU n
 
 ### Native &amp; lightweight
 
-Built with Rust and Tauri v2 instead of Electron, so your memory stays free for models and KV cache, with live VRAM/RAM spillover verification and built-in `llama-bench` matrices.
+Built with Rust and Tauri v2 instead of Electron, so your memory stays free for models and KV cache, with live VRAM/RAM spillover verification and built-in `llama-bench` and `basalt-bench` matrices.
 
 </td>
 </tr>
@@ -68,9 +68,9 @@ Built with Rust and Tauri v2 instead of Electron, so your memory stays free for 
 
 1. **Install BibuLM** — Download the latest installer for your platform from [GitHub Releases](https://github.com/Capybaraclette/Bibulm/releases) (`.exe` / `.msi` on Windows, `.dmg` on macOS Apple Silicon, `.deb` / `.rpm` / `.AppImage` on Linux) and launch the app.
 
-2. **Download a runtime** — Open **Runtime** (`Ctrl + Shift + R`) in the sidebar. BibuLM detects your hardware and highlights the recommended official `ggml-org/llama.cpp` build (CUDA + CUDART, Vulkan, ROCm/HIP, OpenVINO, or CPU). Click **Install** — it is automatically set as your active default runtime.
+2. **Download a runtime** — Open **Runtime** (`Ctrl + Shift + R`) in the sidebar. BibuLM detects your hardware and highlights the recommended official `ggml-org/llama.cpp` build (CUDA + CUDART, Vulkan, ROCm/HIP, OpenVINO, or CPU) — plus `jesdga95/basalt` on NVIDIA Blackwell (`sm_120`/`sm_121`) GPUs. Click **Install** — it is automatically set as your active default runtime.
 
-3. **Download a model** — Open **Model Search** in the sidebar to search HuggingFace GGUF repositories. Check the live VRAM fit verdict on each quantization, optionally attach a vision `mmproj`, and click **Download**. *(Already have local `.gguf` files? Add your folder in **Library**.)*
+3. **Download a model** — Open **Model Search** in the sidebar to search HuggingFace GGUF and `.basalt` repositories. Check the live VRAM fit verdict on each quantization, optionally attach a vision `mmproj`, and click **Download**. *(Already have local `.gguf` or `.basalt` files? Add your folder in **Library**.)*
 
 4. **Load your model** — Press `Ctrl + L` (or click **+ Load Model** in **Model Server**), review your context size, GPU offloading, vision toggle, or KV cache settings, and press `Ctrl + Enter` to load. Your model is immediately ready in **Benchmark / API Playground** and served at **`http://127.0.0.1:1234/v1`**.
 
@@ -120,12 +120,12 @@ Built with Rust and Tauri v2 instead of Electron, so your memory stays free for 
 
 | | |
 | --- | --- |
-| **Runtime Manager** | Fetch official `ggml-org/llama.cpp` GitHub releases (`bXXXX`) across Windows (`x64`/`arm64`), Linux (`x64`/`arm64`), and macOS (`arm64`) · automatic Windows CUDA + `cudart` DLL pairing via NVML · Vulkan, ROCm/HIP, SYCL, OpenVINO, and CPU builds · multiple versions side-by-side (`llama-server` + `llama-bench`) · register custom compiled binaries |
-| **GGUF &amp; Memory Engine** | Pure-Rust GGUF v2/v3 header inspector for single and split `.gguf` files (architecture, layers, heads, chat template, reasoning support, tokenizer compatibility for Speculative Decoding) · live VRAM vs. RAM placement estimates before loading · GPU/CPU layer offloading (`-ngl`) and Custom Tensor Overrides (`-ot <regex>=<buffer>`) · toggle vision (`mmproj`) on or off per load to save VRAM · load-time VRAM guardrails |
-| **Reasoning &amp; Controls** | Effort levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), `enable_thinking` toggle, token budgets (`--reasoning-budget`), cutoff messages, and `--reasoning-format` · KV cache quantization (`-ctk`/`-ctv`), Flash Attention (`-fa`), RoPE/YaRN scaling, speculative decoding (`-md`), multimodal `mmproj` toggle, live CLI preview, discovered `llama-server --help` flag catalog, and raw CLI escape hatch |
-| **Models &amp; Library** | Search HuggingFace GGUF repos with capability badges (Vision, Reasoning) and sanitized READMEs · grouped split-GGUF quantizations with live VRAM fit verdicts · persistent pause/resume HTTP Range downloads with SHA-256 verification · recursive local library scanning |
+| **Runtime Manager** | Fetch official `ggml-org/llama.cpp` GitHub releases (`bXXXX`) across Windows (`x64`/`arm64`), Linux (`x64`/`arm64`), and macOS (`arm64`) plus `jesdga95/basalt` releases for NVIDIA Blackwell (`sm_120`/`sm_121`) · automatic Windows CUDA + `cudart` DLL pairing via NVML, plus live CUDA 13 &amp; Python 3.12+ `.venv` setup for Basalt · Vulkan, ROCm/HIP, SYCL, OpenVINO, and CPU builds · multiple versions side-by-side (`llama-server`/`llama-bench` and `basalt`/`basalt-bench`) · register custom compiled binaries |
+| **GGUF, Basalt &amp; Memory Engine** | Pure-Rust GGUF v2/v3 and `.basalt` v2 header inspectors for single/split `.gguf` and `.basalt` files (architecture, layers, heads, chat template, reasoning support, tokenizer compatibility for Speculative Decoding) · live VRAM vs. RAM placement estimates before loading · GPU/CPU layer offloading (`-ngl`), Basalt `--gpu-mode`, and Custom Tensor Overrides (`-ot <regex>=<buffer>`) · toggle vision (`mmproj`) on or off per load to save VRAM · load-time VRAM guardrails |
+| **Reasoning &amp; Controls** | Effort levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), `enable_thinking` toggle, token budgets (`--reasoning-budget`), cutoff messages, and `--reasoning-format` · KV cache quantization (`-ctk`/`-ctv` and per-architecture Basalt `--kv`), Flash Attention (`-fa`), RoPE/YaRN scaling, speculative decoding (`-md` and Basalt `--spec`), multimodal `mmproj` toggle, live CLI preview, discovered `--help` flag catalog, and raw CLI escape hatch |
+| **Models &amp; Library** | Search HuggingFace GGUF and `.basalt` repos with capability badges (Vision, Reasoning) and sanitized READMEs · grouped split-GGUF and `.basalt` quantizations with live VRAM fit verdicts · persistent pause/resume HTTP Range downloads with SHA-256 verification · recursive local library scanning |
 | **API Gateway** | Local `axum` reverse-proxy gateway on `http://127.0.0.1:1234` · OpenAI endpoints (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`) · **Anthropic `/v1/messages` &amp; `/v1/messages/count_tokens`** with `x-api-key` auth for Claude Code · exact &amp; glob Model Alias Routing + fallback · SSE streaming, CORS, LAN toggle, JIT model loading, idle TTL auto-unload, SHA-256 API keys, and rotating logs |
-| **Benchmark &amp; Telemetry** | Interactive multi-turn API Playground (Vision upload, Tools JSON + `tool_calls`, Structured JSON Schema, KV prefix cache telemetry) · multi-config `llama-bench` sweep matrix · SQLite benchmark history with CSV/JSON export · live `/metrics` &amp; `/slots` telemetry and GPU VRAM vs. RAM / WDDM spillover verification |
+| **Benchmark &amp; Telemetry** | Interactive multi-turn API Playground (Vision upload, Tools JSON + `tool_calls`, Structured JSON Schema, KV prefix cache telemetry) · multi-config `llama-bench` &amp; `basalt-bench` sweep matrices · SQLite benchmark history with CSV/JSON export · live `/metrics` &amp; `/slots` telemetry and GPU VRAM vs. RAM / WDDM spillover verification |
 | **Desktop App** | Native Rust + Tauri v2 app · automatic Windows updates with `SHA256SUMS.txt` verification · OS process cleanup (`Job Objects` / `PR_SET_PDEATHSIG`) · OS-encrypted tokens (Windows DPAPI) · system tray and keyboard shortcuts |
 | **BibuLM Link** | BYO Tailscale / Headscale mesh via an embedded `tsnet` userspace sidecar plus Direct URL connections — discover your remote GPUs, stream remote models through your local API gateway, and trigger remote loads, unloads, runtime installs, and model downloads |
 | **BibuLM-server** | Docker-ready remote GPU server (`capybaraclette/bibulm:latest`) — runs the inference gateway on port `7429`, joins your BibuLM Link tailnet or accepts direct LAN/VPN connections, and lets BibuLM Desktop manage runtimes and models remotely |
@@ -185,7 +185,7 @@ Start it with `docker compose up -d`. If `TS_AUTHKEY` is not set, check `docker 
 | `BIBULM_API_KEY` | Optional API key pre-registered for direct HTTP connections on port `7429` (otherwise a random token is generated on first start and printed once in the logs). |
 | `BIBULM_NO_AUTH` | Set to `1` to allow unauthenticated direct connections on your trusted LAN/tailnet. |
 | `HF_TOKEN` | Optional HuggingFace token for gated/private GGUF models and higher API rate limits. |
-| `GITHUB_TOKEN` | Optional GitHub token to avoid anonymous rate limits when fetching `llama.cpp` runtime releases. |
+| `GITHUB_TOKEN` | Optional GitHub token to avoid anonymous rate limits when fetching `llama.cpp` and `Basalt` runtime releases. |
 
 ## Contributing
 
