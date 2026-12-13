@@ -1,6 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import React, { useEffect, useState } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
   Brain,
@@ -202,18 +200,33 @@ export const SearchView: React.FC<SearchViewProps> = ({
     await enqueueFiles(`${detail.summary.repo_id} (N-gram / PLE)`, [ple], '__ple__');
   };
 
-  const readmeHtml = useMemo(() => {
-    if (!detail?.readme_markdown) return '';
-    try {
-      const rawHtml = marked.parse(detail.readme_markdown, { async: false }) as string;
-      return DOMPurify.sanitize(rawHtml, {
-        USE_PROFILES: { html: true },
-        FORBID_TAGS: ['style', 'iframe', 'object', 'embed', 'form'],
-        FORBID_ATTR: ['onerror', 'onload', 'onclick', 'style'],
-      });
-    } catch {
-      return '';
+  const [readmeHtml, setReadmeHtml] = useState('');
+
+  useEffect(() => {
+    const md = detail?.readme_markdown;
+    if (!md) {
+      setReadmeHtml('');
+      return;
     }
+    let cancelled = false;
+    Promise.all([import('marked'), import('dompurify')])
+      .then(([{ marked }, { default: DOMPurify }]) => {
+        if (cancelled) return;
+        const rawHtml = marked.parse(md, { async: false }) as string;
+        setReadmeHtml(
+          DOMPurify.sanitize(rawHtml, {
+            USE_PROFILES: { html: true },
+            FORBID_TAGS: ['style', 'iframe', 'object', 'embed', 'form'],
+            FORBID_ATTR: ['onerror', 'onload', 'onclick', 'style'],
+          }),
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setReadmeHtml('');
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [detail?.readme_markdown]);
 
   const handleReadmeClick = (e: React.MouseEvent<HTMLDivElement>) => {

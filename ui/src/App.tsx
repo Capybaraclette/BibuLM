@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   Activity,
@@ -31,23 +31,42 @@ import type {
   RemoteModelSummary,
   RemotePeer,
   SamplingParams,
-  ServerLogEntry,
   SystemHardwareProfile,
   TelemetrySnapshot,
 } from './types';
 import { api, formatBytes } from './api';
+import { setTelemetrySnapshot, useTelemetry } from './telemetryStore';
 import { TopBar } from './components/TopBar';
-import { DownloadsPopover } from './components/DownloadsPopover';
 import { InspectorPanel } from './components/InspectorPanel';
-import { LoadConfigModal } from './components/LoadConfigModal';
 import { BenchmarkView } from './views/BenchmarkView';
-import { ServerView } from './views/ServerView';
-import { LinkView } from './views/LinkView';
-import { LibraryView } from './views/LibraryView';
-import { SearchView } from './views/SearchView';
-import { RuntimeView } from './views/RuntimeView';
-import { HardwareView } from './views/HardwareView';
-import { SettingsView } from './views/SettingsView';
+
+const DownloadsPopover = lazy(() =>
+  import('./components/DownloadsPopover').then((m) => ({ default: m.DownloadsPopover })),
+);
+const LoadConfigModal = lazy(() =>
+  import('./components/LoadConfigModal').then((m) => ({ default: m.LoadConfigModal })),
+);
+const ServerView = lazy(() =>
+  import('./views/ServerView').then((m) => ({ default: m.ServerView })),
+);
+const LinkView = lazy(() =>
+  import('./views/LinkView').then((m) => ({ default: m.LinkView })),
+);
+const LibraryView = lazy(() =>
+  import('./views/LibraryView').then((m) => ({ default: m.LibraryView })),
+);
+const SearchView = lazy(() =>
+  import('./views/SearchView').then((m) => ({ default: m.SearchView })),
+);
+const RuntimeView = lazy(() =>
+  import('./views/RuntimeView').then((m) => ({ default: m.RuntimeView })),
+);
+const HardwareView = lazy(() =>
+  import('./views/HardwareView').then((m) => ({ default: m.HardwareView })),
+);
+const SettingsView = lazy(() =>
+  import('./views/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
 
 const DEFAULT_SAMPLING: SamplingParams = {
   system_prompt: '',
@@ -76,6 +95,53 @@ const DEFAULT_SAMPLING: SamplingParams = {
   grammar: null,
 };
 
+const FooterTelemetry: React.FC<{ onOpenHardware: () => void }> = ({ onOpenHardware }) => {
+  const telemetry = useTelemetry();
+  return (
+    <div className="flex items-center gap-3">
+      <button
+        onClick={onOpenHardware}
+        className="flex items-center gap-2 hover:text-[var(--label-primary)] transition-colors cursor-pointer"
+      >
+        <span>
+          VRAM{' '}
+          <strong className="text-[var(--signal-green)]">
+            {formatBytes(telemetry?.vram_used_bytes ?? 0)}
+          </strong>
+          /{formatBytes(telemetry?.vram_total_bytes ?? 0)}
+        </span>
+        {telemetry && telemetry.shared_gpu_mem_used_bytes > 0 && (
+          <span
+            className={
+              telemetry.wddm_spillover_warning
+                ? 'text-[var(--signal-red)] font-semibold'
+                : 'text-[var(--label-tertiary)]'
+            }
+          >
+            ({formatBytes(telemetry.shared_gpu_mem_used_bytes)} shared)
+          </span>
+        )}
+      </button>
+      <span className="text-[var(--border-strong)]">|</span>
+      <span>
+        RAM{' '}
+        <strong className="text-[var(--accent-text)]">
+          {formatBytes(telemetry?.ram_used_bytes ?? 0)}
+        </strong>
+        /{formatBytes(telemetry?.ram_total_bytes ?? 0)}
+      </span>
+      <span className="text-[var(--border-strong)]">|</span>
+      <span>CPU {(telemetry?.cpu_utilization_pct ?? 0).toFixed(0)}%</span>
+      {telemetry?.gpu_temp_celsius != null && (
+        <>
+          <span className="text-[var(--border-strong)]">|</span>
+          <span>{telemetry.gpu_temp_celsius}°C</span>
+        </>
+      )}
+    </div>
+  );
+};
+
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>('benchmark');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -86,7 +152,6 @@ export const App: React.FC = () => {
   // Core app state
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [hwProfile, setHwProfile] = useState<SystemHardwareProfile | null>(null);
-  const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
   const [localModels, setLocalModels] = useState<LocalModelEntry[]>([]);
   const [scanningLibrary, setScanningLibrary] = useState(false);
   const [loadedModels, setLoadedModels] = useState<LoadedModelInfo[]>([]);
@@ -98,7 +163,6 @@ export const App: React.FC = () => {
   const [serverStatus, setServerStatus] = useState<GatewayStatus | null>(null);
   const [linkStatus, setLinkStatus] = useState<LinkStatus | null>(null);
   const [linkPeers, setLinkPeers] = useState<RemotePeer[]>([]);
-  const [logs, setLogs] = useState<ServerLogEntry[]>([]);
   const [downloads, setDownloads] = useState<DownloadJobState[]>([]);
   const [runtimeTargetPeerId, setRuntimeTargetPeerId] = useState<string | null>(null);
   const [searchTargetPeerId, setSearchTargetPeerId] = useState<string | null>(null);
@@ -236,14 +300,13 @@ export const App: React.FC = () => {
   useEffect(() => {
     (async () => {
       try {
-        const [s, hw, tel, loaded, rts, srv, initialLogs, dls, ver, lSt, lPeers] = await Promise.all([
+        const [s, hw, tel, loaded, rts, srv, dls, ver, lSt, lPeers] = await Promise.all([
           api.getSettings(),
           api.getHardwareProfile(),
           api.getTelemetrySnapshot(),
           api.listLoadedModels(),
           api.listInstalledRuntimes(),
           api.getServerStatus(),
-          api.getServerLogs(),
           api.listDownloads(),
           api.getAppVersion(),
           api.getLinkStatus(),
@@ -252,12 +315,11 @@ export const App: React.FC = () => {
         setSettings(s);
         setSampling(s.default_sampling ?? DEFAULT_SAMPLING);
         setHwProfile(hw);
-        setTelemetry(tel);
+        setTelemetrySnapshot(tel);
         setLoadedModels(loaded);
         if (loaded.length > 0) setActiveModelId(loaded[0].model_id);
         setRuntimes(rts);
         setServerStatus(srv);
-        setLogs(initialLogs);
         setDownloads(dls);
         setAppVersion(ver);
         setLinkStatus(lSt);
@@ -274,24 +336,7 @@ export const App: React.FC = () => {
     const unsubs: (() => void)[] = [];
 
     listen<TelemetrySnapshot>('telemetry-update', (ev) => {
-      setTelemetry(ev.payload);
-    }).then((fn) => unsubs.push(fn));
-
-    // A model load prints hundreds of lines: batch them into one re-render every 200 ms.
-    let pendingLogs: ServerLogEntry[] = [];
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
-    unsubs.push(() => {
-      if (flushTimer) clearTimeout(flushTimer);
-    });
-    listen<ServerLogEntry>('server-log', (ev) => {
-      pendingLogs.push(ev.payload);
-      if (flushTimer) return;
-      flushTimer = setTimeout(() => {
-        const batch = pendingLogs;
-        pendingLogs = [];
-        flushTimer = null;
-        setLogs((prev) => [...prev, ...batch].slice(-1500));
-      }, 200);
+      setTelemetrySnapshot(ev.payload);
     }).then((fn) => unsubs.push(fn));
 
     listen<LoadedModelInfo[]>('loaded-models-changed', (ev) => {
@@ -781,141 +826,136 @@ export const App: React.FC = () => {
               settings={settings}
               sampling={sampling}
               reasoningEffort={reasoningEffort}
-              telemetry={telemetry}
               onOpenQuickLoad={() => setQuickLoadOpen(true)}
             />
           )}
-          {tab === 'server' && settings && (
-            <ServerView
-              status={serverStatus}
-              settings={settings}
-              loadedModels={loadedModels}
-              localModels={localModels}
-              linkStatus={linkStatus}
-              linkPeers={linkPeers}
-              logs={logs}
-              onToggleServer={async (start) => {
-                try {
-                  setServerStatus(start ? await api.startServer() : await api.stopServer());
-                } catch (e) {
-                  setBannerError(String(e));
-                }
-              }}
-              onSaveSettings={handleSaveSettings}
-              onOpenQuickLoad={() => setQuickLoadOpen(true)}
-              onOpenLinkTab={() => setTab('link')}
-              onUnloadModel={handleUnloadModel}
-              onClearLogs={async () => {
-                await api.clearServerLogs();
-                setLogs([]);
-              }}
-            />
-          )}
-          {tab === 'link' && settings && (
-            <LinkView
-              status={linkStatus}
-              peers={linkPeers}
-              settings={settings}
-              activeRemoteModel={activeRemoteModel}
-              gatewayPort={serverStatus?.config.port ?? settings.server.port}
-              onSaveSettings={handleSaveSettings}
-              onRefreshSettings={() => api.getSettings().then(setSettings).catch(() => {})}
-              onStatusChange={setLinkStatus}
-              onPeersChange={syncLinkPeers}
-              onSelectRemoteModel={handleSelectRemoteModel}
-              onConfigureRemoteModel={handleRequestRemoteConfigure}
-              onManagePeerRuntimes={(peerId) => {
-                setRuntimeTargetPeerId(peerId);
-                setTab('runtime');
-              }}
-              onDownloadPeerModels={(peerId) => {
-                setSearchTargetPeerId(peerId);
-                setTab('search');
-              }}
-              onOpenPeerDownloads={(peerId) => {
-                setDownloadsTargetPeerId(peerId);
-                refreshRemoteDownloads(peerId);
-                setDownloadsOpen(true);
-              }}
-              onNavigateBenchmark={() => setTab('benchmark')}
-            />
-          )}
-          {tab === 'library' && settings && (
-            <LibraryView
-              models={localModels}
-              loadedModels={loadedModels}
-              settings={settings}
-              scanning={scanningLibrary}
-              onRescan={refreshLibrary}
-              onSaveSettings={handleSaveSettings}
-              onConfigureLoad={handleRequestLoad}
-            />
-          )}
-          {tab === 'search' && (
-            <SearchView
-              hwProfile={hwProfile}
-              linkPeers={linkPeers}
-              selectedPeerId={searchTargetPeerId}
-              onSelectPeerId={setSearchTargetPeerId}
-              onDownloadStarted={() => {
-                setDownloadsTargetPeerId(null);
-                refreshDownloads();
-                setDownloadsOpen(true);
-              }}
-              onRemoteDownloadStarted={(peerId) => {
-                setDownloadsTargetPeerId(peerId);
-                refreshRemoteDownloads(peerId);
-                setDownloadsOpen(true);
-              }}
-            />
-          )}
-          {tab === 'runtime' && settings && (
-            <RuntimeView
-              installed={runtimes}
-              settings={settings}
-              hwProfile={hwProfile}
-              linkPeers={linkPeers}
-              selectedPeerId={runtimeTargetPeerId}
-              onSelectPeerId={setRuntimeTargetPeerId}
-              onRefreshInstalled={refreshRuntimes}
-              onRefreshPeers={() => {
-                api.refreshLinkPeers().then(syncLinkPeers).catch(() => {});
-              }}
-              onOpenPeerDownloads={(peerId) => {
-                setDownloadsTargetPeerId(peerId);
-                refreshRemoteDownloads(peerId);
-                setDownloadsOpen(true);
-              }}
-              onSaveSettings={handleSaveSettings}
-              onSetActiveRuntime={async (id) => {
-                setSettings(await api.setActiveRuntime(id));
-              }}
-            />
-          )}
-          {tab === 'hardware' && settings && (
-            <HardwareView
-              profile={hwProfile}
-              telemetry={telemetry}
-              settings={settings}
-              onSaveSettings={handleSaveSettings}
-              onRefreshProfile={async () => setHwProfile(await api.refreshHardwareProfile())}
-            />
-          )}
-          {tab === 'settings' && settings && (
-            <SettingsView
-              settings={settings}
-              onSaveSettings={handleSaveSettings}
-              onRescanLibrary={refreshLibrary}
-              appVersion={appVersion}
-              updateInfo={updateInfo}
-              updateProgress={updateProgress}
-              checkingUpdate={checkingUpdate}
-              installingUpdate={installingUpdate}
-              updateError={updateError}
-              onCheckUpdate={handleCheckAppUpdate}
-              onInstallUpdate={handleInstallAppUpdate}
-            />
-          )}
+          <Suspense fallback={null}>
+            {tab === 'server' && settings && (
+              <ServerView
+                status={serverStatus}
+                settings={settings}
+                loadedModels={loadedModels}
+                localModels={localModels}
+                linkStatus={linkStatus}
+                linkPeers={linkPeers}
+                onToggleServer={async (start) => {
+                  try {
+                    setServerStatus(start ? await api.startServer() : await api.stopServer());
+                  } catch (e) {
+                    setBannerError(String(e));
+                  }
+                }}
+                onSaveSettings={handleSaveSettings}
+                onOpenQuickLoad={() => setQuickLoadOpen(true)}
+                onOpenLinkTab={() => setTab('link')}
+                onUnloadModel={handleUnloadModel}
+              />
+            )}
+            {tab === 'link' && settings && (
+              <LinkView
+                status={linkStatus}
+                peers={linkPeers}
+                settings={settings}
+                activeRemoteModel={activeRemoteModel}
+                gatewayPort={serverStatus?.config.port ?? settings.server.port}
+                onSaveSettings={handleSaveSettings}
+                onRefreshSettings={() => api.getSettings().then(setSettings).catch(() => {})}
+                onStatusChange={setLinkStatus}
+                onPeersChange={syncLinkPeers}
+                onSelectRemoteModel={handleSelectRemoteModel}
+                onConfigureRemoteModel={handleRequestRemoteConfigure}
+                onManagePeerRuntimes={(peerId) => {
+                  setRuntimeTargetPeerId(peerId);
+                  setTab('runtime');
+                }}
+                onDownloadPeerModels={(peerId) => {
+                  setSearchTargetPeerId(peerId);
+                  setTab('search');
+                }}
+                onOpenPeerDownloads={(peerId) => {
+                  setDownloadsTargetPeerId(peerId);
+                  refreshRemoteDownloads(peerId);
+                  setDownloadsOpen(true);
+                }}
+                onNavigateBenchmark={() => setTab('benchmark')}
+              />
+            )}
+            {tab === 'library' && settings && (
+              <LibraryView
+                models={localModels}
+                loadedModels={loadedModels}
+                settings={settings}
+                scanning={scanningLibrary}
+                onRescan={refreshLibrary}
+                onSaveSettings={handleSaveSettings}
+                onConfigureLoad={handleRequestLoad}
+              />
+            )}
+            {tab === 'search' && (
+              <SearchView
+                hwProfile={hwProfile}
+                linkPeers={linkPeers}
+                selectedPeerId={searchTargetPeerId}
+                onSelectPeerId={setSearchTargetPeerId}
+                onDownloadStarted={() => {
+                  setDownloadsTargetPeerId(null);
+                  refreshDownloads();
+                  setDownloadsOpen(true);
+                }}
+                onRemoteDownloadStarted={(peerId) => {
+                  setDownloadsTargetPeerId(peerId);
+                  refreshRemoteDownloads(peerId);
+                  setDownloadsOpen(true);
+                }}
+              />
+            )}
+            {tab === 'runtime' && settings && (
+              <RuntimeView
+                installed={runtimes}
+                settings={settings}
+                hwProfile={hwProfile}
+                linkPeers={linkPeers}
+                selectedPeerId={runtimeTargetPeerId}
+                onSelectPeerId={setRuntimeTargetPeerId}
+                onRefreshInstalled={refreshRuntimes}
+                onRefreshPeers={() => {
+                  api.refreshLinkPeers().then(syncLinkPeers).catch(() => {});
+                }}
+                onOpenPeerDownloads={(peerId) => {
+                  setDownloadsTargetPeerId(peerId);
+                  refreshRemoteDownloads(peerId);
+                  setDownloadsOpen(true);
+                }}
+                onSaveSettings={handleSaveSettings}
+                onSetActiveRuntime={async (id) => {
+                  setSettings(await api.setActiveRuntime(id));
+                }}
+              />
+            )}
+            {tab === 'hardware' && settings && (
+              <HardwareView
+                profile={hwProfile}
+                settings={settings}
+                onSaveSettings={handleSaveSettings}
+                onRefreshProfile={async () => setHwProfile(await api.refreshHardwareProfile())}
+              />
+            )}
+            {tab === 'settings' && settings && (
+              <SettingsView
+                settings={settings}
+                onSaveSettings={handleSaveSettings}
+                onRescanLibrary={refreshLibrary}
+                appVersion={appVersion}
+                updateInfo={updateInfo}
+                updateProgress={updateProgress}
+                checkingUpdate={checkingUpdate}
+                installingUpdate={installingUpdate}
+                updateError={updateError}
+                onCheckUpdate={handleCheckAppUpdate}
+                onInstallUpdate={handleInstallAppUpdate}
+              />
+            )}
+          </Suspense>
         </main>
 
         {/* Right Collapsible Inference Parameters Inspector */}
@@ -1004,115 +1044,83 @@ export const App: React.FC = () => {
           </button>
         </div>
 
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => setTab('hardware')}
-            className="flex items-center gap-2 hover:text-[var(--label-primary)] transition-colors cursor-pointer"
-          >
-            <span>
-              VRAM{' '}
-              <strong className="text-[var(--signal-green)]">
-                {formatBytes(telemetry?.vram_used_bytes ?? 0)}
-              </strong>
-              /{formatBytes(telemetry?.vram_total_bytes ?? 0)}
-            </span>
-            {telemetry && telemetry.shared_gpu_mem_used_bytes > 0 && (
-              <span
-                className={
-                  telemetry.wddm_spillover_warning
-                    ? 'text-[var(--signal-red)] font-semibold'
-                    : 'text-[var(--label-tertiary)]'
-                }
-              >
-                ({formatBytes(telemetry.shared_gpu_mem_used_bytes)} shared)
-              </span>
-            )}
-          </button>
-          <span className="text-[var(--border-strong)]">|</span>
-          <span>
-            RAM{' '}
-            <strong className="text-[var(--accent-text)]">
-              {formatBytes(telemetry?.ram_used_bytes ?? 0)}
-            </strong>
-            /{formatBytes(telemetry?.ram_total_bytes ?? 0)}
-          </span>
-          <span className="text-[var(--border-strong)]">|</span>
-          <span>CPU {(telemetry?.cpu_utilization_pct ?? 0).toFixed(0)}%</span>
-          {telemetry?.gpu_temp_celsius != null && (
-            <>
-              <span className="text-[var(--border-strong)]">|</span>
-              <span>{telemetry.gpu_temp_celsius}°C</span>
-            </>
-          )}
-        </div>
+        <FooterTelemetry onOpenHardware={() => setTab('hardware')} />
       </footer>
 
       {/* Downloads Popover */}
-      <DownloadsPopover
-        open={downloadsOpen}
-        onClose={() => setDownloadsOpen(false)}
-        downloads={downloads}
-        modelsDir={settings?.models_dirs[0] ?? ''}
-        linkPeers={linkPeers}
-        remoteDownloads={remoteDownloads}
-        selectedPeerId={downloadsTargetPeerId}
-        onSelectPeerId={setDownloadsTargetPeerId}
-        onRefresh={refreshDownloads}
-        onRefreshRemote={refreshRemoteDownloads}
-        onRefreshPeers={() => {
-          api.refreshLinkPeers().then(syncLinkPeers).catch(() => {});
-        }}
-        onModelReadyScan={() => {
-          refreshLibrary();
-          setTab('library');
-        }}
-      />
+      {downloadsOpen && (
+        <Suspense fallback={null}>
+          <DownloadsPopover
+            open={downloadsOpen}
+            onClose={() => setDownloadsOpen(false)}
+            downloads={downloads}
+            modelsDir={settings?.models_dirs[0] ?? ''}
+            linkPeers={linkPeers}
+            remoteDownloads={remoteDownloads}
+            selectedPeerId={downloadsTargetPeerId}
+            onSelectPeerId={setDownloadsTargetPeerId}
+            onRefresh={refreshDownloads}
+            onRefreshRemote={refreshRemoteDownloads}
+            onRefreshPeers={() => {
+              api.refreshLinkPeers().then(syncLinkPeers).catch(() => {});
+            }}
+            onModelReadyScan={() => {
+              refreshLibrary();
+              setTab('library');
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Full Load Configuration Modal (Local) */}
       {configuringModel && settings && (
-        <LoadConfigModal
-          model={configuringModel}
-          localModels={localModels}
-          runtimes={runtimes}
-          settings={settings}
-          cpuLogicalCores={hwProfile?.cpu.logical_cores ?? 8}
-          onCancel={() => setConfiguringModel(null)}
-          onConfirmLoad={(cfg, remember, forceOverride) =>
-            handleExecuteLoad(configuringModel, cfg, remember, forceOverride)
-          }
-        />
+        <Suspense fallback={null}>
+          <LoadConfigModal
+            model={configuringModel}
+            localModels={localModels}
+            runtimes={runtimes}
+            settings={settings}
+            cpuLogicalCores={hwProfile?.cpu.logical_cores ?? 8}
+            onCancel={() => setConfiguringModel(null)}
+            onConfirmLoad={(cfg, remember, forceOverride) =>
+              handleExecuteLoad(configuringModel, cfg, remember, forceOverride)
+            }
+          />
+        </Suspense>
       )}
 
       {/* Full Load Configuration Modal (Remote Link Peer) */}
       {configuringRemote && settings && (
-        <LoadConfigModal
-          model={configuringRemote.inspect.model}
-          localModels={localModels}
-          runtimes={runtimes}
-          settings={settings}
-          cpuLogicalCores={configuringRemote.inspect.cpu_logical_cores}
-          remoteTarget={{
-            peer: configuringRemote.peer,
-            inspect: configuringRemote.inspect,
-            onRefreshInspect: async () => {
-              const fresh = await api.remoteInspectModel(
-                configuringRemote.peer.node_id,
-                configuringRemote.inspect.model.id,
-              );
-              setConfiguringRemote((cur) => (cur ? { ...cur, inspect: fresh } : cur));
-              return fresh;
-            },
-          }}
-          onCancel={() => setConfiguringRemote(null)}
-          onConfirmLoad={(cfg, remember) =>
-            handleExecuteRemoteLoad(
-              configuringRemote.peer,
-              configuringRemote.inspect.model,
-              cfg,
-              remember,
-            )
-          }
-        />
+        <Suspense fallback={null}>
+          <LoadConfigModal
+            model={configuringRemote.inspect.model}
+            localModels={localModels}
+            runtimes={runtimes}
+            settings={settings}
+            cpuLogicalCores={configuringRemote.inspect.cpu_logical_cores}
+            remoteTarget={{
+              peer: configuringRemote.peer,
+              inspect: configuringRemote.inspect,
+              onRefreshInspect: async () => {
+                const fresh = await api.remoteInspectModel(
+                  configuringRemote.peer.node_id,
+                  configuringRemote.inspect.model.id,
+                );
+                setConfiguringRemote((cur) => (cur ? { ...cur, inspect: fresh } : cur));
+                return fresh;
+              },
+            }}
+            onCancel={() => setConfiguringRemote(null)}
+            onConfirmLoad={(cfg, remember) =>
+              handleExecuteRemoteLoad(
+                configuringRemote.peer,
+                configuringRemote.inspect.model,
+                cfg,
+                remember,
+              )
+            }
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -19,7 +19,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tracing::info;
 
-const LOG_RING_CAPACITY: usize = 2000;
+const LOG_RING_CAPACITY: usize = 1000;
 
 #[derive(Debug, Error)]
 pub enum SupervisorError {
@@ -120,14 +120,14 @@ pub struct ModelSupervisor {
 
 impl ModelSupervisor {
     pub fn new() -> Self {
-        let (log_tx, _) = broadcast::channel(512);
+        let (log_tx, _) = broadcast::channel(128);
         Self {
             instances: RwLock::new(HashMap::new()),
             load_lock: Mutex::new(()),
             placement_dirty: Arc::new(AtomicBool::new(false)),
             memory_epoch: AtomicU64::new(0),
             log_tx,
-            log_ring: Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY))),
+            log_ring: Arc::new(Mutex::new(VecDeque::new())),
             #[cfg(target_os = "windows")]
             job_object: WindowsJobGuard::create().ok(),
         }

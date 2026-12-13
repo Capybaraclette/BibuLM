@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import {
   Check,
   Copy,
@@ -39,13 +40,11 @@ interface ServerViewProps {
   localModels: LocalModelEntry[];
   linkStatus: LinkStatus | null;
   linkPeers: RemotePeer[];
-  logs: ServerLogEntry[];
   onToggleServer: (start: boolean) => void;
   onSaveSettings: (next: AppSettings) => void;
   onOpenQuickLoad: () => void;
   onOpenLinkTab: () => void;
   onUnloadModel: (modelId: string) => void;
-  onClearLogs: () => void;
 }
 
 const ENDPOINTS = [
@@ -77,14 +76,13 @@ export const ServerView: React.FC<ServerViewProps> = ({
   localModels,
   linkStatus,
   linkPeers,
-  logs,
   onToggleServer,
   onSaveSettings,
   onOpenQuickLoad,
   onOpenLinkTab,
   onUnloadModel,
-  onClearLogs,
 }) => {
+  const [logs, setLogs] = useState<ServerLogEntry[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [tokensModalOpen, setTokensModalOpen] = useState(false);
   const [tokens, setTokens] = useState<ApiTokenRecord[]>([]);
@@ -114,6 +112,44 @@ export const ServerView: React.FC<ServerViewProps> = ({
   useEffect(() => {
     loadTokens();
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getServerLogs().then((initial) => {
+      if (!cancelled) setLogs(initial);
+    }).catch(() => {});
+
+    let pendingLogs: ServerLogEntry[] = [];
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let unlisten: (() => void) | undefined;
+
+    listen<ServerLogEntry>('server-log', (ev) => {
+      pendingLogs.push(ev.payload);
+      if (flushTimer) return;
+      flushTimer = setTimeout(() => {
+        const batch = pendingLogs;
+        pendingLogs = [];
+        flushTimer = null;
+        if (!cancelled) {
+          setLogs((prev) => [...prev, ...batch].slice(-1000));
+        }
+      }, 200);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+
+    return () => {
+      cancelled = true;
+      if (flushTimer) clearTimeout(flushTimer);
+      unlisten?.();
+    };
+  }, []);
+
+  const handleClearLogs = async () => {
+    await api.clearServerLogs();
+    setLogs([]);
+  };
 
   useEffect(() => {
     if (loadedModels.length === 0) {
@@ -760,7 +796,7 @@ export const ServerView: React.FC<ServerViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={onClearLogs}
+                onClick={handleClearLogs}
                 className="p-1.5 rounded-md text-[#a1a1a6] hover:text-[#ff453a] cursor-pointer"
                 title="Clear logs"
                 aria-label="Clear logs"

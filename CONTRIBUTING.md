@@ -42,7 +42,7 @@ For larger changes, **open an issue first** to align on scope before writing cod
 | Tool | Minimum version | Purpose |
 | --- | --- | --- |
 | [Rust](https://rustup.rs/) | stable (edition 2024) | Core workspace, Tauri backend, and headless CLI |
-| [Node.js](https://nodejs.org/) + npm | 22.x | Frontend build (`ui/` — Vite + React + TypeScript) |
+| [Node.js](https://nodejs.org/) + npm | 22.x | Frontend build (`ui/` — Vite + Preact/React-compat + TypeScript) |
 | [Go](https://go.dev/) | 1.27.4+ *(optional)* | Only needed to build the `bibulm-linkd` Tailscale sidecar |
 | `git` | recent | Version control |
 | Docker + Compose | *(optional)* | Only needed if working on the headless server container |
@@ -91,7 +91,7 @@ cargo run -p bibulm-app --no-default-features
 
 ### BibuLM Link sidecar (optional)
 
-If you are working on BibuLM Link, build the Go `tsnet` sidecar binary:
+If you are working on BibuLM Link, build the Go Tailscale userspace sidecar binary:
 
 ```powershell
 # Windows

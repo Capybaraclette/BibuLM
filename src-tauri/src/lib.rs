@@ -12,31 +12,118 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+#[cfg(windows)]
+fn webview2_browser_args() -> String {
+    let process_flags = if std::env::var_os("BIBULM_WEBVIEW_MULTIPROCESS")
+        .is_some_and(|v| v == "1")
+    {
+        "--in-process-gpu --renderer-process-limit=1 --process-per-site --enable-features=NetworkServiceInProcess2"
+    } else {
+        "--single-process"
+    };
+    format!(
+        "{process_flags} --disable-gpu --disable-gpu-compositing --disable-software-rasterizer \
+         --enable-low-end-device-mode --num-raster-threads=1 --disable-webgl --disable-webgl2 \
+         --disable-3d-apis --disable-accelerated-2d-canvas \
+         --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,PaintHolding,Prerender2,SpareRendererForSitePerProcess,MetricsReporting \
+         --disable-extensions --disable-sync --disable-background-networking \
+         --disable-component-update --disable-default-apps --disable-breakpad \
+         --disable-crash-reporter --disable-spell-checking --disable-speech-api \
+         --disable-remote-fonts --disable-print-preview --no-pings \
+         --disk-cache-size=1 --media-cache-size=1 \
+         --js-flags=\"--optimize-for-size --max-old-space-size=48\""
+    )
+}
+
+#[cfg(windows)]
+fn configure_windows_webview(win: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+    };
+    use windows_core::Interface;
+
+    let _ = win.with_webview(|wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2()
+            && let Ok(settings) = core.Settings()
+        {
+            let _ = settings.SetIsStatusBarEnabled(false);
+            let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                let _ = s4.SetIsGeneralAutofillEnabled(false);
+                let _ = s4.SetIsPasswordAutosaveEnabled(false);
+            }
+            if let Ok(s5) = settings.cast::<ICoreWebView2Settings5>() {
+                let _ = s5.SetIsPinchZoomEnabled(false);
+            }
+            if let Ok(s6) = settings.cast::<ICoreWebView2Settings6>() {
+                let _ = s6.SetIsSwipeNavigationEnabled(false);
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn configure_windows_webview(_win: &tauri::WebviewWindow) {}
+
+#[cfg(windows)]
+fn set_webview_memory_level(win: &tauri::WebviewWindow, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+
+    let level = if low {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    let _ = win.with_webview(move |wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2()
+            && let Ok(core19) = core.cast::<ICoreWebView2_19>()
+        {
+            let _ = core19.SetMemoryUsageTargetLevel(level);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn set_webview_memory_level(_win: &tauri::WebviewWindow, _low: bool) {}
+
 fn ensure_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         apply_windows_taskbar_icon(&win);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        set_webview_memory_level(&win, false);
         return;
     }
 
     let created = if let Some(cfg) = app.config().app.windows.first() {
-        WebviewWindowBuilder::from_config(app, cfg).and_then(|b| b.visible(false).build())
+        WebviewWindowBuilder::from_config(app, cfg).and_then(|b| {
+            let b = b.visible(false);
+            #[cfg(windows)]
+            let b = b.additional_browser_args(&webview2_browser_args());
+            b.build()
+        })
     } else {
-        WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+        let b = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
             .title("BibuLM")
             .inner_size(1440.0, 900.0)
             .min_inner_size(1080.0, 700.0)
             .resizable(true)
             .decorations(false)
-            .visible(false)
-            .build()
+            .visible(false);
+        #[cfg(windows)]
+        let b = b.additional_browser_args(&webview2_browser_args());
+        b.build()
     };
 
     match created {
         Ok(win) => {
             apply_windows_taskbar_icon(&win);
+            configure_windows_webview(&win);
             let _ = win.show();
             let _ = win.set_focus();
         }
@@ -241,6 +328,15 @@ pub fn run() {
         .with_env_filter("info,bibulm=debug")
         .try_init();
 
+    let _tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(6)
+        .thread_stack_size(1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("Failed to create Tokio runtime");
+    tauri::async_runtime::set(_tokio_rt.handle().clone());
+
     init_windows_app_user_model_id();
 
     // Enforce single running BibuLM instance: if one is already running, focus it and exit.
@@ -272,11 +368,12 @@ pub fn run() {
             // Setup System Tray (minimize to tray while OpenAI API server continues running)
             setup_system_tray(&handle)?;
 
-            // Start background telemetry loop (every 1.5s) + per-PID VRAM/RAM & WDDM spillover sync
+            // Start background telemetry loop (every 1.5s focused, 4.5s unfocused) + per-PID VRAM/RAM & WDDM spillover sync
             let tel_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(1500));
                 let mut last_memory_epoch = tel_handle.state::<AppState>().supervisor.memory_epoch();
+                let mut unfocused_ticks: u8 = 0;
                 loop {
                     interval.tick().await;
                     let state = tel_handle.state::<AppState>();
@@ -293,6 +390,15 @@ pub fn run() {
                     let pids = state.supervisor.loaded_pids().await;
                     if !has_window && pids.is_empty() && !link_enabled && !epoch_changed {
                         continue;
+                    }
+                    let focused = state.window_focused.load(Ordering::Acquire);
+                    if has_window && !focused && pids.is_empty() && !epoch_changed {
+                        unfocused_ticks = unfocused_ticks.wrapping_add(1);
+                        if !unfocused_ticks.is_multiple_of(3) {
+                            continue;
+                        }
+                    } else {
+                        unfocused_ticks = 0;
                     }
                     let sample_res = {
                         match state.hardware.lock() {
@@ -357,7 +463,7 @@ pub fn run() {
                     (s.logs_dir.clone(), s.log_retention_days)
                 };
                 let (file_tx, file_rx) =
-                    tokio::sync::mpsc::channel::<bibulm_runtime::ServerLogEntry>(2048);
+                    tokio::sync::mpsc::channel::<bibulm_runtime::ServerLogEntry>(256);
                 let logs_dir_worker = logs_dir.clone();
                 tokio::task::spawn_blocking(move || {
                     run_rotating_log_writer(logs_dir_worker, retention_days, file_rx);
@@ -446,6 +552,12 @@ pub fn run() {
                 ensure_main_window(&handle);
             }
 
+            // One-shot trim after startup tasks settle to evict cold init pages in bibulm-app.
+            tauri::async_runtime::spawn(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                trim_working_set();
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -474,6 +586,14 @@ pub fn run() {
                             link.disconnect(&link_cfg).await;
                             sup.unload_all().await;
                         });
+                    }
+                }
+                WindowEvent::Focused(focused) if window.label() == "main" => {
+                    let app_handle = window.app_handle();
+                    let state = app_handle.state::<AppState>();
+                    state.window_focused.store(*focused, Ordering::Release);
+                    if let Some(wv_win) = app_handle.get_webview_window("main") {
+                        set_webview_memory_level(&wv_win, !*focused);
                     }
                 }
                 WindowEvent::Destroyed if window.label() == "main" => {
@@ -682,7 +802,7 @@ fn run_rotating_log_writer(
                 .append(true)
                 .open(path)
                 .ok()
-                .map(BufWriter::new);
+                .map(|f| BufWriter::with_capacity(4096, f));
         }
 
         if let Some(ref mut w) = writer {

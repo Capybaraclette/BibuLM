@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   Activity,
@@ -29,13 +29,42 @@ import type {
   QuickTestStreamChunk,
   ReasoningEffort,
   SamplingParams,
-  TelemetrySnapshot,
 } from '../types';
 import { api, formatBytes, formatMiB, placementTotals } from '../api';
+import { useTelemetry } from '../telemetryStore';
 import { MemorySourceBadge, PlacementBadge, PlacementBar } from '../components/PlacementBadge';
 import { PageHeader } from '../components/PageHeader';
-import { PlaygroundTab } from '../components/bench/PlaygroundTab';
-import { MatrixBenchTab } from '../components/bench/MatrixBenchTab';
+
+const PlaygroundTab = lazy(() =>
+  import('../components/bench/PlaygroundTab').then((m) => ({ default: m.PlaygroundTab })),
+);
+const MatrixBenchTab = lazy(() =>
+  import('../components/bench/MatrixBenchTab').then((m) => ({ default: m.MatrixBenchTab })),
+);
+
+const WddmSpilloverBanner: React.FC<{
+  activeModel: LoadedModelInfo;
+  hasGpu: boolean;
+}> = ({ activeModel, hasGpu }) => {
+  const telemetry = useTelemetry();
+  const liveSpillover = Boolean(
+    hasGpu &&
+      (activeModel.placement.wddm_shared_spillover_detected ||
+        telemetry?.wddm_spillover_warning),
+  );
+  if (!liveSpillover) return null;
+  return (
+    <div className="flex items-center gap-2 rounded-lg bg-[var(--signal-red-soft)] border border-[var(--signal-red-border)] px-3 py-2 text-[12px] text-[var(--signal-red)]">
+      <AlertTriangle className="w-4 h-4 shrink-0" />
+      <span>
+        <strong>Windows WDDM Shared Memory Spillover Detected</strong> (
+        {formatBytes(telemetry?.shared_gpu_mem_used_bytes ?? 0)} shared GPU memory in
+        use). Reduce context length, quantize KV cache (Q8_0/Q4_0), disable Vision if
+        unused, or offload MoE experts explicitly via <code>--n-cpu-moe</code>!
+      </span>
+    </div>
+  );
+};
 
 interface BenchmarkViewProps {
   activeModel: LoadedModelInfo | null;
@@ -45,7 +74,6 @@ interface BenchmarkViewProps {
   settings: AppSettings | null;
   sampling: SamplingParams;
   reasoningEffort: ReasoningEffort;
-  telemetry: TelemetrySnapshot | null;
   onOpenQuickLoad: () => void;
 }
 
@@ -66,7 +94,6 @@ export const BenchmarkView: React.FC<BenchmarkViewProps> = ({
   settings,
   sampling,
   reasoningEffort,
-  telemetry,
   onOpenQuickLoad,
 }) => {
   const [subTab, setSubTab] = useState<'quick' | 'playground' | 'matrix' | 'history'>('quick');
@@ -188,15 +215,12 @@ export const BenchmarkView: React.FC<BenchmarkViewProps> = ({
   };
 
   const pt = activeModel ? placementTotals(activeModel.placement, activeModel.breakdown) : null;
-  const liveSpillover = Boolean(
-    activeModel &&
-      pt &&
-      pt.totalGpu > 0 &&
-      (activeModel.placement.wddm_shared_spillover_detected ||
-        telemetry?.wddm_spillover_warning),
-  );
   const livePlacementStatus =
-    activeModel && liveSpillover && activeModel.placement_status === 'gpu_only'
+    activeModel &&
+    pt &&
+    pt.totalGpu > 0 &&
+    activeModel.placement.wddm_shared_spillover_detected &&
+    activeModel.placement_status === 'gpu_only'
       ? 'gpu_spillover_warning'
       : activeModel?.placement_status ?? 'unknown';
   const maxTgHistory = Math.max(...history.map((h) => h.generation_tok_s), 1);
@@ -326,17 +350,7 @@ export const BenchmarkView: React.FC<BenchmarkViewProps> = ({
 
             <PlacementBar placement={activeModel.placement} breakdown={activeModel.breakdown} />
 
-            {liveSpillover && (
-              <div className="flex items-center gap-2 rounded-lg bg-[var(--signal-red-soft)] border border-[var(--signal-red-border)] px-3 py-2 text-[12px] text-[var(--signal-red)]">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>
-                  <strong>Windows WDDM Shared Memory Spillover Detected</strong> (
-                  {formatBytes(telemetry?.shared_gpu_mem_used_bytes ?? 0)} shared GPU memory in
-                  use). Reduce context length, quantize KV cache (Q8_0/Q4_0), disable Vision if
-                  unused, or offload MoE experts explicitly via <code>--n-cpu-moe</code>!
-                </span>
-              </div>
-            )}
+            <WddmSpilloverBanner activeModel={activeModel} hasGpu={pt.totalGpu > 0} />
           </div>
         ) : (
           <div className="bibulm-card border-dashed p-5 flex items-center justify-between gap-4">
@@ -395,23 +409,27 @@ export const BenchmarkView: React.FC<BenchmarkViewProps> = ({
       {/* Tab Content */}
       <div className="flex-1 overflow-y-auto p-6 space-y-4">
         {subTab === 'playground' && (
-          <PlaygroundTab
-            activeModel={activeModel}
-            activeRemoteModel={activeRemoteModel}
-            sampling={sampling}
-            reasoningEffort={reasoningEffort}
-            onOpenQuickLoad={onOpenQuickLoad}
-          />
+          <Suspense fallback={null}>
+            <PlaygroundTab
+              activeModel={activeModel}
+              activeRemoteModel={activeRemoteModel}
+              sampling={sampling}
+              reasoningEffort={reasoningEffort}
+              onOpenQuickLoad={onOpenQuickLoad}
+            />
+          </Suspense>
         )}
 
         {subTab === 'matrix' && (
-          <MatrixBenchTab
-            activeModel={activeModel}
-            localModels={localModels}
-            runtimes={runtimes}
-            settings={settings}
-            onOpenQuickLoad={onOpenQuickLoad}
-          />
+          <Suspense fallback={null}>
+            <MatrixBenchTab
+              activeModel={activeModel}
+              localModels={localModels}
+              runtimes={runtimes}
+              settings={settings}
+              onOpenQuickLoad={onOpenQuickLoad}
+            />
+          </Suspense>
         )}
 
         {subTab === 'quick' && (

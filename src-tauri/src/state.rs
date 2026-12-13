@@ -18,6 +18,7 @@ pub struct AppState {
     pub link_hw_snapshot: Arc<RwLock<LinkHardwareSnapshot>>,
     pub gateway: Arc<ApiGateway>,
     pub allow_exit: Arc<AtomicBool>,
+    pub window_focused: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -62,6 +63,7 @@ impl AppState {
             link_hw_snapshot,
             gateway,
             allow_exit: Arc::new(AtomicBool::new(false)),
+            window_focused: Arc::new(AtomicBool::new(true)),
         })
     }
 }

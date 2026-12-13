@@ -58,7 +58,7 @@ Use **BibuLM Link** to connect your laptop, desktop, and **BibuLM-server** GPU n
 
 ### Native &amp; lightweight
 
-Built with Rust and Tauri v2 instead of Electron, so your memory stays free for models and KV cache, with live VRAM/RAM spillover verification and built-in `llama-bench` and `basalt-bench` matrices.
+Built with Rust, Preact, and Tauri v2 instead of Electron — staying around ~50 MB total idle RAM on Windows across UI, backend, and Link (with lazy-loaded views, single-process WebView2, and a stripped Tailscale userspace engine) so your memory stays free for models and KV cache, alongside live VRAM/RAM spillover verification and built-in `llama-bench` and `basalt-bench` matrices.
 
 </td>
 </tr>
@@ -126,15 +126,15 @@ Built with Rust and Tauri v2 instead of Electron, so your memory stays free for 
 | **Models &amp; Library** | Search HuggingFace GGUF and `.basalt` repos with capability badges (Vision, Reasoning) and sanitized READMEs · grouped split-GGUF and `.basalt` quantizations with live VRAM fit verdicts · persistent pause/resume HTTP Range downloads with SHA-256 verification · recursive local library scanning |
 | **API Gateway** | Local `axum` reverse-proxy gateway on `http://127.0.0.1:1234` · OpenAI endpoints (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`) · **Anthropic `/v1/messages` &amp; `/v1/messages/count_tokens`** with `x-api-key` auth for Claude Code · exact &amp; glob Model Alias Routing + fallback · SSE streaming, CORS, LAN toggle, JIT model loading, idle TTL auto-unload, SHA-256 API keys, and rotating logs |
 | **Benchmark &amp; Telemetry** | Interactive multi-turn API Playground (Vision upload, Tools JSON + `tool_calls`, Structured JSON Schema, KV prefix cache telemetry) · multi-config `llama-bench` &amp; `basalt-bench` sweep matrices · SQLite benchmark history with CSV/JSON export · live `/metrics` &amp; `/slots` telemetry and GPU VRAM vs. RAM / WDDM spillover verification |
-| **Desktop App** | Native Rust + Tauri v2 app · automatic Windows updates with `SHA256SUMS.txt` verification · OS process cleanup (`Job Objects` / `PR_SET_PDEATHSIG`) · OS-encrypted tokens (Windows DPAPI) · system tray and keyboard shortcuts |
-| **BibuLM Link** | BYO Tailscale / Headscale mesh via an embedded `tsnet` userspace sidecar plus Direct URL connections — discover your remote GPUs, stream remote models through your local API gateway, and trigger remote loads, unloads, runtime installs, and model downloads |
+| **Desktop App** | Native Rust + Preact + Tauri v2 app · ~50 MB idle RAM footprint on Windows (lazy-loaded views, single-process WebView2 with `BIBULM_WEBVIEW_MULTIPROCESS=1` fallback, focus-aware memory target &amp; telemetry throttling, working-set trimming) · automatic Windows updates with `SHA256SUMS.txt` verification · OS process cleanup (`Job Objects` / `PR_SET_PDEATHSIG`) · OS-encrypted tokens (Windows DPAPI) · system tray and keyboard shortcuts |
+| **BibuLM Link** | BYO Tailscale / Headscale mesh via a stripped embedded Tailscale userspace engine (`ipnlocal` + WireGuard + gVisor `netstack`, ~1–5 MB resident RAM) plus Direct URL connections — discover your remote GPUs, stream remote models through your local API gateway, and trigger remote loads, unloads, runtime installs, and model downloads |
 | **BibuLM-server** | Docker-ready remote GPU server (`capybaraclette/bibulm:latest`) — runs the inference gateway on port `7429`, joins your BibuLM Link tailnet or accepts direct LAN/VPN connections, and lets BibuLM Desktop manage runtimes and models remotely |
 
 ## BibuLM Link and BibuLM-server
 
 ### BibuLM Link (BYO Tailscale Mesh &amp; Direct URL)
 
-Sign in with your own Tailscale (or self-hosted Headscale) account inside **Link**. BibuLM runs completely in userspace (`tsnet`) — no admin rights, no system VPN install, and no third-party relay servers. Peers authenticate cryptographically via Tailscale WhoIs (`self_only` by default), so your laptop can route `http://127.0.0.1:1234/v1` requests straight to your home GPU rig over encrypted WireGuard tunnels.
+Sign in with your own Tailscale (or self-hosted Headscale) account inside **Link**. BibuLM runs completely in userspace using Tailscale's Go engine (`ipnlocal` + WireGuard + gVisor `netstack`) — no admin rights, no system VPN install, and no third-party relay servers. Peers authenticate cryptographically via Tailscale WhoIs (`self_only` by default), so your laptop can route `http://127.0.0.1:1234/v1` requests straight to your home GPU rig over encrypted WireGuard tunnels.
 
 Already have Tailscale, WireGuard, or a local LAN between your PC and your server? Enter your **BibuLM-server** address directly in **BibuLM Desktop → Link** (e.g. `192.168.1.50:7429` or `http://100.x.x.x:7429`) to connect without running a second Tailscale layer.
 

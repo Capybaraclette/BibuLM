@@ -95,21 +95,22 @@ func (n *LinkNode) Peers() []DiscoveredPeer {
 
 func (n *LinkNode) RefreshPeers(ctx context.Context) {
 	n.mu.RLock()
-	lc := n.lc
-	selfID := ""
-	if n.status.NodeID != "" {
-		selfID = n.status.NodeID
-	}
+	lb := n.lb
 	n.mu.RUnlock()
 
-	if lc == nil {
+	if lb == nil {
 		return
 	}
 
-	st, err := lc.Status(ctx)
-	if err != nil {
+	st := lb.Status()
+	if st == nil {
 		return
 	}
+
+	n.mu.Lock()
+	n.applyStatusLocked(st)
+	selfID := n.status.NodeID
+	n.mu.Unlock()
 
 	type candidate struct {
 		nodeID   string
@@ -163,7 +164,7 @@ func (n *LinkNode) RefreshPeers(ctx context.Context) {
 		results []DiscoveredPeer
 	)
 
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, 4)
 	for _, c := range candidates {
 		wg.Add(1)
 		go func(c candidate) {

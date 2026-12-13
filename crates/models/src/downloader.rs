@@ -203,7 +203,7 @@ pub struct DownloadManager {
 
 impl DownloadManager {
     pub fn new(db: Database, max_concurrent: usize) -> Self {
-        let (events_tx, _) = broadcast::channel(256);
+        let (events_tx, _) = broadcast::channel(64);
         let mut initial = HashMap::new();
         if let Ok(records) = db.list_downloads() {
             for r in records {

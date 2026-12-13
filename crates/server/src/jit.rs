@@ -127,7 +127,8 @@ impl GatewayContext {
         settings: Arc<RwLock<AppSettings>>,
     ) -> Self {
         let http_client = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .expect("gateway reqwest client");
         Self {

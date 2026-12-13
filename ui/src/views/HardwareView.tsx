@@ -4,15 +4,14 @@ import type {
   AppSettings,
   GuardrailLevel,
   SystemHardwareProfile,
-  TelemetrySnapshot,
 } from '../types';
 import { api, formatBytes, hasBlackwellSm12x } from '../api';
+import { useTelemetry } from '../telemetryStore';
 import { Toggle } from '../components/Toggle';
 import { PageHeader } from '../components/PageHeader';
 
 interface HardwareViewProps {
   profile: SystemHardwareProfile | null;
-  telemetry: TelemetrySnapshot | null;
   settings: AppSettings;
   onSaveSettings: (next: AppSettings) => void;
   onRefreshProfile: () => void;
@@ -43,11 +42,11 @@ const GUARDRAILS: { id: GuardrailLevel; label: string; desc: string }[] = [
 
 export const HardwareView: React.FC<HardwareViewProps> = ({
   profile,
-  telemetry,
   settings,
   onSaveSettings,
   onRefreshProfile,
 }) => {
+  const telemetry = useTelemetry();
   const [copied, setCopied] = useState(false);
 
   const handleCopyInfo = async () => {

@@ -134,6 +134,9 @@ impl Database {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA cache_size = -256;
+            PRAGMA mmap_size = 0;
+            PRAGMA temp_store = FILE;
 
             CREATE TABLE IF NOT EXISTS kv_settings (
                 key TEXT PRIMARY KEY,
@@ -217,6 +220,7 @@ impl Database {
             );
             "#,
         )?;
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
 
         Ok(())
     }

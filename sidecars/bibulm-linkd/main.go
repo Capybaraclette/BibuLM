@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -29,7 +31,26 @@ type Config struct {
 	AuthKey           string
 }
 
+func configureRuntimeMemory() {
+	if os.Getenv("GOMAXPROCS") == "" {
+		runtime.GOMAXPROCS(1)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(10)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(8 << 20)
+	}
+}
+
+func reclaimMemory() {
+	runtime.GC()
+	debug.FreeOSMemory()
+	trimWorkingSet()
+}
+
 func main() {
+	configureRuntimeMemory()
 	// Keep all diagnostic logs on stderr so stdout remains clean for the JSON handshake.
 	log.SetOutput(os.Stderr)
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)

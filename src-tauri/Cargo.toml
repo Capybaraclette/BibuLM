@@ -42,3 +42,5 @@ anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+webview2-com = "0.39"
+windows-core = "0.62"

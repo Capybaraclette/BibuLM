@@ -131,7 +131,7 @@ impl HardwareMonitor {
         let mut sys = System::new_with_specifics(
             RefreshKind::nothing()
                 .with_cpu(CpuRefreshKind::everything())
-                .with_memory(MemoryRefreshKind::everything()),
+                .with_memory(MemoryRefreshKind::nothing().with_ram()),
         );
         sys.refresh_cpu_all();
         sys.refresh_memory();

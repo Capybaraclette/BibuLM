@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   Check,
@@ -31,7 +31,9 @@ import type {
 } from '../types';
 import { api, defaultLoadConfigForModel, formatBytes, formatMiB, getBasaltKvOptions, isBasaltRuntime } from '../api';
 import { Toggle } from './Toggle';
-import { LlamaFlagsCatalogPanel } from './LlamaFlagsCatalogPanel';
+const LlamaFlagsCatalogPanel = lazy(() =>
+  import('./LlamaFlagsCatalogPanel').then((m) => ({ default: m.LlamaFlagsCatalogPanel })),
+);
 import {
   FloatField,
   KV_QUANT_OPTIONS,
@@ -1288,11 +1290,13 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                 </div>
               )}
 
-              <LlamaFlagsCatalogPanel
-                cliFlags={config.cli_flags ?? {}}
-                discoveredFlags={discoveredFlags}
-                onChange={(next) => patch({ cli_flags: next })}
-              />
+              <Suspense fallback={null}>
+                <LlamaFlagsCatalogPanel
+                  cliFlags={config.cli_flags ?? {}}
+                  discoveredFlags={discoveredFlags}
+                  onChange={(next) => patch({ cli_flags: next })}
+                />
+              </Suspense>
 
               <div className="space-y-1 pt-2 border-t border-[var(--border-hairline)]">
                 <span className="text-[var(--label-secondary)]">

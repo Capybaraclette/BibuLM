@@ -158,11 +158,12 @@ impl LinkManager {
         let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let state_dir = data_dir.join("link").join("tsnet-state");
         let http_client = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .expect("link reqwest client");
-        let (status_tx, _) = broadcast::channel(64);
-        let (peers_tx, _) = broadcast::channel(64);
+        let (status_tx, _) = broadcast::channel(16);
+        let (peers_tx, _) = broadcast::channel(16);
 
         let sidecar = locate_sidecar_binary();
         let hostname = effective_device_name(initial_cfg);
@@ -254,6 +255,9 @@ impl LinkManager {
             .arg(cfg.access_policy.as_str())
             .arg(format!("--expose-models={}", cfg.expose_local_models))
             .env("BIBULM_LINK_SECRET", &self.secret)
+            .env("GOMAXPROCS", "1")
+            .env("GOGC", "10")
+            .env("GOMEMLIMIT", "8MiB")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -417,7 +421,7 @@ impl LinkManager {
                         )
                         .await;
                     }
-                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    tokio::time::sleep(Duration::from_secs(8)).await;
                 } else {
                     tokio::time::sleep(Duration::from_millis(900)).await;
                 }
