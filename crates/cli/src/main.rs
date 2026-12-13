@@ -42,9 +42,12 @@ fn main() -> ExitCode {
         )
         .try_init();
 
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(6)
+        .worker_threads(workers)
+        .max_blocking_threads(12)
         .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()

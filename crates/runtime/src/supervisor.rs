@@ -120,7 +120,7 @@ pub struct ModelSupervisor {
 
 impl ModelSupervisor {
     pub fn new() -> Self {
-        let (log_tx, _) = broadcast::channel(128);
+        let (log_tx, _) = broadcast::channel(256);
         Self {
             instances: RwLock::new(HashMap::new()),
             load_lock: Mutex::new(()),

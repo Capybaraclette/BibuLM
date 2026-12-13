@@ -330,37 +330,88 @@ fn build_windows_update_script(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
 
+    let log_path = installer_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("last-update.log");
+
     let esc = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
     let installer_ps = esc(installer_path);
     let current_exe_ps = esc(current_exe);
     let default_exe_ps = esc(default_nsis_exe);
+    let log_path_ps = esc(&log_path);
 
     let install_cmd = if is_msi {
         format!(
-            "Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '{installer_ps}', '/passive', '/norestart') -Wait"
+            "$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i \"{installer_ps}\" /passive /norestart' -Wait -PassThru"
         )
     } else {
-        // NSIS setup supports /S for silent update into the existing install directory.
-        format!("Start-Process -FilePath '{installer_ps}' -ArgumentList '/S' -Wait")
+        // NSIS setup supports /S /UPDATE for silent in-place updates into the registered install directory.
+        format!(
+            "$proc = Start-Process -FilePath '{installer_ps}' -ArgumentList @('/S', '/UPDATE') -Wait -PassThru"
+        )
+    };
+
+    let resolve_success_exe = if is_msi {
+        format!(
+            "    if ('{current_exe_ps}' -and (Test-Path '{current_exe_ps}')) {{\n\
+        $launchExe = '{current_exe_ps}'\n\
+    }} elseif ('{default_exe_ps}' -and (Test-Path '{default_exe_ps}')) {{\n\
+        $launchExe = '{default_exe_ps}'\n\
+    }}"
+        )
+    } else {
+        format!(
+            "    try {{\n\
+        $reg = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\BibuLM' -ErrorAction SilentlyContinue\n\
+        if ($reg -and $reg.InstallLocation) {{\n\
+            $regExe = Join-Path ($reg.InstallLocation.Trim().Trim('\"')) 'bibulm-app.exe'\n\
+            if (Test-Path $regExe) {{ $launchExe = $regExe }}\n\
+        }}\n\
+    }} catch {{}}\n\
+    if (-not $launchExe -and '{default_exe_ps}' -and (Test-Path '{default_exe_ps}')) {{\n\
+        $launchExe = '{default_exe_ps}'\n\
+    }} elseif (-not $launchExe -and '{current_exe_ps}' -and (Test-Path '{current_exe_ps}')) {{\n\
+        $launchExe = '{current_exe_ps}'\n\
+    }}"
+        )
     };
 
     // Leading UTF-8 BOM ensures Windows PowerShell 5.1 decodes non-ASCII user paths correctly.
     format!(
-        "\u{FEFF}$ErrorActionPreference = 'SilentlyContinue'\n\
+        "\u{FEFF}$ErrorActionPreference = 'Continue'\n\
 try {{\n\
     Wait-Process -Id {current_pid} -Timeout 15 -ErrorAction SilentlyContinue\n\
 }} catch {{}}\n\
 Start-Sleep -Milliseconds 600\n\
-{install_cmd}\n\
+$proc = $null\n\
+$installErr = ''\n\
 try {{\n\
-    Add-Type -Namespace BibuLMWin32 -Name ShellNotify -MemberDefinition '[System.Runtime.InteropServices.DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);'\n\
-    [BibuLMWin32.ShellNotify]::SHChangeNotify(0x08000000, 0x0000, [System.IntPtr]::Zero, [System.IntPtr]::Zero)\n\
-}} catch {{}}\n\
+    {install_cmd}\n\
+}} catch {{\n\
+    $installErr = $_.Exception.Message\n\
+}}\n\
+$exitCode = if ($null -ne $proc -and $null -ne $proc.ExitCode) {{ [int]$proc.ExitCode }} else {{ -1 }}\n\
+$installOk = ($exitCode -eq 0 -or $exitCode -eq 3010)\n\
+if ($installOk) {{\n\
+    try {{\n\
+        Add-Type -Namespace BibuLMWin32 -Name ShellNotify -MemberDefinition '[System.Runtime.InteropServices.DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);'\n\
+        [BibuLMWin32.ShellNotify]::SHChangeNotify(0x08000000, 0x0000, [System.IntPtr]::Zero, [System.IntPtr]::Zero)\n\
+    }} catch {{}}\n\
+}}\n\
 Start-Sleep -Milliseconds 500\n\
-if ('{current_exe_ps}' -and (Test-Path '{current_exe_ps}')) {{\n\
-    Start-Process -FilePath '{current_exe_ps}'\n\
-}} elseif ('{default_exe_ps}' -and (Test-Path '{default_exe_ps}')) {{\n\
-    Start-Process -FilePath '{default_exe_ps}'\n\
+$launchExe = ''\n\
+if ($installOk) {{\n\
+{resolve_success_exe}\n\
+}} elseif ('{current_exe_ps}' -and (Test-Path '{current_exe_ps}')) {{\n\
+    $launchExe = '{current_exe_ps}'\n\
+}}\n\
+try {{\n\
+    $logLine = \"$(Get-Date -Format 'o') installer='{installer_ps}' exitCode=$exitCode ok=$installOk launch='$launchExe' err='$installErr'\"\n\
+    Set-Content -Path '{log_path_ps}' -Value $logLine -Encoding UTF8 -ErrorAction SilentlyContinue\n\
+}} catch {{}}\n\
+if ($launchExe) {{\n\
+    Start-Process -FilePath $launchExe\n\
 }}\n\
 Remove-Item -Path '{installer_ps}' -Force -ErrorAction SilentlyContinue\n\
 Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
@@ -771,6 +822,68 @@ pub fn verify_required_sha256(
     Ok(())
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsInstallKind {
+    Nsis,
+    Msi,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_path_under_windows_dir(path: &Path, dir: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let p = norm(path);
+    let d = norm(dir);
+    !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn detect_windows_install_kind_from_hints(
+    current_exe: Option<&Path>,
+    has_uninstall_exe: bool,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+) -> WindowsInstallKind {
+    if has_uninstall_exe {
+        return WindowsInstallKind::Nsis;
+    }
+    if let Some(exe) = current_exe {
+        let in_pf = program_files.is_some_and(|dir| is_path_under_windows_dir(exe, dir))
+            || program_files_x86.is_some_and(|dir| is_path_under_windows_dir(exe, dir));
+        if in_pf {
+            return WindowsInstallKind::Msi;
+        }
+    }
+    WindowsInstallKind::Nsis
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_install_kind() -> WindowsInstallKind {
+    let exe = std::env::current_exe().ok();
+    let has_uninstall_exe = exe
+        .as_deref()
+        .and_then(|p| p.parent())
+        .is_some_and(|dir| dir.join("uninstall.exe").is_file());
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    detect_windows_install_kind_from_hints(
+        exe.as_deref(),
+        has_uninstall_exe,
+        pf.as_deref(),
+        pf86.as_deref(),
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_windows_install_kind() -> WindowsInstallKind {
+    WindowsInstallKind::Nsis
+}
+
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinuxPackageKind {
@@ -876,6 +989,7 @@ fn select_installer_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
         std::env::consts::OS,
         std::env::consts::ARCH,
         detect_linux_package_kind(),
+        detect_windows_install_kind(),
     )
 }
 
@@ -884,6 +998,7 @@ pub(crate) fn select_installer_asset_for_platform<'a>(
     os: &str,
     arch: &str,
     linux_pkg: Option<LinuxPackageKind>,
+    windows_install: WindowsInstallKind,
 ) -> Option<&'a GhAsset> {
     let want_arm64 = arch.eq_ignore_ascii_case("aarch64") || arch.eq_ignore_ascii_case("arm64");
     let matches_arch = |lower: &str| -> bool {
@@ -897,27 +1012,30 @@ pub(crate) fn select_installer_asset_for_platform<'a>(
 
     match os {
         "windows" => {
-            // 1. Prefer NSIS setup .exe matching host CPU architecture
-            if let Some(a) = assets.iter().find(|a| {
-                let lower = a.name.to_ascii_lowercase();
-                matches_arch(&lower)
-                    && (lower.ends_with("-setup.exe")
-                        || (lower.ends_with(".exe") && lower.contains("setup")))
-            }) {
-                return Some(a);
+            let find_nsis = || {
+                assets.iter().find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    matches_arch(&lower)
+                        && (lower.ends_with("-setup.exe")
+                            || (lower.ends_with(".exe") && lower.contains("setup")))
+                })
+            };
+            let find_msi = || {
+                assets.iter().find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    matches_arch(&lower) && lower.ends_with(".msi")
+                })
+            };
+            let find_any_exe = || {
+                assets.iter().find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    matches_arch(&lower) && lower.ends_with(".exe")
+                })
+            };
+            match windows_install {
+                WindowsInstallKind::Msi => find_msi().or_else(find_nsis).or_else(find_any_exe),
+                WindowsInstallKind::Nsis => find_nsis().or_else(find_msi).or_else(find_any_exe),
             }
-            // 2. Fallback to Windows MSI installer matching host CPU architecture
-            if let Some(a) = assets.iter().find(|a| {
-                let lower = a.name.to_ascii_lowercase();
-                matches_arch(&lower) && lower.ends_with(".msi")
-            }) {
-                return Some(a);
-            }
-            // 3. Fallback to any arch-matching .exe asset
-            assets.iter().find(|a| {
-                let lower = a.name.to_ascii_lowercase();
-                matches_arch(&lower) && lower.ends_with(".exe")
-            })
         }
         "linux" => {
             let ext = match linux_pkg? {
@@ -951,7 +1069,7 @@ pub(crate) fn select_windows_installer_asset_for_arch<'a>(
     assets: &'a [GhAsset],
     arch: &str,
 ) -> Option<&'a GhAsset> {
-    select_installer_asset_for_platform(assets, "windows", arch, None)
+    select_installer_asset_for_platform(assets, "windows", arch, None, WindowsInstallKind::Nsis)
 }
 
 async fn fetch_release_asset_sha256(
@@ -1154,19 +1272,164 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_update_script_prefers_current_exe_and_escapes_quotes() {
-        let script = build_windows_update_script(
+    fn windows_update_script_handles_nsis_and_msi_relaunch_and_quotes() {
+        let nsis_script = build_windows_update_script(
             4242,
-            std::path::Path::new(r"C:\Users\O'Neil\updates\BibuLM_1.0.3_x64-setup.exe"),
+            std::path::Path::new(r"C:\Users\O'Neil\updates\BibuLM_1.1.1_x64-setup.exe"),
             std::path::Path::new(r"C:\Program Files\BibuLM\bibulm-app.exe"),
             std::path::Path::new(r"C:\Users\O'Neil\AppData\Local\BibuLM\bibulm-app.exe"),
         );
-        assert!(script.starts_with('\u{FEFF}'));
-        assert!(script.contains("Wait-Process -Id 4242"));
-        assert!(script.contains(r"C:\Users\O''Neil\updates\BibuLM_1.0.3_x64-setup.exe"));
-        let cur_pos = script.find(r"C:\Program Files\BibuLM\bibulm-app.exe").unwrap();
-        let def_pos = script.find(r"C:\Users\O''Neil\AppData\Local\BibuLM\bibulm-app.exe").unwrap();
-        assert!(cur_pos < def_pos);
+        assert!(nsis_script.starts_with('\u{FEFF}'));
+        assert!(nsis_script.contains("Wait-Process -Id 4242"));
+        assert!(nsis_script.contains(r"C:\Users\O''Neil\updates\BibuLM_1.1.1_x64-setup.exe"));
+        assert!(nsis_script.contains("ArgumentList @('/S', '/UPDATE')"));
+        assert!(
+            nsis_script
+                .contains(r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BibuLM")
+        );
+        assert!(nsis_script.contains("last-update.log"));
+        let success_block_start = nsis_script.find("$launchExe = ''\nif ($installOk) {").unwrap();
+        let failure_block_start = nsis_script[success_block_start..]
+            .find("\n} elseif ('C:\\Program Files\\BibuLM\\bibulm-app.exe'")
+            .unwrap()
+            + success_block_start;
+        let success_block = &nsis_script[success_block_start..failure_block_start];
+        let def_pos = success_block
+            .find(r"C:\Users\O''Neil\AppData\Local\BibuLM\bibulm-app.exe")
+            .unwrap();
+        let cur_pos = success_block
+            .find(r"C:\Program Files\BibuLM\bibulm-app.exe")
+            .unwrap();
+        assert!(def_pos < cur_pos);
+        assert!(nsis_script[failure_block_start..].contains(r"C:\Program Files\BibuLM\bibulm-app.exe"));
+
+        let msi_script = build_windows_update_script(
+            4242,
+            std::path::Path::new(r"C:\Users\O'Neil\updates\BibuLM_1.1.1_x64_en-US.msi"),
+            std::path::Path::new(r"C:\Program Files\BibuLM\bibulm-app.exe"),
+            std::path::Path::new(r"C:\Users\O'Neil\AppData\Local\BibuLM\bibulm-app.exe"),
+        );
+        assert!(msi_script.contains(r#"/i "C:\Users\O''Neil\updates\BibuLM_1.1.1_x64_en-US.msi" /passive /norestart"#));
+        assert!(msi_script.contains("ExitCode"));
+        let msi_succ_start = msi_script.find("$launchExe = ''\nif ($installOk) {").unwrap();
+        let msi_fail_start = msi_script[msi_succ_start..]
+            .find("\n} elseif ('C:\\Program Files\\BibuLM\\bibulm-app.exe'")
+            .unwrap()
+            + msi_succ_start;
+        let msi_succ = &msi_script[msi_succ_start..msi_fail_start];
+        assert!(
+            msi_succ.find(r"C:\Program Files\BibuLM\bibulm-app.exe").unwrap()
+                < msi_succ
+                    .find(r"C:\Users\O''Neil\AppData\Local\BibuLM\bibulm-app.exe")
+                    .unwrap()
+        );
+    }
+
+    #[test]
+    fn windows_install_kind_detection_and_asset_selection() {
+        let pf = Path::new(r"C:\Program Files");
+        let pf86 = Path::new(r"C:\Program Files (x86)");
+        assert_eq!(
+            detect_windows_install_kind_from_hints(
+                Some(Path::new(r"C:\Program Files\BibuLM\bibulm-app.exe")),
+                false,
+                Some(pf),
+                Some(pf86),
+            ),
+            WindowsInstallKind::Msi
+        );
+        assert_eq!(
+            detect_windows_install_kind_from_hints(
+                Some(Path::new(r"C:\Program Files\BibuLM\bibulm-app.exe")),
+                true,
+                Some(pf),
+                Some(pf86),
+            ),
+            WindowsInstallKind::Nsis
+        );
+        assert_eq!(
+            detect_windows_install_kind_from_hints(
+                Some(Path::new(r"C:\Users\alice\AppData\Local\BibuLM\bibulm-app.exe")),
+                true,
+                Some(pf),
+                Some(pf86),
+            ),
+            WindowsInstallKind::Nsis
+        );
+        assert_eq!(
+            detect_windows_install_kind_from_hints(
+                Some(Path::new(r"C:\repo\target\release\bibulm-app.exe")),
+                false,
+                Some(pf),
+                Some(pf86),
+            ),
+            WindowsInstallKind::Nsis
+        );
+
+        let assets = vec![
+            GhAsset {
+                name: "BibuLM_1.1.1_x64-setup.exe".into(),
+                browser_download_url: "https://github.com/a/b/releases/download/v1.1.1/setup.exe"
+                    .into(),
+                size: 100,
+            },
+            GhAsset {
+                name: "BibuLM_1.1.1_x64_en-US.msi".into(),
+                browser_download_url: "https://github.com/a/b/releases/download/v1.1.1/app.msi"
+                    .into(),
+                size: 100,
+            },
+        ];
+        assert_eq!(
+            select_installer_asset_for_platform(
+                &assets,
+                "windows",
+                "x86_64",
+                None,
+                WindowsInstallKind::Msi
+            )
+            .unwrap()
+            .name,
+            "BibuLM_1.1.1_x64_en-US.msi"
+        );
+        assert_eq!(
+            select_installer_asset_for_platform(
+                &assets,
+                "windows",
+                "x86_64",
+                None,
+                WindowsInstallKind::Nsis
+            )
+            .unwrap()
+            .name,
+            "BibuLM_1.1.1_x64-setup.exe"
+        );
+        // Fallback when only MSI exists
+        assert_eq!(
+            select_installer_asset_for_platform(
+                &assets[1..],
+                "windows",
+                "x86_64",
+                None,
+                WindowsInstallKind::Nsis
+            )
+            .unwrap()
+            .name,
+            "BibuLM_1.1.1_x64_en-US.msi"
+        );
+        // Fallback when only NSIS exists
+        assert_eq!(
+            select_installer_asset_for_platform(
+                &assets[..1],
+                "windows",
+                "x86_64",
+                None,
+                WindowsInstallKind::Msi
+            )
+            .unwrap()
+            .name,
+            "BibuLM_1.1.1_x64-setup.exe"
+        );
     }
 
     #[test]
@@ -1200,13 +1463,25 @@ mod tests {
         ];
 
         assert_eq!(
-            select_installer_asset_for_platform(&assets, "linux", "x86_64", Some(LinuxPackageKind::Rpm))
+            select_installer_asset_for_platform(
+                &assets,
+                "linux",
+                "x86_64",
+                Some(LinuxPackageKind::Rpm),
+                WindowsInstallKind::Nsis
+            )
                 .unwrap()
                 .name,
             "BibuLM-1.0.5-1.x86_64.rpm"
         );
         assert_eq!(
-            select_installer_asset_for_platform(&assets, "linux", "x86_64", Some(LinuxPackageKind::Deb))
+            select_installer_asset_for_platform(
+                &assets,
+                "linux",
+                "x86_64",
+                Some(LinuxPackageKind::Deb),
+                WindowsInstallKind::Nsis
+            )
                 .unwrap()
                 .name,
             "BibuLM_1.0.5_amd64.deb"
@@ -1216,20 +1491,45 @@ mod tests {
                 &assets,
                 "linux",
                 "x86_64",
-                Some(LinuxPackageKind::AppImage)
+                Some(LinuxPackageKind::AppImage),
+                WindowsInstallKind::Nsis
             )
             .unwrap()
             .name,
             "BibuLM_1.0.5_amd64.AppImage"
         );
-        assert!(select_installer_asset_for_platform(&assets, "linux", "x86_64", None).is_none());
+        assert!(
+            select_installer_asset_for_platform(
+                &assets,
+                "linux",
+                "x86_64",
+                None,
+                WindowsInstallKind::Nsis
+            )
+            .is_none()
+        );
         assert_eq!(
-            select_installer_asset_for_platform(&assets, "macos", "aarch64", None)
+            select_installer_asset_for_platform(
+                &assets,
+                "macos",
+                "aarch64",
+                None,
+                WindowsInstallKind::Nsis
+            )
                 .unwrap()
                 .name,
             "BibuLM_1.0.5_aarch64.dmg"
         );
-        assert!(select_installer_asset_for_platform(&assets, "macos", "x86_64", None).is_none());
+        assert!(
+            select_installer_asset_for_platform(
+                &assets,
+                "macos",
+                "x86_64",
+                None,
+                WindowsInstallKind::Nsis
+            )
+            .is_none()
+        );
 
         assert!(sanitize_installer_filename_for_os("BibuLM-1.0.5-1.x86_64.rpm", "linux").is_ok());
         assert!(sanitize_installer_filename_for_os("BibuLM_1.0.5_amd64.deb", "linux").is_ok());

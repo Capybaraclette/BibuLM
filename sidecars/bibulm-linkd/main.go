@@ -39,7 +39,7 @@ func configureRuntimeMemory() {
 		debug.SetGCPercent(10)
 	}
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(8 << 20)
+		debug.SetMemoryLimit(16 << 20)
 	}
 }
 

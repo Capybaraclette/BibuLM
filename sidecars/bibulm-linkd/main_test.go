@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -145,5 +146,54 @@ func TestThrottledUserLogf(t *testing.T) {
 	logf("To start this tsnet server, restart with TS_AUTHKEY set, or go to: %s", "https://login.tailscale.com/a/1")
 	if len(logged) != 3 {
 		t.Fatalf("expected 3 logged lines after interval, got %d (%v)", len(logged), logged)
+	}
+}
+
+func TestRejectAllUDPFlows(t *testing.T) {
+	cases := []struct {
+		src netip.AddrPort
+		dst netip.AddrPort
+	}{
+		{
+			netip.MustParseAddrPort("100.64.0.2:12345"),
+			netip.MustParseAddrPort("100.64.0.1:53"),
+		},
+		{
+			netip.MustParseAddrPort("[fd7a:115c:a1e0::2]:50000"),
+			netip.MustParseAddrPort("[fd7a:115c:a1e0::1]:8125"),
+		},
+	}
+	for _, tc := range cases {
+		h, intercept := rejectAllUDPFlows(tc.src, tc.dst)
+		if h != nil || !intercept {
+			t.Fatalf("rejectAllUDPFlows(%v, %v) = (%v, %v), want (nil, true)", tc.src, tc.dst, h != nil, intercept)
+		}
+	}
+}
+
+func TestIsValidTailscaleIP(t *testing.T) {
+	valid := []string{
+		"100.64.0.1",
+		"100.100.100.100",
+		"fd7a:115c:a1e0::1",
+	}
+	for _, ip := range valid {
+		if !isValidTailscaleIP(ip) {
+			t.Errorf("isValidTailscaleIP(%q) = false, want true", ip)
+		}
+	}
+
+	invalid := []string{
+		"127.0.0.1",
+		"192.168.1.1",
+		"169.254.169.254",
+		"8.8.8.8",
+		"::1",
+		"not-an-ip",
+	}
+	for _, ip := range invalid {
+		if isValidTailscaleIP(ip) {
+			t.Errorf("isValidTailscaleIP(%q) = true, want false", ip)
+		}
 	}
 }

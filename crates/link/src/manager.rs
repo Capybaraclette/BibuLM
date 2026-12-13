@@ -257,7 +257,7 @@ impl LinkManager {
             .env("BIBULM_LINK_SECRET", &self.secret)
             .env("GOMAXPROCS", "1")
             .env("GOGC", "10")
-            .env("GOMEMLIMIT", "8MiB")
+            .env("GOMEMLIMIT", "16MiB")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

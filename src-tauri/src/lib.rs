@@ -14,24 +14,27 @@ use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, Window
 
 #[cfg(windows)]
 fn webview2_browser_args() -> String {
-    let process_flags = if std::env::var_os("BIBULM_WEBVIEW_MULTIPROCESS")
+    // Keep WebView2 sandboxed multiprocess by default.
+    // WARNING: `--single-process` disables Chromium's renderer sandbox and Site Isolation,
+    // so it is strictly opt-in via BIBULM_WEBVIEW_UNSAFE_SINGLE_PROCESS=1.
+    let process_flags = if std::env::var_os("BIBULM_WEBVIEW_UNSAFE_SINGLE_PROCESS")
         .is_some_and(|v| v == "1")
     {
-        "--in-process-gpu --renderer-process-limit=1 --process-per-site --enable-features=NetworkServiceInProcess2"
-    } else {
         "--single-process"
+    } else {
+        "--renderer-process-limit=1 --process-per-site"
     };
     format!(
         "{process_flags} --disable-gpu --disable-gpu-compositing --disable-software-rasterizer \
          --enable-low-end-device-mode --num-raster-threads=1 --disable-webgl --disable-webgl2 \
          --disable-3d-apis --disable-accelerated-2d-canvas \
-         --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,PaintHolding,Prerender2,SpareRendererForSitePerProcess,MetricsReporting \
+         --disable-features=msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,PaintHolding,Prerender2,SpareRendererForSitePerProcess,MetricsReporting \
          --disable-extensions --disable-sync --disable-background-networking \
-         --disable-component-update --disable-default-apps --disable-breakpad \
+         --disable-default-apps --disable-breakpad \
          --disable-crash-reporter --disable-spell-checking --disable-speech-api \
          --disable-remote-fonts --disable-print-preview --no-pings \
          --disk-cache-size=1 --media-cache-size=1 \
-         --js-flags=\"--optimize-for-size --max-old-space-size=48\""
+         --js-flags=\"--optimize-for-size --max-old-space-size=64\""
     )
 }
 
@@ -330,7 +333,7 @@ pub fn run() {
 
     let _tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(6)
+        .max_blocking_threads(12)
         .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()
@@ -463,14 +466,20 @@ pub fn run() {
                     (s.logs_dir.clone(), s.log_retention_days)
                 };
                 let (file_tx, file_rx) =
-                    tokio::sync::mpsc::channel::<bibulm_runtime::ServerLogEntry>(256);
+                    tokio::sync::mpsc::channel::<bibulm_runtime::ServerLogEntry>(512);
                 let logs_dir_worker = logs_dir.clone();
                 tokio::task::spawn_blocking(move || {
                     run_rotating_log_writer(logs_dir_worker, retention_days, file_rx);
                 });
-                while let Ok(entry) = rx.recv().await {
-                    let _ = log_handle.emit("server-log", &entry);
-                    let _ = file_tx.try_send(entry);
+                loop {
+                    match rx.recv().await {
+                        Ok(entry) => {
+                            let _ = log_handle.emit("server-log", &entry);
+                            let _ = file_tx.try_send(entry);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 
@@ -479,13 +488,20 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let state = dl_handle.state::<AppState>();
                 let mut rx = state.downloads.subscribe();
-                while let Ok(job) = rx.recv().await {
-                    if job.status == bibulm_models::JobStatus::Completed
-                        && job.kind == bibulm_models::JobKind::Model {
-                        state.gateway.invalidate_models_cache().await;
-                        state.link.notify_peers_state_changed();
+                loop {
+                    match rx.recv().await {
+                        Ok(job) => {
+                            if job.status == bibulm_models::JobStatus::Completed
+                                && job.kind == bibulm_models::JobKind::Model
+                            {
+                                state.gateway.invalidate_models_cache().await;
+                                state.link.notify_peers_state_changed();
+                            }
+                            let _ = dl_handle.emit("download-progress", &job);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    let _ = dl_handle.emit("download-progress", &job);
                 }
             });
 
@@ -494,8 +510,14 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let state = link_st_handle.state::<AppState>();
                 let mut rx = state.link.subscribe_status();
-                while let Ok(st) = rx.recv().await {
-                    let _ = link_st_handle.emit("link-status-changed", &st);
+                loop {
+                    match rx.recv().await {
+                        Ok(st) => {
+                            let _ = link_st_handle.emit("link-status-changed", &st);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 
@@ -503,8 +525,14 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let state = link_peers_handle.state::<AppState>();
                 let mut rx = state.link.subscribe_peers();
-                while let Ok(peers) = rx.recv().await {
-                    let _ = link_peers_handle.emit("link-peers-changed", &peers);
+                loop {
+                    match rx.recv().await {
+                        Ok(peers) => {
+                            let _ = link_peers_handle.emit("link-peers-changed", &peers);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 

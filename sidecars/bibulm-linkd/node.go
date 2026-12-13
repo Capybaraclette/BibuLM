@@ -26,11 +26,13 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsd"
 	"tailscale.com/types/bools"
 	"tailscale.com/types/logid"
+	"tailscale.com/types/nettype"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/netstack"
 )
@@ -171,12 +173,19 @@ func NewLinkNode(ctx context.Context, cfg Config, cancel context.CancelFunc) (*L
 }
 
 func (n *LinkNode) dialTailnet(ctx context.Context, network, address string) (net.Conn, error) {
+	ipp, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("invalid tailnet address %q: %w", address, err)
+	}
 	n.mu.RLock()
 	d := n.dialer
 	lb := n.lb
 	n.mu.RUnlock()
 	if d == nil || lb == nil || lb.State() != ipn.Running {
 		return nil, fmt.Errorf("tailnet node not connected")
+	}
+	if _, ok := lb.PeerForIP(ipp.Addr()); !ok {
+		return nil, fmt.Errorf("refusing non-tailnet dial to %s", ipp.Addr())
 	}
 	return d.UserDial(ctx, network, address)
 }
@@ -321,7 +330,7 @@ func (n *LinkNode) startBackend() error {
 	sys.Tun.Get().Start()
 	sys.Set(ns)
 	ns.ProcessLocalIPs = true
-	ns.ProcessSubnets = true
+	ns.ProcessSubnets = false
 
 	meshLn := newChanListener(fmt.Sprintf(":%d", n.cfg.MeshPort))
 	tailscaleIPs := func() (netip.Addr, netip.Addr) {
@@ -352,6 +361,7 @@ func (n *LinkNode) startBackend() error {
 		}
 		return nil, true
 	}
+	ns.GetUDPHandlerForFlow = rejectAllUDPFlows
 
 	stateFile := filepath.Join(n.cfg.StateDir, "tailscaled.state")
 	stStore, err := store.New(tsLogf, stateFile)
@@ -747,8 +757,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// rejectAllUDPFlows prevents gVisor netstack from forwarding incoming Tailnet UDP
+// packets to 127.0.0.1 on the host OS.
+func rejectAllUDPFlows(src, dst netip.AddrPort) (func(nettype.ConnPacketConn), bool) {
+	return nil, true
+}
+
 // Helper to verify IP strings cleanly when routing proxy calls.
 func isValidTailscaleIP(ip string) bool {
-	parsed := net.ParseIP(ip)
-	return parsed != nil
+	addr, err := netip.ParseAddr(ip)
+	return err == nil && tsaddr.IsTailscaleIP(addr)
 }

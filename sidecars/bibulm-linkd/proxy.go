@@ -2,10 +2,12 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -87,7 +89,7 @@ func (n *LinkNode) handleBridgeProxy(w http.ResponseWriter, r *http.Request) {
 	n.activeProxyReqs.Add(1)
 	defer n.activeProxyReqs.Add(-1)
 
-	target, _ := url.Parse(fmt.Sprintf("http://%s:%d", peerIP, n.cfg.MeshPort))
+	target, _ := url.Parse("http://" + net.JoinHostPort(peerIP, strconv.Itoa(n.cfg.MeshPort)))
 	rp := newStreamingReverseProxy(target, n.dialClient.Transport)
 	origDirector := rp.Director
 	rp.Director = func(req *http.Request) {

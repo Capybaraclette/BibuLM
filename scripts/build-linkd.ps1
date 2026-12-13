@@ -28,8 +28,8 @@ $OmitTags = @(
     "ts_omit_portmapper", "ts_omit_posture", "ts_omit_qrcodes", "ts_omit_relayserver",
     "ts_omit_remoteconfig", "ts_omit_resolved", "ts_omit_routecheck", "ts_omit_runtimemetrics",
     "ts_omit_sdnotify", "ts_omit_serve", "ts_omit_serviceclientprefs", "ts_omit_ssh",
-    "ts_omit_synology", "ts_omit_syslog", "ts_omit_syspolicy", "ts_omit_systray",
-    "ts_omit_taildrop", "ts_omit_tailnetlock", "ts_omit_tap", "ts_omit_tpm",
+    "ts_omit_synology", "ts_omit_syslog", "ts_omit_systray",
+    "ts_omit_taildrop", "ts_omit_tap", "ts_omit_tpm",
     "ts_omit_tundevstats", "ts_omit_unixsocketidentity", "ts_omit_useexitnode", "ts_omit_useproxy",
     "ts_omit_usermetrics", "ts_omit_useroutes", "ts_omit_wakeonlan", "ts_omit_webbrowser",
     "ts_omit_webclient"

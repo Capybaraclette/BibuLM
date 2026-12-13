@@ -216,7 +216,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
         setReadmeHtml(
           DOMPurify.sanitize(rawHtml, {
             USE_PROFILES: { html: true },
-            FORBID_TAGS: ['style', 'iframe', 'object', 'embed', 'form'],
+            FORBID_TAGS: ['style', 'iframe', 'object', 'embed', 'form', 'img', 'picture', 'source'],
             FORBID_ATTR: ['onerror', 'onload', 'onclick', 'style'],
           }),
         );
