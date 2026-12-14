@@ -75,6 +75,8 @@ pub struct RemoteModelSummary {
     #[serde(default)]
     pub supports_reasoning_effort: bool,
     #[serde(default)]
+    pub reasoning_effort_levels: Vec<String>,
+    #[serde(default)]
     pub supports_enable_thinking: bool,
     #[serde(default)]
     pub is_embedding: bool,

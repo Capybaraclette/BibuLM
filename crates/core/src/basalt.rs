@@ -89,6 +89,8 @@ pub struct BasaltMetadata {
     pub tensor_summary: TensorMemorySummary,
     pub supports_reasoning: bool,
     pub supports_reasoning_effort: bool,
+    #[serde(default)]
+    pub reasoning_effort_levels: Vec<String>,
     pub supports_enable_thinking: bool,
     pub supports_tools: bool,
     pub chat_template: Option<String>,
@@ -212,6 +214,7 @@ pub fn parse_basalt_file(path: &Path) -> Result<BasaltMetadata, BasaltError> {
         tensor_summary: TensorMemorySummary::default(),
         supports_reasoning: false,
         supports_reasoning_effort: false,
+        reasoning_effort_levels: Vec::new(),
         supports_enable_thinking: false,
         supports_tools: false,
         chat_template: None,
@@ -252,6 +255,7 @@ pub fn parse_basalt_file(path: &Path) -> Result<BasaltMetadata, BasaltError> {
         let tpl = String::from_utf8_lossy(&buf).into_owned();
         let low = tpl.to_ascii_lowercase();
         meta.supports_reasoning_effort = low.contains("reasoning_effort");
+        meta.reasoning_effort_levels = crate::gguf::extract_reasoning_effort_levels(&low);
         meta.supports_enable_thinking = low.contains("enable_thinking");
         meta.supports_reasoning = meta.supports_reasoning_effort
             || meta.supports_enable_thinking
@@ -358,6 +362,11 @@ fn apply_meta_json(meta: &mut BasaltMetadata, json: &serde_json::Value) {
     if let Some(tpl) = kv_str(gguf_kv, "tokenizer.chat_template") {
         let low = tpl.to_ascii_lowercase();
         meta.supports_reasoning_effort |= low.contains("reasoning_effort");
+        for level in crate::gguf::extract_reasoning_effort_levels(&low) {
+            if !meta.reasoning_effort_levels.contains(&level) {
+                meta.reasoning_effort_levels.push(level);
+            }
+        }
         meta.supports_enable_thinking |= low.contains("enable_thinking");
         meta.supports_reasoning |= meta.supports_reasoning_effort
             || meta.supports_enable_thinking
@@ -507,6 +516,7 @@ impl BasaltMetadata {
             chat_template: self.chat_template.clone(),
             supports_reasoning: self.supports_reasoning,
             supports_reasoning_effort: self.supports_reasoning_effort,
+            reasoning_effort_levels: self.reasoning_effort_levels.clone(),
             supports_enable_thinking: self.supports_enable_thinking,
             supports_tools: self.supports_tools,
             is_embedding: false,

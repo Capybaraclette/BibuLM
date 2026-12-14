@@ -1716,6 +1716,7 @@ mod tests {
             chat_template: None,
             supports_reasoning: true,
             supports_reasoning_effort: false,
+            reasoning_effort_levels: Vec::new(),
             supports_enable_thinking: true,
             supports_tools: true,
             is_embedding: false,

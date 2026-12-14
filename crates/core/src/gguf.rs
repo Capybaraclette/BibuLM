@@ -304,6 +304,8 @@ pub struct GgufMetadata {
     pub chat_template: Option<String>,
     pub supports_reasoning: bool,
     pub supports_reasoning_effort: bool,
+    #[serde(default)]
+    pub reasoning_effort_levels: Vec<String>,
     pub supports_enable_thinking: bool,
     pub supports_tools: bool,
     pub is_embedding: bool,
@@ -537,12 +539,17 @@ pub fn parse_gguf_file(path: &Path) -> Result<GgufMetadata, GgufError> {
         .and_then(ScalarValue::as_u32)
         .or_else(|| arch_key("vocab_size").and_then(ScalarValue::as_u32));
 
-    let (supports_reasoning, supports_reasoning_effort, supports_enable_thinking, supports_tools) =
-        inspect_chat_template(
-            chat_template.as_deref(),
-            name.as_deref(),
-            primary_path.file_name().and_then(|s| s.to_str()),
-        );
+    let (
+        supports_reasoning,
+        supports_reasoning_effort,
+        reasoning_effort_levels,
+        supports_enable_thinking,
+        supports_tools,
+    ) = inspect_chat_template(
+        chat_template.as_deref(),
+        name.as_deref(),
+        primary_path.file_name().and_then(|s| s.to_str()),
+    );
 
     let is_embedding = architecture.as_deref().is_some_and(|a| {
         let low = a.to_ascii_lowercase();
@@ -616,6 +623,7 @@ pub fn parse_gguf_file(path: &Path) -> Result<GgufMetadata, GgufError> {
         chat_template,
         supports_reasoning,
         supports_reasoning_effort,
+        reasoning_effort_levels,
         supports_enable_thinking,
         supports_tools,
         is_embedding,
@@ -859,14 +867,38 @@ fn merge_tensor_summary(dst: &mut TensorMemorySummary, src: TensorMemorySummary)
     }
 }
 
+const KNOWN_REASONING_EFFORT_LEVELS: &[&str] =
+    &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Extracts reasoning effort levels explicitly referenced in a lowercased Jinja chat template,
+/// falling back to `["low", "medium", "high"]` when `reasoning_effort` is used without literal levels.
+pub(crate) fn extract_reasoning_effort_levels(tmpl_low: &str) -> Vec<String> {
+    if !tmpl_low.contains("reasoning_effort") {
+        return Vec::new();
+    }
+    let matched: Vec<String> = KNOWN_REASONING_EFFORT_LEVELS
+        .iter()
+        .filter(|level| {
+            tmpl_low.contains(&format!("'{level}'")) || tmpl_low.contains(&format!("\"{level}\""))
+        })
+        .map(|level| (*level).to_string())
+        .collect();
+    if matched.is_empty() {
+        vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+    } else {
+        matched
+    }
+}
+
 fn inspect_chat_template(
     template: Option<&str>,
     model_name: Option<&str>,
     filename: Option<&str>,
-) -> (bool, bool, bool, bool) {
+) -> (bool, bool, Vec<String>, bool, bool) {
     let tmpl = template.unwrap_or("");
     let tmpl_low = tmpl.to_ascii_lowercase();
     let supports_reasoning_effort = tmpl_low.contains("reasoning_effort");
+    let reasoning_effort_levels = extract_reasoning_effort_levels(&tmpl_low);
     let supports_enable_thinking = tmpl_low.contains("enable_thinking");
     let has_think_tags = tmpl_low.contains("<think>")
         || tmpl_low.contains("reasoning_content")
@@ -900,6 +932,7 @@ fn inspect_chat_template(
     (
         supports_reasoning,
         supports_reasoning_effort,
+        reasoning_effort_levels,
         supports_enable_thinking,
         supports_tools,
     )
@@ -1601,6 +1634,7 @@ mod tests {
                 chat_template: None,
                 supports_reasoning: false,
                 supports_reasoning_effort: false,
+                reasoning_effort_levels: Vec::new(),
                 supports_enable_thinking: false,
                 supports_tools: false,
                 is_embedding: false,

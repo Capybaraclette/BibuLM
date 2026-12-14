@@ -77,6 +77,8 @@ pub struct HfSafetensorsMetadata {
     pub tensor_summary: TensorMemorySummary,
     pub supports_reasoning: bool,
     pub supports_reasoning_effort: bool,
+    #[serde(default)]
+    pub reasoning_effort_levels: Vec<String>,
     pub supports_enable_thinking: bool,
     pub supports_tools: bool,
     pub chat_template: Option<String>,
@@ -423,12 +425,14 @@ pub fn parse_hf_config_json(
         || arch_low.contains("glm")
         || arch_low.contains("kimi");
     let mut supports_reasoning_effort = false;
+    let mut reasoning_effort_levels = Vec::new();
     let mut supports_enable_thinking = arch_low.contains("qwen");
     let mut supports_tools = true;
 
     if let Some(ref tpl) = chat_template {
         let low = tpl.to_ascii_lowercase();
         supports_reasoning_effort |= low.contains("reasoning_effort");
+        reasoning_effort_levels = crate::gguf::extract_reasoning_effort_levels(&low);
         supports_enable_thinking |= low.contains("enable_thinking");
         supports_reasoning |= supports_reasoning_effort
             || supports_enable_thinking
@@ -562,6 +566,7 @@ pub fn parse_hf_config_json(
         tensor_summary,
         supports_reasoning,
         supports_reasoning_effort,
+        reasoning_effort_levels,
         supports_enable_thinking,
         supports_tools,
         chat_template,
@@ -628,6 +633,7 @@ impl HfSafetensorsMetadata {
             chat_template: self.chat_template.clone(),
             supports_reasoning: self.supports_reasoning,
             supports_reasoning_effort: self.supports_reasoning_effort,
+            reasoning_effort_levels: self.reasoning_effort_levels.clone(),
             supports_enable_thinking: self.supports_enable_thinking,
             supports_tools: self.supports_tools,
             is_embedding: self.is_embedding,

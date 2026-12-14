@@ -512,6 +512,7 @@ pub async fn inspect_hf_repo_for_vllm(
         max_context_length: meta.context_length,
         supports_reasoning: meta.supports_reasoning,
         supports_reasoning_effort: meta.supports_reasoning_effort,
+        reasoning_effort_levels: meta.reasoning_effort_levels,
         supports_enable_thinking: meta.supports_enable_thinking,
         supports_tools: meta.supports_tools,
         supports_vision: meta.has_vision,
