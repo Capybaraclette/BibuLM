@@ -145,13 +145,19 @@ fn parse_vllm_placement_line(
     line: &str,
     lower: &str,
 ) -> bool {
+    let is_rocm = lower.contains("rocm") || lower.contains("hip");
+    let (model_backend, kv_backend, graph_backend) = if is_rocm {
+        ("ROCM", "ROCM_KV", "ROCM_GRAPH")
+    } else {
+        ("CUDA", "CUDA_KV", "CUDA_GRAPH")
+    };
     if lower.contains("model loading took")
         && let Some(mib) = parse_labelled_mib(line, "model loading took")
     {
         return upsert_buffer(
             &mut report.model_buffers,
             BufferAllocation {
-                backend: "CUDA".to_string(),
+                backend: model_backend.to_string(),
                 is_gpu: true,
                 size_mib: mib,
             },
@@ -164,7 +170,7 @@ fn parse_vllm_placement_line(
         return upsert_buffer(
             &mut report.kv_buffers,
             BufferAllocation {
-                backend: "CUDA_KV".to_string(),
+                backend: kv_backend.to_string(),
                 is_gpu: true,
                 size_mib: mib,
             },
@@ -178,13 +184,14 @@ fn parse_vllm_placement_line(
         return upsert_buffer(
             &mut report.compute_buffers,
             BufferAllocation {
-                backend: "CUDA_GRAPH".to_string(),
+                backend: graph_backend.to_string(),
                 is_gpu: true,
                 size_mib: mib,
             },
         );
     }
     if lower.contains("cpu offload")
+        && (lower.contains("gib") || lower.contains("gb") || lower.contains("mib") || lower.contains("mb"))
         && let Some(mib) = parse_labelled_mib(line, "cpu offload:")
             .or_else(|| parse_labelled_mib(line, "cpu offload"))
         && mib > 0.0

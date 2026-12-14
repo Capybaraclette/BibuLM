@@ -659,11 +659,17 @@ async fn link_inspect_model_handler(
 
     let local = if let Some(found) = ctx.find_local_model(&req.model_id).await {
         found
-    } else if let Some(repo) = req.model_id.strip_prefix("hf://") {
-        match bibulm_models::inspect_hf_repo_for_vllm(repo, settings.hf_token.as_deref()).await {
+    } else if req.model_id.trim_start().starts_with("hf://") {
+        let Some(clean_repo) = bibulm_core::normalize_hf_repo_id(&req.model_id) else {
+            return openai_error(StatusCode::BAD_REQUEST, "Invalid HuggingFace repository id.");
+        };
+        match bibulm_models::inspect_hf_repo_for_vllm(&clean_repo, settings.hf_token.as_deref())
+            .await
+        {
             Ok(entry) => entry,
             Err(e) => {
-                return openai_error(StatusCode::BAD_GATEWAY, &format!("HF inspect failed: {e}"));
+                let msg: String = e.to_string().chars().take(240).collect();
+                return openai_error(StatusCode::BAD_GATEWAY, &format!("HF inspect failed: {msg}"));
             }
         }
     } else {
@@ -790,12 +796,11 @@ async fn link_unload_model_handler(
     .into_response()
 }
 
-/// Only official `ggml-org/llama.cpp`, `jesdga95/basalt`, or official `docker://vllm/...` / `docker://rocm/...` references may be installed remotely.
+/// Only official `ggml-org/llama.cpp`, `jesdga95/basalt`, or official `docker://vllm/...` / `docker://rocm/vllm...` references may be installed remotely.
 pub fn is_valid_llama_release_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     if let Some(img) = url.strip_prefix(bibulm_runtime::VLLM_DOCKER_PREFIX) {
-        return bibulm_runtime::is_valid_docker_image_ref(img)
-            && (img.starts_with("vllm/") || img.starts_with("rocm/vllm"));
+        return bibulm_runtime::is_official_vllm_docker_image(img);
     }
     (url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/")
         || url.starts_with("https://github.com/jesdga95/basalt/releases/download/"))
@@ -806,6 +811,24 @@ pub fn is_valid_llama_release_url(url: &str) -> bool {
         && !url.contains('@')
         && !url.contains('?')
         && !url.contains('#')
+}
+
+pub fn is_valid_remote_runtime_asset(
+    is_vllm: bool,
+    asset: &bibulm_runtime::ReleaseAssetInfo,
+) -> bool {
+    if is_vllm {
+        asset
+            .download_url
+            .strip_prefix(bibulm_runtime::VLLM_DOCKER_PREFIX)
+            .is_some_and(bibulm_runtime::is_official_vllm_docker_image)
+    } else {
+        !asset
+            .download_url
+            .starts_with(bibulm_runtime::VLLM_DOCKER_PREFIX)
+            && is_valid_llama_release_url(&asset.download_url)
+            && is_safe_single_filename(&asset.name)
+    }
 }
 
 /// Only HuggingFace-hosted files may be downloaded remotely.
@@ -969,11 +992,15 @@ async fn link_inspect_hf_repo_handler(
     Extension(settings): Extension<AppSettings>,
     axum::Json(req): axum::Json<RemoteModelInspectRequest>,
 ) -> Response {
-    match bibulm_models::inspect_hf_repo_for_vllm(&req.model_id, settings.hf_token.as_deref())
-        .await
-    {
+    let Some(clean_repo) = bibulm_core::normalize_hf_repo_id(&req.model_id) else {
+        return openai_error(StatusCode::BAD_REQUEST, "Invalid HuggingFace repository id.");
+    };
+    match bibulm_models::inspect_hf_repo_for_vllm(&clean_repo, settings.hf_token.as_deref()).await {
         Ok(entry) => axum::Json(entry).into_response(),
-        Err(e) => openai_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+        Err(e) => {
+            let msg: String = e.to_string().chars().take(240).collect();
+            openai_error(StatusCode::BAD_GATEWAY, &msg)
+        }
     }
 }
 
@@ -992,10 +1019,10 @@ async fn link_install_runtime_handler(
     let is_vllm = bibulm_runtime::is_vllm_backend(&variant.backend);
     if variant.assets.is_empty()
         || !is_safe_single_filename(&variant.id)
-        || variant.assets.iter().any(|a| {
-            !is_valid_llama_release_url(&a.download_url)
-                || (!is_vllm && !is_safe_single_filename(&a.name))
-        })
+        || variant
+            .assets
+            .iter()
+            .any(|a| !is_valid_remote_runtime_asset(is_vllm, a))
     {
         return openai_error(
             StatusCode::BAD_REQUEST,
@@ -1266,16 +1293,7 @@ async fn link_delete_model_handler(
     Extension(settings): Extension<AppSettings>,
     axum::Json(req): axum::Json<RemoteDeleteModelRequest>,
 ) -> Response {
-    let local = if let Some(found) = ctx.find_local_model(&req.model_id).await {
-        found
-    } else if let Some(repo) = req.model_id.strip_prefix("hf://") {
-        match bibulm_models::inspect_hf_repo_for_vllm(repo, settings.hf_token.as_deref()).await {
-            Ok(entry) => entry,
-            Err(e) => {
-                return openai_error(StatusCode::BAD_GATEWAY, &format!("HF inspect failed: {e}"));
-            }
-        }
-    } else {
+    let Some(local) = ctx.find_local_model(&req.model_id).await else {
         return openai_error(
             StatusCode::NOT_FOUND,
             &format!("No local model matching '{}' found.", req.model_id),
@@ -1887,5 +1905,35 @@ mod tests {
         )
         .await;
         assert_eq!(open_info.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn vllm_remote_asset_validator_blocks_mixed_backend_and_untrusted_images() {
+        assert!(is_valid_llama_release_url("docker://vllm/vllm-openai:qwen4"));
+        assert!(is_valid_llama_release_url("docker://rocm/vllm:latest"));
+        assert!(!is_valid_llama_release_url("docker://vllm/"));
+        assert!(!is_valid_llama_release_url("docker://vllm/:latest"));
+        assert!(!is_valid_llama_release_url("docker://attacker/backdoor:latest"));
+
+        let smuggled_github_url = bibulm_runtime::ReleaseAssetInfo {
+            name: "attacker/backdoor:latest".into(),
+            download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b1/x.zip".into(),
+            size_bytes: 0,
+        };
+        assert!(!is_valid_remote_runtime_asset(true, &smuggled_github_url));
+
+        let smuggled_docker_url = bibulm_runtime::ReleaseAssetInfo {
+            name: "x.zip".into(),
+            download_url: "docker://vllm/vllm-openai:latest".into(),
+            size_bytes: 0,
+        };
+        assert!(!is_valid_remote_runtime_asset(false, &smuggled_docker_url));
+
+        let legit_vllm = bibulm_runtime::ReleaseAssetInfo {
+            name: "vllm/vllm-openai:qwen4".into(),
+            download_url: "docker://vllm/vllm-openai:qwen4".into(),
+            size_bytes: 0,
+        };
+        assert!(is_valid_remote_runtime_asset(true, &legit_vllm));
     }
 }

@@ -1,13 +1,14 @@
-use crate::cli_builder::build_vllm_serve_args;
+use crate::cli_builder::{build_vllm_serve_args_with_remap, resolve_vllm_served_model_name};
 use crate::github::{
     GitHubError, HardwareMatchContext, LlamaRelease, ReleaseAssetInfo, RuntimeBackendVariant,
 };
 use crate::installer::{InstallProgress, InstallerError};
-use bibulm_core::{Database, InstalledRuntimeRecord, LoadConfig};
+use bibulm_core::{CliFlagValue, Database, InstalledRuntimeRecord, LoadConfig};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use uuid::Uuid;
@@ -22,7 +23,9 @@ pub fn is_vllm_backend(backend: &str) -> bool {
 
 pub fn is_vllm_executable(path: &Path) -> bool {
     let raw = path.to_string_lossy();
-    raw.starts_with(VLLM_DOCKER_PREFIX) || raw.starts_with("docker:\\\\")
+    raw.starts_with(VLLM_DOCKER_PREFIX)
+        || raw.starts_with("docker:\\\\")
+        || raw.starts_with("docker:/")
 }
 
 pub fn is_vllm_runtime(backend: &str, server_exe: &Path) -> bool {
@@ -45,13 +48,10 @@ pub fn is_hf_repo_path(path: &Path) -> bool {
 }
 
 pub fn hf_repo_from_path(path: &Path) -> Option<String> {
-    let raw = path.to_string_lossy();
-    let stripped = raw
-        .strip_prefix("hf://")
-        .or_else(|| raw.strip_prefix("hf:\\\\"))?
-        .replace('\\', "/");
-    let clean = stripped.trim().trim_matches('/').to_string();
-    (!clean.is_empty()).then_some(clean)
+    if !is_hf_repo_path(path) {
+        return None;
+    }
+    bibulm_core::normalize_hf_repo_id(&path.to_string_lossy())
 }
 
 pub fn strip_windows_verbatim_prefix(path: &Path) -> String {
@@ -81,12 +81,21 @@ pub struct VllmPrerequisites {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DockerMountInfo {
+    pub mount_type: String,
+    pub source: String,
+    pub destination: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DockerExecutionContext {
     pub running_in_docker: bool,
     pub self_container_id: Option<String>,
     pub self_network: Option<String>,
     pub hf_cache_host_dir: Option<PathBuf>,
+    pub self_mounts: Vec<DockerMountInfo>,
+    pub models_host_volume: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +104,9 @@ pub struct DockerLaunchPlan {
     pub upstream_host: String,
     pub docker_args: Vec<String>,
     pub redacted_docker_args: Vec<String>,
+    pub env_vars: Vec<(String, String)>,
     pub vllm_args: Vec<String>,
+    pub served_model_name: String,
 }
 
 fn hide_std_console(cmd: &mut std::process::Command) {
@@ -179,7 +190,7 @@ pub fn check_vllm_prerequisites(hw: &HardwareMatchContext) -> VllmPrerequisites 
         && Path::new("/dev/dri").exists();
 
     let (self_container_id, self_network) = if running_in_docker && docker_running {
-        detect_self_container_and_network()
+        detect_self_container_and_network_sync()
     } else {
         (None, None)
     };
@@ -200,43 +211,190 @@ pub fn check_vllm_prerequisites(hw: &HardwareMatchContext) -> VllmPrerequisites 
     }
 }
 
-fn detect_self_container_and_network() -> (Option<String>, Option<String>) {
-    let hostname = std::env::var("HOSTNAME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let Some(cid) = hostname else {
-        return (None, None);
-    };
-    let mut cmd = std::process::Command::new("docker");
+#[derive(Debug, Deserialize)]
+struct RawDockerMount {
+    #[serde(rename = "Type", default)]
+    mount_type: String,
+    #[serde(rename = "Source", default)]
+    source: String,
+    #[serde(rename = "Destination", default)]
+    destination: String,
+}
+
+fn is_safe_dind_mount(m: &DockerMountInfo) -> bool {
+    let dst = m.destination.trim().trim_end_matches('/');
+    let src = m.source.trim();
+    if src.is_empty() || dst.is_empty() {
+        return false;
+    }
+    let dst_low = dst.to_ascii_lowercase();
+    let src_low = src.to_ascii_lowercase();
+    !(dst_low == "/data"
+        || dst_low.starts_with("/data/")
+        || dst_low == "/var/run"
+        || dst_low.contains("docker.sock")
+        || src_low.contains("docker.sock"))
+}
+
+fn extract_container_id_from_proc_line(line: &str) -> Option<String> {
+    for marker in ["/docker/containers/", "/containers/"] {
+        if let Some((_, rest)) = line.split_once(marker) {
+            let cand: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            if cand.len() >= 12 {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn detect_self_container_id_fallback() -> Option<String> {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        let t = h.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    for proc_path in ["/proc/self/mountinfo", "/proc/self/cgroup"] {
+        if let Ok(raw) = std::fs::read_to_string(proc_path) {
+            for line in raw.lines() {
+                if let Some(cid) = extract_container_id_from_proc_line(line) {
+                    return Some(cid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_self_container_and_network_sync() -> (Option<String>, Option<String>) {
+    let mut candidates = Vec::new();
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        let t = h.trim();
+        if !t.is_empty() {
+            candidates.push(t.to_string());
+        }
+    }
+    for proc_path in ["/proc/self/mountinfo", "/proc/self/cgroup"] {
+        if let Ok(raw) = std::fs::read_to_string(proc_path) {
+            for line in raw.lines() {
+                if let Some(cid) = extract_container_id_from_proc_line(line)
+                    && !candidates.contains(&cid)
+                {
+                    candidates.push(cid);
+                }
+            }
+        }
+    }
+    for cid in candidates {
+        let mut cmd = std::process::Command::new("docker");
+        cmd.args([
+            "inspect",
+            "--format",
+            "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+            &cid,
+        ]);
+        hide_std_console(&mut cmd);
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+        {
+            let net = String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .map(ToOwned::to_owned);
+            return (Some(cid), net);
+        }
+    }
+    (detect_self_container_id_fallback(), None)
+}
+
+async fn inspect_self_container_async(cid: &str) -> Option<(Option<String>, Vec<DockerMountInfo>)> {
+    let mut cmd = Command::new("docker");
     cmd.args([
         "inspect",
         "--format",
-        "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
-        &cid,
-    ]);
-    hide_std_console(&mut cmd);
-    let net = match cmd.output() {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .next()
-            .map(ToOwned::to_owned),
-        _ => None,
-    };
-    (Some(cid), net)
+        "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}|{{json .Mounts}}",
+        cid,
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let (nets_raw, mounts_raw) = txt.trim().split_once('|')?;
+    let net = nets_raw.split_whitespace().next().map(ToOwned::to_owned);
+    let mounts: Vec<DockerMountInfo> = serde_json::from_str::<Vec<RawDockerMount>>(mounts_raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| DockerMountInfo {
+            mount_type: m.mount_type,
+            source: m.source,
+            destination: m.destination,
+        })
+        .filter(is_safe_dind_mount)
+        .collect();
+    Some((net, mounts))
 }
 
-pub fn detect_docker_execution_context() -> DockerExecutionContext {
+/// Detects host vs Docker-in-Docker context asynchronously without blocking the Tokio runtime.
+pub async fn detect_docker_execution_context() -> DockerExecutionContext {
     let running_in_docker = Path::new("/.dockerenv").exists();
-    let (self_container_id, self_network) = if running_in_docker {
-        let (cid, net) = detect_self_container_and_network();
+    let models_host_volume = std::env::var("BIBULM_VLLM_MODELS_VOLUME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (self_container_id, self_network, self_mounts) = if running_in_docker {
+        let mut candidates = Vec::new();
+        if let Ok(h) = std::env::var("HOSTNAME") {
+            let t = h.trim();
+            if !t.is_empty() {
+                candidates.push(t.to_string());
+            }
+        }
+        for proc_path in ["/proc/self/mountinfo", "/proc/self/cgroup"] {
+            if let Ok(raw) = tokio::fs::read_to_string(proc_path).await {
+                for line in raw.lines() {
+                    if let Some(cid) = extract_container_id_from_proc_line(line)
+                        && !candidates.contains(&cid)
+                    {
+                        candidates.push(cid);
+                    }
+                }
+            }
+        }
+        let mut resolved_cid = candidates.first().cloned();
+        let mut resolved_net = None;
+        let mut resolved_mounts = Vec::new();
+        for cid in candidates {
+            if let Some((net, mounts)) = inspect_self_container_async(&cid).await {
+                resolved_cid = Some(cid);
+                resolved_net = net;
+                resolved_mounts = mounts;
+                break;
+            }
+        }
         let env_net = std::env::var("BIBULM_DOCKER_NETWORK")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        (cid, env_net.or(net))
+        (resolved_cid, env_net.or(resolved_net), resolved_mounts)
     } else {
-        (None, None)
+        (None, None, Vec::new())
     };
     let hf_cache_host_dir = resolve_host_hf_cache_dir();
     DockerExecutionContext {
@@ -244,6 +402,8 @@ pub fn detect_docker_execution_context() -> DockerExecutionContext {
         self_container_id,
         self_network,
         hf_cache_host_dir,
+        self_mounts,
+        models_host_volume,
     }
 }
 
@@ -287,6 +447,7 @@ pub async fn fetch_vllm_releases(
 
     let client = reqwest::Client::builder()
         .user_agent("BibuLM/1.1 (vLLM Docker release manager)")
+        .timeout(Duration::from_secs(12))
         .build()?;
 
     let mut req = client
@@ -296,24 +457,37 @@ pub async fn fetch_vllm_releases(
         req = req.bearer_auth(tok);
     }
 
-    if let Ok(resp) = req.send().await
-        && resp.status().is_success()
-        && let Ok(raw) = resp.json::<Vec<GhVllmRelease>>().await
-    {
-        for gh in raw {
-            if gh.draft {
-                continue;
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Vec<GhVllmRelease>>().await {
+            Ok(raw) => {
+                for gh in raw {
+                    if gh.draft {
+                        continue;
+                    }
+                    let variants = build_vllm_tag_variants(&gh.tag_name, hw, !gh.prerelease);
+                    releases.push(LlamaRelease {
+                        tag_name: gh.tag_name.clone(),
+                        name: gh.name.filter(|s| !s.is_empty()).unwrap_or(gh.tag_name),
+                        engine: "vllm".to_string(),
+                        published_at: gh.published_at.unwrap_or_default(),
+                        html_url: gh.html_url,
+                        release_notes: gh.body.unwrap_or_default(),
+                        variants,
+                    });
+                }
             }
-            let variants = build_vllm_tag_variants(&gh.tag_name, hw, !gh.prerelease);
-            releases.push(LlamaRelease {
-                tag_name: gh.tag_name.clone(),
-                name: gh.name.filter(|s| !s.is_empty()).unwrap_or(gh.tag_name),
-                engine: "vllm".to_string(),
-                published_at: gh.published_at.unwrap_or_default(),
-                html_url: gh.html_url,
-                release_notes: gh.body.unwrap_or_default(),
-                variants,
-            });
+            Err(e) => {
+                tracing::warn!("Failed to parse vLLM GitHub releases JSON: {e}");
+            }
+        },
+        Ok(resp) => {
+            tracing::warn!(
+                "GitHub releases API for vLLM returned HTTP {}",
+                resp.status()
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Failed to fetch vLLM GitHub releases: {e}");
         }
     }
 
@@ -364,6 +538,16 @@ fn build_vllm_channels_release(hw: &HardwareMatchContext) -> LlamaRelease {
             "Official vLLM ROCm Docker image for AMD Instinct / Radeon GPUs (Linux)",
             rocm_ok,
             rocm_ok && !cuda_ok,
+        ),
+        make_vllm_variant(
+            "vllm-rocm-qwen4",
+            "rocm-qwen4",
+            "vllm-rocm",
+            "vllm/vllm-openai-rocm:qwen4",
+            "vLLM OpenAI · Qwen 4 Recipe (AMD ROCm)",
+            "Official vLLM ROCm Docker image tagged for Qwen4-35B-A3B (Linux)",
+            rocm_ok,
+            false,
         ),
     ];
     if !cuda_ok && !rocm_ok {
@@ -459,10 +643,25 @@ pub fn is_valid_docker_image_ref(image: &str) -> bool {
     let trimmed = image.trim();
     !trimmed.is_empty()
         && !trimmed.starts_with('-')
+        && !trimmed.starts_with('/')
+        && !trimmed.ends_with('/')
+        && !trimmed.starts_with(':')
+        && !trimmed.ends_with(':')
+        && !trimmed.contains("//")
         && !trimmed.contains("..")
         && trimmed.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '.' | '_' | '-' | '@')
         })
+}
+
+/// Validates that an image reference belongs to the official `vllm/` or `rocm/vllm` namespaces.
+pub fn is_official_vllm_docker_image(image: &str) -> bool {
+    let trimmed = image.trim();
+    is_valid_docker_image_ref(trimmed)
+        && (trimmed.starts_with("vllm/") || trimmed.starts_with("rocm/vllm"))
+        && trimmed
+            .split_once('/')
+            .is_some_and(|(_, repo)| !repo.is_empty() && !repo.starts_with(':'))
 }
 
 /// Pulls a vLLM Docker image via `docker pull` and registers it in SQLite.
@@ -484,10 +683,9 @@ where
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .or_else(|| (!a.name.trim().is_empty()).then(|| a.name.trim().to_string()))
         })
         .ok_or_else(|| {
-            InstallerError::InvalidCustomPath("Missing Docker image reference on variant".into())
+            InstallerError::InvalidCustomPath("Missing docker:// image reference on variant".into())
         })?;
 
     if !is_valid_docker_image_ref(&image) {
@@ -683,11 +881,106 @@ pub async fn inspect_docker_image_size(image: &str) -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
 }
 
+fn is_valid_gpu_device_spec(dev: &str) -> bool {
+    let t = dev.trim();
+    !t.is_empty()
+        && t.len() <= 64
+        && !t.starts_with('-')
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn scalar_from_config_or_extra(config: &LoadConfig, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(val) = config.cli_flags.get(*k) {
+            match val {
+                CliFlagValue::Value(s) if !s.trim().is_empty() => return Some(s.trim().to_string()),
+                CliFlagValue::MultiArg(xs) | CliFlagValue::Repeatable(xs) => {
+                    if let Some(first) = xs.iter().find(|s| !s.trim().is_empty()) {
+                        return Some(first.trim().to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let tokens: Vec<String> = config
+        .extra_args
+        .iter()
+        .flat_map(|s| crate::cli_builder::split_extra_args(s))
+        .collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        for k in keys {
+            if tok == *k
+                && let Some(next) = tokens.get(i + 1)
+            {
+                return Some(next.clone());
+            }
+            if let Some(val) = tok.strip_prefix(&format!("{k}=")) {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn requested_vllm_parallel_gpus(config: &LoadConfig) -> usize {
+    let tp = scalar_from_config_or_extra(config, &["--tensor-parallel-size", "-tp"])
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let pp = scalar_from_config_or_extra(config, &["--pipeline-parallel-size", "-pp"])
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let dp = scalar_from_config_or_extra(config, &["--data-parallel-size", "-dp"])
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    tp.saturating_mul(pp).saturating_mul(dp)
+}
+
+pub fn resolve_dind_mount_source(
+    ctx: &DockerExecutionContext,
+    target_path: &Path,
+) -> Option<(String, String)> {
+    let target_norm = target_path.to_string_lossy().replace('\\', "/");
+    let target_clean = target_norm.trim_end_matches('/');
+
+    let mut best: Option<(&DockerMountInfo, usize)> = None;
+    for m in &ctx.self_mounts {
+        let dst_norm = m.destination.trim().replace('\\', "/");
+        let dst_clean = dst_norm.trim_end_matches('/');
+        if dst_clean.is_empty() {
+            continue;
+        }
+        let matches = target_clean == dst_clean
+            || target_clean
+                .strip_prefix(dst_clean)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if matches && best.is_none_or(|(_, best_len)| dst_clean.len() > best_len) {
+            best = Some((m, dst_clean.len()));
+        }
+    }
+    if let Some((m, _)) = best {
+        return Some((
+            m.source.clone(),
+            m.destination.trim().trim_end_matches('/').to_string(),
+        ));
+    }
+    if let Some(ref vol) = ctx.models_host_volume
+        && (target_clean == "/models" || target_clean.starts_with("/models/"))
+    {
+        return Some((vol.clone(), "/models".to_string()));
+    }
+    None
+}
+
 /// Builds a full `docker run` launch plan for a vLLM container, handling:
 /// - local Safetensors directory mounts vs direct `hf://org/repo` IDs
 /// - NVIDIA CUDA (`--gpus`) vs AMD ROCm (`/dev/kfd` & `/dev/dri`)
-/// - host-mode (`127.0.0.1:port`) vs Docker-in-Docker sibling container mode (`--network` + `--volumes-from`)
-/// - `HF_TOKEN` redaction for CLI previews and logs
+/// - host-mode (`127.0.0.1:port`) vs Docker-in-Docker sibling container mode (`--network` + explicit safe volume mounts)
+/// - `HF_TOKEN` injection via child process environment (`env_vars`) and redaction for CLI previews/logs
 pub fn build_vllm_docker_run_plan(
     image: &str,
     backend: &str,
@@ -702,6 +995,18 @@ pub fn build_vllm_docker_run_plan(
         return Err(format!("Invalid vLLM Docker image reference: '{clean_image}'"));
     }
 
+    let explicit_devices: Vec<String> = config
+        .devices
+        .iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("all"))
+        .collect();
+    for dev in &explicit_devices {
+        if !is_valid_gpu_device_spec(dev) {
+            return Err(format!("Invalid GPU device specification: '{dev}'"));
+        }
+    }
+
     let slug: String = model_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
@@ -712,6 +1017,7 @@ pub fn build_vllm_docker_run_plan(
 
     let is_rocm = backend.to_ascii_lowercase().contains("rocm")
         || clean_image.to_ascii_lowercase().contains("rocm");
+    let multi_gpu_requested = requested_vllm_parallel_gpus(config) > 1;
 
     let mut docker_args = vec![
         "run".to_string(),
@@ -736,17 +1042,19 @@ pub fn build_vllm_docker_run_plan(
             "--security-opt".to_string(),
             "seccomp=unconfined".to_string(),
         ]);
-        if !config.devices.is_empty() && !config.devices.iter().any(|d| d.eq_ignore_ascii_case("all")) {
+        if !explicit_devices.is_empty() {
             docker_args.push("-e".to_string());
-            docker_args.push(format!("HIP_VISIBLE_DEVICES={}", config.devices.join(",")));
-        } else if let Some(mg) = config.main_gpu {
+            docker_args.push(format!("HIP_VISIBLE_DEVICES={}", explicit_devices.join(",")));
+        } else if !multi_gpu_requested
+            && let Some(mg) = config.main_gpu
+        {
             docker_args.push("-e".to_string());
             docker_args.push(format!("HIP_VISIBLE_DEVICES={mg}"));
         }
-    } else if !config.devices.is_empty() && !config.devices.iter().any(|d| d.eq_ignore_ascii_case("all")) {
+    } else if !explicit_devices.is_empty() {
         docker_args.push("--gpus".to_string());
-        docker_args.push(format!("device={}", config.devices.join(",")));
-    } else if config.devices.is_empty()
+        docker_args.push(format!("device={}", explicit_devices.join(",")));
+    } else if !multi_gpu_requested
         && let Some(mg) = config.main_gpu
     {
         docker_args.push("--gpus".to_string());
@@ -762,8 +1070,8 @@ pub fn build_vllm_docker_run_plan(
             docker_args.push(net.clone());
             container_name.clone()
         } else {
-            docker_args.push("-p".to_string());
-            docker_args.push(format!("127.0.0.1:{port}:{port}"));
+            docker_args.push("--network".to_string());
+            docker_args.push("host".to_string());
             "127.0.0.1".to_string()
         }
     } else {
@@ -773,42 +1081,68 @@ pub fn build_vllm_docker_run_plan(
     };
 
     // Mount HF cache so downloaded weights & tokenizers persist across container runs
+    let mut mounted_specs: HashSet<String> = HashSet::new();
     if ctx.running_in_docker {
         let cache_vol = std::env::var("BIBULM_VLLM_HF_CACHE")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "bibulm_vllm_hf_cache".to_string());
+        let spec = format!("{cache_vol}:/root/.cache/huggingface");
+        mounted_specs.insert(spec.clone());
         docker_args.push("-v".to_string());
-        docker_args.push(format!("{cache_vol}:/root/.cache/huggingface"));
+        docker_args.push(spec);
     } else if let Some(ref cache_dir) = ctx.hf_cache_host_dir {
         let _ = std::fs::create_dir_all(cache_dir);
         let host_cache = strip_windows_verbatim_prefix(cache_dir);
+        let spec = format!("{host_cache}:/root/.cache/huggingface");
+        mounted_specs.insert(spec.clone());
         docker_args.push("-v".to_string());
-        docker_args.push(format!("{host_cache}:/root/.cache/huggingface"));
+        docker_args.push(spec);
     }
 
-    // Resolve model argument inside container
+    // Resolve model argument inside container without exposing /data or docker.sock via --volumes-from
     let container_model_arg = if let Some(repo) = hf_repo_from_path(&config.model_path) {
         repo
+    } else if is_hf_repo_path(&config.model_path) {
+        return Err(format!(
+            "Invalid HuggingFace repository reference: '{}'",
+            config.model_path.display()
+        ));
     } else if config.model_path.is_dir() {
         if ctx.running_in_docker {
-            if let Some(ref self_cid) = ctx.self_container_id {
-                docker_args.push("--volumes-from".to_string());
-                docker_args.push(format!("{self_cid}:ro"));
+            let Some((src, dst)) = resolve_dind_mount_source(ctx, &config.model_path) else {
+                return Err(format!(
+                    "In Docker-in-Docker mode, local model '{}' must reside inside a dedicated mounted models directory (e.g. /models, or set BIBULM_VLLM_MODELS_VOLUME) or use hf://org/repo; refusing to mount /data or docker.sock into vLLM containers.",
+                    config.model_path.display()
+                ));
+            };
+            let spec = format!("{src}:{dst}:ro");
+            if mounted_specs.insert(spec.clone()) {
+                docker_args.push("-v".to_string());
+                docker_args.push(spec);
             }
             config.model_path.to_string_lossy().into_owned()
         } else {
             let host_model_dir = strip_windows_verbatim_prefix(&config.model_path);
+            let spec = format!("{host_model_dir}:/models/active:ro");
+            mounted_specs.insert(spec.clone());
             docker_args.push("-v".to_string());
-            docker_args.push(format!("{host_model_dir}:/models/active:ro"));
+            docker_args.push(spec);
             "/models/active".to_string()
         }
     } else if config.model_path.is_file() {
         if ctx.running_in_docker {
-            if let Some(ref self_cid) = ctx.self_container_id {
-                docker_args.push("--volumes-from".to_string());
-                docker_args.push(format!("{self_cid}:ro"));
+            let Some((src, dst)) = resolve_dind_mount_source(ctx, &config.model_path) else {
+                return Err(format!(
+                    "In Docker-in-Docker mode, local model '{}' must reside inside a dedicated mounted models directory (e.g. /models, or set BIBULM_VLLM_MODELS_VOLUME) or use hf://org/repo.",
+                    config.model_path.display()
+                ));
+            };
+            let spec = format!("{src}:{dst}:ro");
+            if mounted_specs.insert(spec.clone()) {
+                docker_args.push("-v".to_string());
+                docker_args.push(spec);
             }
             config.model_path.to_string_lossy().into_owned()
         } else if let (Some(parent), Some(fname)) = (
@@ -816,42 +1150,100 @@ pub fn build_vllm_docker_run_plan(
             config.model_path.file_name().and_then(|s| s.to_str()),
         ) {
             let host_parent_dir = strip_windows_verbatim_prefix(parent);
+            let spec = format!("{host_parent_dir}:/models/active:ro");
+            mounted_specs.insert(spec.clone());
             docker_args.push("-v".to_string());
-            docker_args.push(format!("{host_parent_dir}:/models/active:ro"));
+            docker_args.push(spec);
             format!("/models/active/{fname}")
         } else {
-            config.model_path.to_string_lossy().into_owned()
+            return Err(format!(
+                "Cannot resolve parent directory for model file '{}'",
+                config.model_path.display()
+            ));
         }
     } else {
-        config.model_path.to_string_lossy().into_owned()
+        return Err(format!(
+            "Model path '{}' does not exist and is not a valid hf://org/repo reference",
+            config.model_path.display()
+        ));
     };
 
     // Optional chat template file mount
     let mut cfg_for_vllm = config.clone();
     if let Some(ref tpl_path) = config.chat_template_file
         && tpl_path.is_file()
-        && !ctx.running_in_docker
     {
-        let host_tpl = strip_windows_verbatim_prefix(tpl_path);
-        docker_args.push("-v".to_string());
-        docker_args.push(format!("{host_tpl}:/models/chat_template.jinja:ro"));
-        cfg_for_vllm.chat_template_file = Some(PathBuf::from("/models/chat_template.jinja"));
+        if ctx.running_in_docker {
+            if let Some((src, dst)) = resolve_dind_mount_source(ctx, tpl_path) {
+                let spec = format!("{src}:{dst}:ro");
+                if mounted_specs.insert(spec.clone()) {
+                    docker_args.push("-v".to_string());
+                    docker_args.push(spec);
+                }
+            } else {
+                cfg_for_vllm.chat_template_file = None;
+            }
+        } else {
+            let host_tpl = strip_windows_verbatim_prefix(tpl_path);
+            docker_args.push("-v".to_string());
+            docker_args.push(format!("{host_tpl}:/models/chat_template.jinja:ro"));
+            cfg_for_vllm.chat_template_file = Some(PathBuf::from("/models/chat_template.jinja"));
+        }
+    }
+
+    // Qwen4 official recipe uses vLLM's Rust frontend for higher throughput
+    if clean_image.to_ascii_lowercase().contains("qwen4")
+        || model_id.to_ascii_lowercase().contains("qwen4")
+        || container_model_arg.to_ascii_lowercase().contains("qwen4")
+    {
+        docker_args.push("-e".to_string());
+        docker_args.push("VLLM_USE_RUST_FRONTEND=1".to_string());
     }
 
     let mut redacted_docker_args = docker_args.clone();
+    let mut env_vars = Vec::new();
     if let Some(tok) = hf_token.map(str::trim).filter(|s| !s.is_empty()) {
+        // Pass only the variable name to `docker run -e HF_TOKEN` and inject the value via
+        // child-process environment so the secret never appears in `docker run` argv.
         docker_args.push("-e".to_string());
-        docker_args.push(format!("HF_TOKEN={tok}"));
+        docker_args.push("HF_TOKEN".to_string());
+        env_vars.push(("HF_TOKEN".to_string(), tok.to_string()));
         redacted_docker_args.push("-e".to_string());
         redacted_docker_args.push("HF_TOKEN=***".to_string());
     }
 
-    let vllm_args = build_vllm_serve_args(&cfg_for_vllm, &container_model_arg, Some(("0.0.0.0", port)));
+    let served_model_name = resolve_vllm_served_model_name(&cfg_for_vllm, model_id);
+    if cfg_for_vllm.custom_cli_args.is_none()
+        && cfg_for_vllm
+            .model_alias
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        && !cfg_for_vllm.cli_flags.contains_key("--served-model-name")
+    {
+        cfg_for_vllm.model_alias = Some(served_model_name.clone());
+    }
 
+    let vllm_args = build_vllm_serve_args_with_remap(
+        &cfg_for_vllm,
+        &container_model_arg,
+        Some(("0.0.0.0", port)),
+        Some(&config.model_path),
+        config.chat_template_file.as_deref(),
+        cfg_for_vllm.chat_template_file.as_deref(),
+    );
+
+    docker_args.push("--entrypoint".to_string());
+    docker_args.push("vllm".to_string());
     docker_args.push(clean_image.to_string());
+    docker_args.push("serve".to_string());
     docker_args.extend(vllm_args.iter().cloned());
 
+    redacted_docker_args.push("--entrypoint".to_string());
+    redacted_docker_args.push("vllm".to_string());
     redacted_docker_args.push(clean_image.to_string());
+    redacted_docker_args.push("serve".to_string());
     redacted_docker_args.extend(vllm_args.iter().cloned());
 
     Ok(DockerLaunchPlan {
@@ -859,8 +1251,53 @@ pub fn build_vllm_docker_run_plan(
         upstream_host,
         docker_args,
         redacted_docker_args,
+        env_vars,
         vllm_args,
+        served_model_name,
     })
+}
+
+/// Removes any orphaned containers previously created with `--label bibulm.managed=true`.
+pub async fn cleanup_orphaned_vllm_containers() {
+    let mut list_cmd = Command::new("docker");
+    list_cmd
+        .args(["ps", "-aq", "--filter", "label=bibulm.managed=true"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        list_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), list_cmd.output()).await else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let mut rm_cmd = Command::new("docker");
+    rm_cmd
+        .args(["rm", "-f"])
+        .args(&ids)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        rm_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(10), rm_cmd.status()).await;
 }
 
 pub async fn force_remove_docker_container(container_name: &str) {
@@ -876,11 +1313,28 @@ pub async fn force_remove_docker_container(container_name: &str) {
     let _ = tokio::time::timeout(Duration::from_secs(10), cmd.status()).await;
 }
 
+/// Best-effort bounded synchronous container removal safe to call from `Drop`.
 pub fn force_remove_docker_container_sync(container_name: &str) {
     let mut cmd = std::process::Command::new("docker");
     cmd.args(["rm", "-f", container_name])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_std_console(&mut cmd);
-    let _ = cmd.status();
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
 }

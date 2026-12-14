@@ -170,7 +170,7 @@ pub async fn preview_llama_cli(
             .and_then(|r| vllm_image_from_server_exe(std::path::Path::new(&r.server_exe)))
             .unwrap_or_else(|| "vllm/vllm-openai:latest".to_string());
         let backend = matched_rt.map(|r| r.backend.as_str()).unwrap_or("vllm-cuda");
-        let docker_ctx = detect_docker_execution_context();
+        let docker_ctx = detect_docker_execution_context().await;
         let hf_token = state
             .settings
             .try_read()

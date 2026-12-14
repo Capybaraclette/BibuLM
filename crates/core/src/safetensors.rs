@@ -371,11 +371,20 @@ pub fn parse_hf_config_json(
     let has_mtp = nextn_predict_layers.is_some_and(|n| n > 0);
 
     let ngram_vocab = json_u64(text_cfg, "ngram_vocab_size_base")
-        .or_else(|| json_u64(text_cfg, "engram_vocab_size"));
+        .or_else(|| json_u64(text_cfg, "engram_vocab_size"))
+        .or_else(|| json_u64(text_cfg, "engram_compressed_vocab_size"));
     let ple_ngram_size = json_u32(text_cfg, "ngram_size")
         .or_else(|| json_u32(text_cfg, "ple_ngram_size"));
+    let has_ple_layer_ids = text_cfg
+        .get("ple_layer_ids")
+        .or_else(|| text_cfg.get("engram_layer_ids"))
+        .or_else(|| config.get("ple_layer_ids"))
+        .or_else(|| config.get("engram_layer_ids"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
     let has_engram = ngram_vocab.is_some_and(|v| v > 0)
         || ple_ngram_size.is_some_and(|v| v > 0)
+        || has_ple_layer_ids
         || json_u32(text_cfg, "hidden_size_per_layer_input").is_some();
 
     let attention_indexer_head_count = json_u32(text_cfg, "indexer_num_heads")
@@ -434,8 +443,7 @@ pub fn parse_hf_config_json(
         let bpe = estimate_weight_bpe(quantization.as_deref());
         let ple_bytes = if let Some(nv) = ngram_vocab.filter(|&v| v > 0) {
             let emb = embedding_length.unwrap_or(2048) as u64;
-            // Qwen4 / Engram tables use compressed/quantized or BF16 per-layer embeddings (~1.0-2.0 B/elem)
-            let est = nv.saturating_mul(emb).saturating_mul(1) ;
+            let est = ((nv.saturating_mul(emb) as f64) * bpe) as u64;
             est.min(total_size_bytes.saturating_mul(70) / 100)
         } else {
             0
@@ -715,6 +723,9 @@ fn accumulate_safetensors_header(
             || low.contains("per_layer_embed")
             || low.contains("per_layer_token_embd")
             || low.starts_with("ple_")
+            || ((low.contains(".ple.") || low.contains("_ple_"))
+                && !low.contains("conv")
+                && !low.contains("proj"))
         {
             *detected_engram = true;
             sum.per_layer_embd_bytes = sum.per_layer_embd_bytes.saturating_add(bytes);
@@ -740,11 +751,14 @@ fn accumulate_safetensors_header(
                 && !low.contains("shared_expert")
                 && !low.contains("shared_experts");
             if is_routed_expert {
-                *sum.per_layer_routed_expert_bytes
+                let entry = sum
+                    .per_layer_routed_expert_bytes
                     .entry(layer_idx)
-                    .or_insert(0) += bytes;
+                    .or_insert(0);
+                *entry = entry.saturating_add(bytes);
             } else {
-                *sum.per_layer_hot_bytes.entry(layer_idx).or_insert(0) += bytes;
+                let entry = sum.per_layer_hot_bytes.entry(layer_idx).or_insert(0);
+                *entry = entry.saturating_add(bytes);
             }
         } else {
             sum.non_layer_hot_bytes = sum.non_layer_hot_bytes.saturating_add(bytes);
@@ -1061,5 +1075,36 @@ mod tests {
         assert_eq!(meta.layer_count, Some(40));
         assert!(!meta.is_moe);
         assert_eq!(meta.tensor_summary.total_tensor_bytes, 26 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn estimates_bf16_qwen4_35b_a3b_ple_bytes_and_ple_layer_ids() {
+        let cfg = serde_json::json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "model_type": "qwen4_moe",
+            "torch_dtype": "bfloat16",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "ple_layer_ids": [2],
+                "ngram_vocab_size_base": 10_000_000u64,
+                "max_position_embeddings": 1048576
+            }
+        });
+        let meta = parse_hf_config_json(
+            "Qwen/Qwen4-35B-A3B",
+            &cfg,
+            113_600_000_000,
+            None,
+        );
+        assert!(meta.has_engram);
+        assert_eq!(meta.quantization.as_deref(), Some("BF16"));
+        assert!(meta.tensor_summary.per_layer_embd_bytes >= 38_000_000_000);
     }
 }

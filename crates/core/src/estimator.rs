@@ -1325,9 +1325,14 @@ fn estimate_vllm_memory_usage(
         }
     };
 
+    let explicit_devices = config
+        .devices
+        .iter()
+        .filter(|d| !d.trim().is_empty() && !d.eq_ignore_ascii_case("all"))
+        .count();
     let tp = vllm_flag_scalar(config, &tokens, &["--tensor-parallel-size", "-tp"])
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .unwrap_or(1.0)
+        .unwrap_or_else(|| explicit_devices.max(1) as f64)
         .max(1.0);
     let cpu_offload_gib = vllm_flag_scalar(config, &tokens, &["--cpu-offload-gb"])
         .and_then(|s| s.trim().parse::<f64>().ok())
@@ -1342,9 +1347,17 @@ fn estimate_vllm_memory_usage(
     let dense_ram_mib = rem_offload.min(raw_dense_vram);
     let dense_vram_mib = (raw_dense_vram - dense_ram_mib).max(0.0);
 
-    // Qwen4 N-gram / PLE tables in vLLM reside in host CPU RAM rather than GPU VRAM.
+    // Qwen4 N-gram / PLE tables in vLLM reside in host CPU RAM unless disk_offload is enabled.
     let ple_available_mib = meta.tensor_summary.per_layer_embd_bytes as f64 / MIB;
-    let ple_ram_mib = ple_available_mib;
+    let engram_disk_offload = vllm_flag_scalar(config, &tokens, &["--engram-config"])
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.get("disk_offload").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+    let (ple_ram_mib, ple_disk_mib) = if engram_disk_offload {
+        (0.0, ple_available_mib)
+    } else {
+        (ple_available_mib, 0.0)
+    };
 
     // Speculative decoding / MTP head accounting
     let spec_raw = vllm_flag_scalar(config, &tokens, &["--speculative-config"]);
@@ -1400,7 +1413,7 @@ fn estimate_vllm_memory_usage(
         mtp_ram_mib,
         ple_vram_mib: 0.0,
         ple_ram_mib,
-        ple_disk_mib: 0.0,
+        ple_disk_mib,
         vision_vram_mib,
         vision_ram_mib,
         kv_cache_vram_mib: kv_vram_mib,
@@ -2218,5 +2231,15 @@ mod tests {
         let est_off = estimate_memory_usage(&meta, &cfg_offload, 24576.0, 65536.0, GuardrailLevel::Balanced);
         assert!(est_off.weights_vram_mib < est.weights_vram_mib - 3000.0);
         assert!(est_off.weights_ram_mib > est.weights_ram_mib + 3000.0);
+
+        // --engram-config '{"disk_offload": true}' moves PLE/N-gram from RAM to disk
+        let mut cfg_disk = cfg.clone();
+        cfg_disk.cli_flags.insert(
+            "--engram-config".into(),
+            CliFlagValue::Value(r#"{"disk_offload": true}"#.into()),
+        );
+        let est_disk = estimate_memory_usage(&meta, &cfg_disk, 24576.0, 65536.0, GuardrailLevel::Balanced);
+        assert_eq!(est_disk.breakdown.ple_ram_mib, 0.0);
+        assert!((est_disk.breakdown.ple_disk_mib - 14.0 * 1024.0).abs() < 1.0);
     }
 }

@@ -94,6 +94,9 @@ impl HeadlessNode {
 
     /// Starts the telemetry refresh loop and the completed-download watcher.
     pub fn spawn_background_tasks(&self, announce: bool) {
+        tokio::spawn(async {
+            bibulm_runtime::cleanup_orphaned_vllm_containers().await;
+        });
         let hardware = self.hardware.clone();
         let supervisor = self.supervisor.clone();
         let settings = self.settings.clone();

@@ -487,17 +487,43 @@ export function isVllmModel(
   return fmt === 'safetensors' || fmt === 'vllm_hf' || p.startsWith('hf://');
 }
 
-export function getVllmKvOptions(architecture?: string | null): {
+export function supportsVllmNvfp4Kv(profile?: SystemHardwareProfile | null): boolean {
+  if (!profile) return false;
+  return profile.gpus.some(
+    (g) =>
+      g.vendor === 'NVIDIA' &&
+      (g.compute_capability_major === 10 ||
+        (g.compute_capability_major === 12 && g.compute_capability_minor === 0)),
+  );
+}
+
+export function supportsVllmFp8Kv(profile?: SystemHardwareProfile | null): boolean {
+  if (!profile) return false;
+  return profile.gpus.some(
+    (g) =>
+      g.vendor === 'NVIDIA' &&
+      ((g.compute_capability_major ?? 0) >= 9 ||
+        (g.compute_capability_major === 8 && (g.compute_capability_minor ?? 0) >= 9)),
+  );
+}
+
+export function getVllmKvOptions(
+  architecture?: string | null,
+  hwProfile?: SystemHardwareProfile | null,
+): {
   defaultKv: string;
   options: { value: string; label: string }[];
 } {
   const arch = (architecture ?? '').trim().toLowerCase();
+  const nvfp4Ok = supportsVllmNvfp4Kv(hwProfile);
+  const fp8Ok = supportsVllmFp8Kv(hwProfile);
   if (arch.startsWith('qwen4')) {
+    const defaultKv = nvfp4Ok ? 'nvfp4' : fp8Ok || !hwProfile ? 'fp8' : 'auto';
     return {
-      defaultKv: 'nvfp4',
+      defaultKv,
       options: [
-        { value: 'nvfp4', label: 'nvfp4 (Qwen4 FP4 recommended)' },
-        { value: 'fp8', label: 'fp8' },
+        { value: 'nvfp4', label: 'nvfp4 (Blackwell SM100/SM120)' },
+        { value: 'fp8', label: fp8Ok ? 'fp8 (recommended)' : 'fp8' },
         { value: 'fp8_e4m3', label: 'fp8_e4m3' },
         { value: 'auto', label: 'auto (model dtype)' },
         { value: 'bfloat16', label: 'bfloat16' },
@@ -511,7 +537,7 @@ export function getVllmKvOptions(architecture?: string | null): {
       { value: 'fp8', label: 'fp8 (half KV VRAM)' },
       { value: 'fp8_e4m3', label: 'fp8_e4m3' },
       { value: 'fp8_e5m2', label: 'fp8_e5m2' },
-      { value: 'nvfp4', label: 'nvfp4 (Blackwell / Hopper FP4)' },
+      { value: 'nvfp4', label: 'nvfp4 (Blackwell SM100/SM120)' },
       { value: 'bfloat16', label: 'bfloat16' },
     ],
   };
@@ -614,6 +640,7 @@ export function hasBlackwellSm12x(profile?: SystemHardwareProfile | null): {
 export function defaultLoadConfigForModel(
   model: LocalModelEntry,
   settings?: AppSettings | null,
+  hwProfile?: SystemHardwareProfile | null,
 ): LoadConfig {
   const isBasalt = model.format === 'basalt' || model.path.toLowerCase().endsWith('.basalt');
   const isVllm = isVllmModel(model);
@@ -625,8 +652,16 @@ export function defaultLoadConfigForModel(
     vllmFlags['--enable-prefix-caching'] = { kind: 'flag', value: true };
     vllmFlags['--trust-remote-code'] = { kind: 'flag', value: true };
     if (arch.startsWith('qwen4')) {
-      vllmFlags['--kv-cache-dtype'] = { kind: 'value', value: 'nvfp4' };
+      const qwen4Kv = supportsVllmNvfp4Kv(hwProfile)
+        ? 'nvfp4'
+        : supportsVllmFp8Kv(hwProfile) || !hwProfile
+          ? 'fp8'
+          : 'auto';
+      if (qwen4Kv !== 'auto') {
+        vllmFlags['--kv-cache-dtype'] = { kind: 'value', value: qwen4Kv };
+      }
       vllmFlags['--attention-config.indexer_kv_dtype'] = { kind: 'value', value: 'fp8' };
+      vllmFlags['--disable-flashinfer-autotune'] = { kind: 'flag', value: true };
       if (model.supports_reasoning) {
         vllmFlags['--reasoning-parser'] = { kind: 'value', value: 'qwen4' };
       }

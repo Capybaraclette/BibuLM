@@ -21,6 +21,9 @@ pub struct DiscoveredCliFlag {
 /// for vLLM) and parses supported CLI flags.
 pub async fn discover_runtime_cli_flags(server_exe: &Path) -> Result<Vec<DiscoveredCliFlag>, String> {
     if let Some(image) = crate::vllm_docker::vllm_image_from_server_exe(server_exe) {
+        if !crate::vllm_docker::is_valid_docker_image_ref(&image) {
+            return Err(format!("Invalid vLLM Docker image reference: '{image}'"));
+        }
         if let Some(cached) = VLLM_HELP_CACHE
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
@@ -29,20 +32,43 @@ pub async fn discover_runtime_cli_flags(server_exe: &Path) -> Result<Vec<Discove
         {
             return Ok(cached);
         }
+        let cname = format!(
+            "bibulm-vllm-help-{}",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        );
         let mut cmd = Command::new("docker");
-        cmd.args(["run", "--rm", "--entrypoint", "vllm", &image, "serve", "--help=all"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        cmd.args([
+            "run",
+            "--rm",
+            "--name",
+            &cname,
+            "--label",
+            "bibulm.managed=true",
+            "--entrypoint",
+            "vllm",
+            &image,
+            "serve",
+            "--help=all",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
         #[cfg(target_os = "windows")]
         {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let output = tokio::time::timeout(Duration::from_secs(25), cmd.output())
-            .await
-            .map_err(|_| format!("Timed out running `vllm serve --help=all` in {image}"))?
-            .map_err(|e| format!("Failed to execute `docker run ... vllm serve --help=all`: {e}"))?;
+        let output = match tokio::time::timeout(Duration::from_secs(25), cmd.output()).await {
+            Ok(res) => res.map_err(|e| {
+                format!("Failed to execute `docker run ... vllm serve --help=all`: {e}")
+            })?,
+            Err(_) => {
+                crate::vllm_docker::force_remove_docker_container(&cname).await;
+                return Err(format!(
+                    "Timed out running `vllm serve --help=all` in {image}"
+                ));
+            }
+        };
         let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
         if combined.trim().is_empty() {
             combined = String::from_utf8_lossy(&output.stderr).into_owned();

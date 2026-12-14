@@ -148,7 +148,7 @@ fn scan_gguf_dir(
                 it.skip_current_dir();
                 continue;
             }
-            if is_hf_safetensors_dir(path) {
+            if entry.depth() > 0 && is_hf_safetensors_dir(path) {
                 let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
                 if seen_safetensors_dirs.insert(canonical.clone()) && seen_paths.insert(canonical) {
                     let id = build_safetensors_model_id(root, path);
@@ -1201,6 +1201,19 @@ mod tests {
         let deleted = delete_local_model(&model_dir).unwrap();
         assert_eq!(deleted, 2);
         assert!(!model_dir.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn root_dir_with_safetensors_is_never_registered_as_deletable_model() {
+        let tmp = std::env::temp_dir().join(format!("bibulm_st_root_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("config.json"), r#"{"model_type":"qwen4_moe"}"#).unwrap();
+        fs::write(tmp.join("model.safetensors"), b"dummy").unwrap();
+
+        let results = scan_local_models(std::slice::from_ref(&tmp));
+        assert!(results.iter().all(|e| e.path != tmp));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -175,23 +175,99 @@ fn build_basalt_serve_args_inner(
     args
 }
 
-/// Deterministically builds arguments passed after `vllm/vllm-openai` (`ENTRYPOINT ["vllm", "serve"]`).
+/// Resolves the authoritative `--served-model-name` configured for a vLLM launch.
+pub fn resolve_vllm_served_model_name(config: &LoadConfig, fallback_model_id: &str) -> String {
+    if let Some(val) = config.cli_flags.get("--served-model-name") {
+        let from_flag = match val {
+            CliFlagValue::Value(s) => Some(s.trim()),
+            CliFlagValue::MultiArg(xs) | CliFlagValue::Repeatable(xs) => {
+                xs.first().map(|s| s.trim())
+            }
+            CliFlagValue::Flag(_) => None,
+        };
+        if let Some(s) = from_flag.filter(|s| !s.is_empty()) {
+            return s.to_string();
+        }
+    }
+    if let Some(alias) = config
+        .model_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return alias.to_string();
+    }
+    fallback_model_id.to_string()
+}
+
+/// Deterministically builds arguments passed after `vllm serve` (positional `model_tag` first).
 pub fn build_vllm_serve_args(
     config: &LoadConfig,
     model_arg: &str,
     endpoint: Option<(&str, u16)>,
 ) -> Vec<String> {
-    build_vllm_serve_args_inner(config, model_arg, endpoint)
+    build_vllm_serve_args_inner(config, model_arg, endpoint, None, None, None)
+}
+
+/// Builds `vllm serve` arguments while remapping host model/template paths in `custom_cli_args`
+/// to their container mount paths.
+pub fn build_vllm_serve_args_with_remap(
+    config: &LoadConfig,
+    model_arg: &str,
+    endpoint: Option<(&str, u16)>,
+    host_model_path: Option<&Path>,
+    host_chat_template: Option<&Path>,
+    container_chat_template: Option<&Path>,
+) -> Vec<String> {
+    build_vllm_serve_args_inner(
+        config,
+        model_arg,
+        endpoint,
+        host_model_path,
+        host_chat_template,
+        container_chat_template,
+    )
 }
 
 /// Builds editable `vllm serve` CLI arguments without managed `--host`/`--port`.
 pub fn build_editable_vllm_args(config: &LoadConfig) -> Vec<String> {
     let model_arg = crate::vllm_docker::hf_repo_from_path(&config.model_path)
         .unwrap_or_else(|| config.model_path.to_string_lossy().into_owned());
-    build_vllm_serve_args_inner(config, &model_arg, None)
+    build_vllm_serve_args_inner(config, &model_arg, None, None, None, None)
+}
+
+fn path_matches_host(tok: &str, host_path: &Path) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let a = norm(tok);
+    let b = norm(&host_path.to_string_lossy());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
 }
 
 pub fn build_vllm_custom_args(raw: &str, endpoint: Option<(&str, u16)>) -> Vec<String> {
+    build_vllm_custom_args_with_remap(raw, endpoint, None, None, None, None)
+}
+
+fn build_vllm_custom_args_with_remap(
+    raw: &str,
+    endpoint: Option<(&str, u16)>,
+    host_model_path: Option<&Path>,
+    container_model_arg: Option<&str>,
+    host_chat_template: Option<&Path>,
+    container_chat_template: Option<&Path>,
+) -> Vec<String> {
     let parsed = split_extra_args(raw);
     let mut args = Vec::with_capacity(parsed.len() + 4);
     let mut iter = parsed.into_iter().peekable();
@@ -209,6 +285,21 @@ pub fn build_vllm_custom_args(raw: &str, endpoint: Option<(&str, u16)>) -> Vec<S
         iter.next();
     }
 
+    let remap_tok = |tok: String| -> String {
+        if let (Some(hm), Some(cm)) = (host_model_path, container_model_arg)
+            && path_matches_host(&tok, hm)
+        {
+            return cm.to_string();
+        }
+        if let (Some(ht), Some(ct)) = (host_chat_template, container_chat_template)
+            && path_matches_host(&tok, ht)
+        {
+            return ct.to_string_lossy().into_owned();
+        }
+        tok
+    };
+
+    let mut legacy_model: Option<String> = None;
     while let Some(tok) = iter.next() {
         if endpoint.is_some() && (tok == "--host" || tok == "--port") {
             let _ = iter.next();
@@ -217,7 +308,21 @@ pub fn build_vllm_custom_args(raw: &str, endpoint: Option<(&str, u16)>) -> Vec<S
         if endpoint.is_some() && (tok.starts_with("--host=") || tok.starts_with("--port=")) {
             continue;
         }
-        args.push(tok);
+        if tok == "--model" {
+            if let Some(val) = iter.next() {
+                legacy_model = Some(remap_tok(val));
+            }
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--model=") {
+            legacy_model = Some(remap_tok(val.to_string()));
+            continue;
+        }
+        args.push(remap_tok(tok));
+    }
+
+    if let Some(m) = legacy_model {
+        args.insert(0, m);
     }
 
     if let Some((host, port)) = endpoint {
@@ -233,12 +338,23 @@ fn build_vllm_serve_args_inner(
     config: &LoadConfig,
     model_arg: &str,
     endpoint: Option<(&str, u16)>,
+    host_model_path: Option<&Path>,
+    host_chat_template: Option<&Path>,
+    container_chat_template: Option<&Path>,
 ) -> Vec<String> {
     if let Some(raw) = &config.custom_cli_args {
-        return build_vllm_custom_args(raw, endpoint);
+        return build_vllm_custom_args_with_remap(
+            raw,
+            endpoint,
+            host_model_path,
+            Some(model_arg),
+            host_chat_template,
+            container_chat_template,
+        );
     }
 
-    let mut args = vec!["--model".to_string(), model_arg.to_string()];
+    // `vllm serve` requires the model tag/path as the first positional argument (deprecated `--model` removed in v0.13+).
+    let mut args = vec![model_arg.to_string()];
 
     if let Some(alias) = &config.model_alias
         && !alias.trim().is_empty()
@@ -265,12 +381,17 @@ fn build_vllm_serve_args_inner(
         args.push(config.parallel_slots.to_string());
     }
 
-    if config.devices.len() > 1
+    let explicit_device_count = config
+        .devices
+        .iter()
+        .filter(|d| !d.trim().is_empty() && !d.eq_ignore_ascii_case("all"))
+        .count();
+    if explicit_device_count > 1
         && !config.cli_flags.contains_key("--tensor-parallel-size")
         && !config.cli_flags.contains_key("-tp")
     {
         args.push("--tensor-parallel-size".to_string());
-        args.push(config.devices.len().to_string());
+        args.push(explicit_device_count.to_string());
     }
 
     if let Some(tpl) = &config.chat_template_file
@@ -284,9 +405,15 @@ fn build_vllm_serve_args_inner(
     if config.mtp_enabled && !config.cli_flags.contains_key("--speculative-config") {
         let num_spec = config.draft_max.unwrap_or(3).max(1);
         args.push("--speculative-config".to_string());
-        args.push(format!(
-            "{{\"method\":\"mtp\",\"num_speculative_tokens\":{num_spec}}}"
-        ));
+        if model_arg.to_ascii_lowercase().contains("qwen4") {
+            args.push(format!(
+                "{{\"method\":\"mtp\",\"num_speculative_tokens\":{num_spec},\"index_share_for_mtp_iteration\":true}}"
+            ));
+        } else {
+            args.push(format!(
+                "{{\"method\":\"mtp\",\"num_speculative_tokens\":{num_spec}}}"
+            ));
+        }
     }
 
     if let Some(seed) = config.seed
@@ -1109,7 +1236,8 @@ mod tests {
             .insert("--enable-auto-tool-choice".into(), CliFlagValue::Flag(true));
 
         let editable = build_editable_vllm_args(&cfg);
-        assert!(editable.windows(2).any(|w| w == ["--model", "Qwen/Qwen4-35B-A3B-FP8"]));
+        assert_eq!(editable.first().map(String::as_str), Some("Qwen/Qwen4-35B-A3B-FP8"));
+        assert!(!editable.iter().any(|a| a == "--model"));
         assert!(editable.windows(2).any(|w| w == ["--served-model-name", "qwen4-35b"]));
         assert!(editable.windows(2).any(|w| w == ["--max-model-len", "65536"]));
         assert!(editable.windows(2).any(|w| w == ["--max-num-seqs", "4"]));
@@ -1118,7 +1246,9 @@ mod tests {
         assert!(editable.windows(2).any(|w| w == ["--tool-call-parser", "qwen4"]));
         assert!(editable.iter().any(|a| a == "--enable-auto-tool-choice"));
         assert!(editable.windows(2).any(|w| {
-            w[0] == "--speculative-config" && w[1].contains("\"method\":\"mtp\"")
+            w[0] == "--speculative-config"
+                && w[1].contains("\"method\":\"mtp\"")
+                && w[1].contains("\"index_share_for_mtp_iteration\":true")
         }));
 
         let ctx = crate::vllm_docker::DockerExecutionContext {
@@ -1126,6 +1256,8 @@ mod tests {
             self_container_id: None,
             self_network: None,
             hf_cache_host_dir: Some(std::path::PathBuf::from(r"\\?\C:\Users\dev\.cache\huggingface")),
+            self_mounts: Vec::new(),
+            models_host_volume: None,
         };
         let plan = crate::vllm_docker::build_vllm_docker_run_plan(
             "vllm/vllm-openai:qwen4",
@@ -1137,11 +1269,103 @@ mod tests {
             &ctx,
         )
         .unwrap();
-        assert!(plan.docker_args.iter().any(|a| a == "HF_TOKEN=hf_secret_123"));
+        // Secret HF_TOKEN must never appear in docker_args; passed via env_vars instead.
+        assert!(!plan.docker_args.iter().any(|a| a.contains("hf_secret_123")));
+        assert!(plan.docker_args.windows(2).any(|w| w == ["-e", "HF_TOKEN"]));
+        assert_eq!(
+            plan.env_vars,
+            vec![("HF_TOKEN".to_string(), "hf_secret_123".to_string())]
+        );
         assert!(!plan.redacted_docker_args.iter().any(|a| a.contains("hf_secret_123")));
         assert!(plan.redacted_docker_args.iter().any(|a| a == "HF_TOKEN=***"));
         // Verbatim \\?\ prefix must be stripped before passing -v to Docker
         assert!(!plan.docker_args.iter().any(|a| a.contains(r"\\?\")));
         assert!(plan.docker_args.iter().any(|a| a == "--ipc=host"));
+        assert!(plan.docker_args.windows(2).any(|w| w == ["--entrypoint", "vllm"]));
+        assert!(plan.docker_args.windows(2).any(|w| w == ["serve", "Qwen/Qwen4-35B-A3B-FP8"]));
+        assert!(plan.docker_args.iter().any(|a| a == "VLLM_USE_RUST_FRONTEND=1"));
+    }
+
+    #[test]
+    fn hardens_docker_plan_devices_dind_mounts_and_custom_cli_remap() {
+        let mut cfg = LoadConfig::new("hf://Qwen/Qwen4-35B-A3B-FP8");
+        cfg.engine = Some("vllm".into());
+        cfg.devices = vec!["0,privileged".into()];
+        let ctx = crate::vllm_docker::DockerExecutionContext::default();
+        assert!(
+            crate::vllm_docker::build_vllm_docker_run_plan(
+                "vllm/vllm-openai:qwen4",
+                "vllm-cuda",
+                &cfg,
+                "qwen4",
+                53002,
+                None,
+                &ctx,
+            )
+            .is_err()
+        );
+
+        // TP=2 with main_gpu=Some(0) must pass --gpus all instead of pinning 1 GPU
+        cfg.devices.clear();
+        cfg.main_gpu = Some(0);
+        cfg.cli_flags
+            .insert("--tensor-parallel-size".into(), CliFlagValue::Value("2".into()));
+        let tp_plan = crate::vllm_docker::build_vllm_docker_run_plan(
+            "vllm/vllm-openai:qwen4",
+            "vllm-cuda",
+            &cfg,
+            "qwen4",
+            53003,
+            None,
+            &ctx,
+        )
+        .unwrap();
+        assert!(tp_plan.docker_args.windows(2).any(|w| w == ["--gpus", "all"]));
+
+        // DinD without safe mount for local dir must error instead of emitting --volumes-from
+        let tmp = std::env::temp_dir().join(format!("bibulm_dind_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut local_cfg = LoadConfig::new(&tmp);
+        local_cfg.engine = Some("vllm".into());
+        let dind_ctx = crate::vllm_docker::DockerExecutionContext {
+            running_in_docker: true,
+            self_container_id: Some("bibulm_self".into()),
+            self_network: None,
+            hf_cache_host_dir: None,
+            self_mounts: Vec::new(),
+            models_host_volume: None,
+        };
+        let err = crate::vllm_docker::build_vllm_docker_run_plan(
+            "vllm/vllm-openai:latest",
+            "vllm-cuda",
+            &local_cfg,
+            "local-qwen4",
+            53004,
+            None,
+            &dind_ctx,
+        )
+        .unwrap_err();
+        assert!(err.contains("Docker-in-Docker"));
+
+        // Host local dir + custom CLI remaps host model_path & legacy --model to positional /models/active
+        local_cfg.custom_cli_args = Some(format!(
+            "vllm serve --model \"{}\" --enforce-eager --port 9000",
+            tmp.display()
+        ));
+        let host_plan = crate::vllm_docker::build_vllm_docker_run_plan(
+            "vllm/vllm-openai:latest",
+            "vllm-cuda",
+            &local_cfg,
+            "local-qwen4",
+            53005,
+            None,
+            &ctx,
+        )
+        .unwrap();
+        assert!(!host_plan.docker_args.iter().any(|a| a == "--volumes-from"));
+        assert_eq!(host_plan.vllm_args.first().map(String::as_str), Some("/models/active"));
+        assert!(!host_plan.vllm_args.iter().any(|a| a == "--model"));
+        assert!(!host_plan.vllm_args.iter().any(|a| a == "9000"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

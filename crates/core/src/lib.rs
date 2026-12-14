@@ -52,7 +52,10 @@ pub use safetensors::{
     HfSafetensorsMetadata, SafetensorsError, is_hf_safetensors_dir, parse_hf_config_json,
     parse_hf_model_dir,
 };
-pub use vllm::{vllm_default_kv_dtype, vllm_recommended_parsers, vllm_supported_kv_dtypes};
+pub use vllm::{
+    is_valid_hf_repo_id, normalize_hf_repo_id, vllm_default_kv_dtype,
+    vllm_default_kv_dtype_for_gpu, vllm_recommended_parsers, vllm_supported_kv_dtypes,
+};
 
 /// Current UTC timestamp formatted as RFC 3339.
 pub fn utc_now_rfc3339() -> String {

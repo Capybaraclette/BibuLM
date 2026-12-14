@@ -539,6 +539,7 @@ pub fn run() {
             // Auto-start OpenAI API server if enabled, then auto-connect Link & Direct servers
             let srv_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
+                bibulm_runtime::cleanup_orphaned_vllm_containers().await;
                 let state = srv_handle.state::<AppState>();
                 let (auto_start, link_cfg) = {
                     let s = state.settings.read().await;

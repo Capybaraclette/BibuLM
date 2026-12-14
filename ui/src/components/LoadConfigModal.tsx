@@ -28,6 +28,7 @@ import type {
   RemotePeer,
   RopeScalingType,
   SplitMode,
+  SystemHardwareProfile,
 } from '../types';
 import {
   api,
@@ -39,6 +40,8 @@ import {
   isBasaltRuntime,
   isVllmModel,
   isVllmRuntime,
+  supportsVllmFp8Kv,
+  supportsVllmNvfp4Kv,
 } from '../api';
 import { Toggle } from './Toggle';
 const LlamaFlagsCatalogPanel = lazy(() =>
@@ -61,6 +64,7 @@ interface LoadConfigModalProps {
   runtimes: InstalledRuntimeRecord[];
   settings: AppSettings;
   cpuLogicalCores: number;
+  hwProfile?: SystemHardwareProfile | null;
   remoteTarget?: {
     peer: RemotePeer;
     inspect: RemoteModelInspectResponse;
@@ -76,6 +80,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
   runtimes,
   settings,
   cpuLogicalCores,
+  hwProfile,
   remoteTarget,
   onCancel,
   onConfirmLoad,
@@ -108,7 +113,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
       }
       return defaults;
     }
-    return defaultLoadConfigForModel(model, settings);
+    return defaultLoadConfigForModel(model, settings, hwProfile);
   });
   const [rememberPreset, setRememberPreset] = useState(true);
   const [forceOverride, setForceOverride] = useState(false);
@@ -138,7 +143,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
     let active = true;
     api.getModelPreset(model.id).then((saved) => {
       if (!active || !saved) return;
-      const defaults = defaultLoadConfigForModel(model, settings);
+      const defaults = defaultLoadConfigForModel(model, settings, hwProfile);
       const merged: LoadConfig = {
         ...defaults,
         ...saved,
@@ -268,7 +273,12 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
     isVllmModelEntry && !effectiveRuntimes.some((r) => isVllmRuntime(r));
   const basaltRuntimeMissing =
     isBasaltModel && !effectiveRuntimes.some((r) => isBasaltRuntime(r));
-  const vllmKvMeta = getVllmKvOptions(model.architecture);
+  const vllmKvMeta = getVllmKvOptions(model.architecture, remoteTarget ? null : hwProfile);
+  const qwen4OptimalKv = !remoteTarget && supportsVllmNvfp4Kv(hwProfile)
+    ? 'nvfp4'
+    : !remoteTarget && (supportsVllmFp8Kv(hwProfile) || !hwProfile)
+      ? 'fp8'
+      : 'auto';
   const getVllmFlagVal = (flag: string): string => {
     const entry = config.cli_flags?.[flag];
     return entry?.kind === 'value' ? entry.value : '';
@@ -503,11 +513,19 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                       type="button"
                       onClick={() => {
                         const nextFlags = { ...(config.cli_flags ?? {}) };
-                        nextFlags['--kv-cache-dtype'] = { kind: 'value', value: 'nvfp4' };
+                        if (qwen4OptimalKv === 'auto') {
+                          delete nextFlags['--kv-cache-dtype'];
+                        } else {
+                          nextFlags['--kv-cache-dtype'] = {
+                            kind: 'value',
+                            value: qwen4OptimalKv,
+                          };
+                        }
                         nextFlags['--attention-config.indexer_kv_dtype'] = {
                           kind: 'value',
                           value: 'fp8',
                         };
+                        nextFlags['--disable-flashinfer-autotune'] = { kind: 'flag', value: true };
                         nextFlags['--gpu-memory-utilization'] = { kind: 'value', value: '0.90' };
                         nextFlags['--enable-prefix-caching'] = { kind: 'flag', value: true };
                         nextFlags['--trust-remote-code'] = { kind: 'flag', value: true };
@@ -532,9 +550,13 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                         });
                       }}
                       className="bibulm-btn-secondary h-6 px-2 text-[10px]"
-                      title="Configure NVFP4 KV cache, QSA Indexer FP8, Qwen4 reasoning/tool parsers, and MTP speculative decoding"
+                      title="Configure GPU-matched KV cache, QSA Indexer FP8, Qwen4 reasoning/tool parsers, and MTP speculative decoding"
                     >
-                      Qwen4 Optimal (NVFP4 + MTP)
+                      {qwen4OptimalKv === 'nvfp4'
+                        ? 'Qwen4 Optimal (NVFP4 + MTP)'
+                        : qwen4OptimalKv === 'fp8'
+                          ? 'Qwen4 Optimal (FP8 KV + MTP)'
+                          : 'Qwen4 Optimal (Auto KV + MTP)'}
                     </button>
                     <button
                       type="button"

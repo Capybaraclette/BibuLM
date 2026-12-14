@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use bibulm_core::{
-    AppSettings, Database, LiveMemoryContext, LoadConfig, canonical_file_within,
-    vllm_default_kv_dtype, vllm_recommended_parsers,
+    AppSettings, CliFlagValue, Database, LiveMemoryContext, LoadConfig, canonical_file_within,
+    vllm_default_kv_dtype_for_gpu, vllm_recommended_parsers,
 };
 use bibulm_hardware::{HardwareMonitor, LiveMemoryBudget, TelemetrySnapshot};
 use bibulm_link::{LinkManager, RemotePeer};
@@ -448,6 +448,7 @@ impl GatewayContext {
         };
 
         // 4. Load saved per-model LoadConfig preset or build smart default
+        let hw_snap = self.hw_snapshot.read().await.clone();
         let mut load_cfg = self
             .db
             .get_model_preset(&local.id)
@@ -470,12 +471,42 @@ impl GatewayContext {
                     c.cache_type_v = None;
                     c.enable_vision = local.supports_vision;
                     c.ctx_size = c.ctx_size.max(16384);
-                    let kv_default = vllm_default_kv_dtype(local.architecture.as_deref());
+                    c.cli_flags.insert(
+                        "--enable-prefix-caching".to_string(),
+                        CliFlagValue::Flag(true),
+                    );
+                    let kv_default = vllm_default_kv_dtype_for_gpu(
+                        local.architecture.as_deref(),
+                        hw_snap.has_nvidia,
+                        hw_snap.nvidia_sm_major,
+                        hw_snap.nvidia_sm_minor,
+                    );
                     if kv_default != "auto" {
                         c.cli_flags.insert(
                             "--kv-cache-dtype".to_string(),
-                            bibulm_core::CliFlagValue::Value(kv_default.to_string()),
+                            CliFlagValue::Value(kv_default.to_string()),
                         );
+                    }
+                    let is_qwen4 = local
+                        .architecture
+                        .as_deref()
+                        .is_some_and(|a| a.to_ascii_lowercase().contains("qwen4"))
+                        || local.display_name.to_ascii_lowercase().contains("qwen4");
+                    if is_qwen4 {
+                        c.cli_flags.insert(
+                            "--attention-config.indexer_kv_dtype".to_string(),
+                            CliFlagValue::Value("fp8".to_string()),
+                        );
+                        c.cli_flags.insert(
+                            "--disable-flashinfer-autotune".to_string(),
+                            CliFlagValue::Flag(true),
+                        );
+                        if !is_link_inbound {
+                            c.cli_flags.insert(
+                                "--trust-remote-code".to_string(),
+                                CliFlagValue::Flag(true),
+                            );
+                        }
                     }
                     let (rp, tp) = vllm_recommended_parsers(
                         local.architecture.as_deref(),
@@ -484,17 +515,17 @@ impl GatewayContext {
                     if let Some(r_parser) = rp {
                         c.cli_flags.insert(
                             "--reasoning-parser".to_string(),
-                            bibulm_core::CliFlagValue::Value(r_parser.to_string()),
+                            CliFlagValue::Value(r_parser.to_string()),
                         );
                     }
                     if let Some(t_parser) = tp {
                         c.cli_flags.insert(
                             "--enable-auto-tool-choice".to_string(),
-                            bibulm_core::CliFlagValue::Flag(true),
+                            CliFlagValue::Flag(true),
                         );
                         c.cli_flags.insert(
                             "--tool-call-parser".to_string(),
-                            bibulm_core::CliFlagValue::Value(t_parser.to_string()),
+                            CliFlagValue::Value(t_parser.to_string()),
                         );
                     }
                 }
@@ -577,6 +608,7 @@ impl GatewayContext {
                 local.id.clone(),
                 local.display_name.clone(),
                 runtime.id,
+                runtime.backend,
                 runtime.tag,
                 &PathBuf::from(&runtime.server_exe),
                 load_cfg,
@@ -602,16 +634,25 @@ impl GatewayContext {
         let cfg_snap_pre = self.settings.read().await.clone();
         let local = if let Some(found) = self.find_local_model(model_id).await {
             found
-        } else if let Some(repo) = bibulm_runtime::hf_repo_from_path(&load_cfg.model_path)
+        } else if let Some(raw_repo) = bibulm_runtime::hf_repo_from_path(&load_cfg.model_path)
             .or_else(|| model_id.strip_prefix("hf://").map(str::to_string))
             .or_else(|| {
                 (load_cfg.engine.as_deref() == Some("vllm") && model_id.contains('/'))
                     .then(|| model_id.to_string())
             })
         {
-            inspect_hf_repo_for_vllm(&repo, cfg_snap_pre.hf_token.as_deref())
+            let Some(clean_repo) = bibulm_core::normalize_hf_repo_id(&raw_repo) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Invalid HuggingFace repository id.".to_string(),
+                ));
+            };
+            inspect_hf_repo_for_vllm(&clean_repo, cfg_snap_pre.hf_token.as_deref())
                 .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("HF inspect failed: {e}")))?
+                .map_err(|e| {
+                    let msg: String = e.to_string().chars().take(240).collect();
+                    (StatusCode::BAD_GATEWAY, format!("HF inspect failed: {msg}"))
+                })?
         } else {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -688,9 +729,10 @@ impl GatewayContext {
             load_cfg.extra_args.clear();
             load_cfg.custom_cli_args = None;
         }
+        load_cfg.devices.retain(|d| is_safe_remote_device_spec(d));
         let mut stripped_flags = Vec::new();
-        load_cfg.cli_flags.retain(|flag, _| {
-            if is_safe_remote_cli_flag(flag) {
+        load_cfg.cli_flags.retain(|flag, val| {
+            if is_safe_remote_cli_flag(flag) && is_safe_remote_cli_flag_value(flag, val) {
                 true
             } else {
                 stripped_flags.push(flag.clone());
@@ -789,6 +831,7 @@ impl GatewayContext {
                 local.id.clone(),
                 local.display_name.clone(),
                 runtime.id,
+                runtime.backend,
                 runtime.tag,
                 &PathBuf::from(&runtime.server_exe),
                 load_cfg,
@@ -898,7 +941,6 @@ fn is_safe_remote_cli_flag(flag: &str) -> bool {
             | "--enable-chunked-prefill"
             | "--no-enable-chunked-prefill"
             | "--enforce-eager"
-            | "--trust-remote-code"
             | "--cpu-offload-gb"
             | "--swap-space"
             | "--kv-offloading-backend"
@@ -907,6 +949,7 @@ fn is_safe_remote_cli_flag(flag: &str) -> bool {
             | "--tool-call-parser"
             | "--reasoning-parser"
             | "--speculative-config"
+            | "--engram-config"
             | "--attention-config.indexer_kv_dtype"
             | "--attention-backend"
             | "--compilation-config"
@@ -920,4 +963,73 @@ fn is_safe_remote_cli_flag(flag: &str) -> bool {
             | "--max-lora-rank"
             | "--generation-config"
     )
+}
+
+fn is_safe_remote_device_spec(dev: &str) -> bool {
+    let t = dev.trim();
+    !t.is_empty()
+        && t.len() <= 64
+        && !t.starts_with('-')
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn is_safe_remote_scalar(val: &str) -> bool {
+    let t = val.trim();
+    !t.is_empty() && !t.starts_with('-') && !t.chars().any(char::is_control)
+}
+
+fn is_safe_remote_cli_flag_value(flag: &str, val: &CliFlagValue) -> bool {
+    let f = flag.trim();
+    match val {
+        CliFlagValue::Flag(_) => true,
+        CliFlagValue::Value(v) => {
+            if !is_safe_remote_scalar(v) {
+                return false;
+            }
+            if matches!(
+                f,
+                "--speculative-config" | "--engram-config" | "--compilation-config"
+            ) {
+                return serde_json::from_str::<serde_json::Value>(v.trim())
+                    .is_ok_and(|j| j.is_object());
+            }
+            true
+        }
+        CliFlagValue::MultiArg(xs) | CliFlagValue::Repeatable(xs) => {
+            !xs.is_empty() && xs.iter().all(|s| is_safe_remote_scalar(s))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_cli_flag_validation_blocks_trust_remote_code_and_multiarg_injection() {
+        assert!(!is_safe_remote_cli_flag("--trust-remote-code"));
+        assert!(is_safe_remote_cli_flag("--engram-config"));
+        assert!(is_safe_remote_cli_flag("--dtype"));
+
+        assert!(!is_safe_remote_cli_flag_value(
+            "--dtype",
+            &CliFlagValue::MultiArg(vec!["auto".into(), "--ssl-keyfile".into(), "/etc/shadow".into()])
+        ));
+        assert!(!is_safe_remote_cli_flag_value(
+            "--dtype",
+            &CliFlagValue::Value("--api-key=secret".into())
+        ));
+        assert!(is_safe_remote_cli_flag_value(
+            "--engram-config",
+            &CliFlagValue::Value(r#"{"disk_offload": true}"#.into())
+        ));
+        assert!(!is_safe_remote_cli_flag_value(
+            "--engram-config",
+            &CliFlagValue::Value("--malicious".into())
+        ));
+        assert!(is_safe_remote_device_spec("0"));
+        assert!(is_safe_remote_device_spec("GPU-abc_123"));
+        assert!(!is_safe_remote_device_spec("0,privileged"));
+    }
 }

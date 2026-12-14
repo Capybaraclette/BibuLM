@@ -13,6 +13,8 @@ const HF_WEB_BASE: &str = "https://huggingface.co";
 
 #[derive(Debug, Error)]
 pub enum HfError {
+    #[error("Invalid HuggingFace repository ID: {0}")]
+    InvalidRepoId(String),
     #[error("HTTP error contacting HuggingFace: {0}")]
     Http(#[from] reqwest::Error),
     #[error("HuggingFace API status {status}: {body}")]
@@ -374,16 +376,14 @@ pub async fn get_hf_model_detail(
 }
 
 /// Inspects an arbitrary HuggingFace repository ID (`org/model`) for direct execution with vLLM,
-/// fetching `config.json`, optional `tokenizer_config.json`, and safetensors shard sizes from HF Hub.
+/// fetching `config.json`, optional `chat_template.jinja` / `tokenizer_config.json`, and safetensors shard sizes from HF Hub.
 pub async fn inspect_hf_repo_for_vllm(
     repo_id: &str,
     hf_token: Option<&str>,
 ) -> Result<LocalModelEntry, HfError> {
-    let clean_repo = repo_id
-        .trim()
-        .strip_prefix("hf://")
-        .unwrap_or_else(|| repo_id.trim())
-        .trim_matches('/');
+    let clean_repo = bibulm_core::normalize_hf_repo_id(repo_id)
+        .ok_or_else(|| HfError::InvalidRepoId(repo_id.to_string()))?;
+    let clean_repo = clean_repo.as_str();
     let client = build_client()?;
     let auth = hf_token.map(str::trim).filter(|s| !s.is_empty());
 
@@ -411,23 +411,51 @@ pub async fn inspect_hf_repo_for_vllm(
         _ => Vec::new(),
     };
 
-    let tok_url = format!("{HF_WEB_BASE}/{clean_repo}/resolve/main/tokenizer_config.json");
-    let mut tok_req = client.get(&tok_url);
-    if let Some(t) = auth {
-        tok_req = tok_req.bearer_auth(t);
-    }
-    let chat_template = match tok_req.send().await {
-        Ok(r) if r.status().is_success() => r
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|v| {
-                v.get("chat_template")
-                    .and_then(|ct| ct.as_str())
-                    .map(|s| s.chars().take(65536).collect::<String>())
-            }),
-        _ => None,
+    let has_jinja = tree_entries.iter().any(|e| {
+        e.entry_type == "file" && e.path.eq_ignore_ascii_case("chat_template.jinja")
+    });
+    let mut chat_template = if has_jinja {
+        let jinja_url = format!("{HF_WEB_BASE}/{clean_repo}/resolve/main/chat_template.jinja");
+        let mut jinja_req = client.get(&jinja_url);
+        if let Some(t) = auth {
+            jinja_req = jinja_req.bearer_auth(t);
+        }
+        match jinja_req.send().await {
+            Ok(r) if r.status().is_success() => r
+                .text()
+                .await
+                .ok()
+                .map(|s| s.chars().take(65536).collect::<String>())
+                .filter(|s| !s.trim().is_empty()),
+            _ => None,
+        }
+    } else {
+        None
     };
+
+    if chat_template.is_none() {
+        let tok_url = format!("{HF_WEB_BASE}/{clean_repo}/resolve/main/tokenizer_config.json");
+        let mut tok_req = client.get(&tok_url);
+        if let Some(t) = auth {
+            tok_req = tok_req.bearer_auth(t);
+        }
+        chat_template = match tok_req.send().await {
+            Ok(r) if r.status().is_success() => {
+                r.json::<serde_json::Value>().await.ok().and_then(|v| {
+                    if let Some(s) = v.get("chat_template").and_then(|ct| ct.as_str()) {
+                        return Some(s.chars().take(65536).collect::<String>());
+                    }
+                    v.get("chat_template")
+                        .and_then(|ct| ct.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|item| item.get("template"))
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.chars().take(65536).collect::<String>())
+                })
+            }
+            _ => None,
+        };
+    }
 
     let safetensor_entries: Vec<&RawHfTreeEntry> = tree_entries
         .iter()
@@ -974,5 +1002,13 @@ mod tests {
         assert_eq!(quants[0].quantization, "NVFP4");
         assert_eq!(quants[1].format, "basalt");
         assert_eq!(quants[1].quantization, "MXFP8");
+    }
+
+    #[tokio::test]
+    async fn inspect_hf_repo_rejects_malicious_repo_ids_before_http() {
+        let res = inspect_hf_repo_for_vllm("../../api/whoami-v2#", None).await;
+        assert!(matches!(res, Err(HfError::InvalidRepoId(_))));
+        let res2 = inspect_hf_repo_for_vllm("hf://-evil/repo", None).await;
+        assert!(matches!(res2, Err(HfError::InvalidRepoId(_))));
     }
 }

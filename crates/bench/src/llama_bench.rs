@@ -752,6 +752,19 @@ pub async fn run_basalt_bench(
     parse_basalt_bench_json(&stdout, kv_fallback)
 }
 
+/// Execution context for running `vllm bench serve` inside a vLLM Docker container.
+#[derive(Debug, Clone)]
+pub struct VllmBenchContext<'a> {
+    pub image: &'a str,
+    pub upstream_host: &'a str,
+    pub port: u16,
+    pub served_model_name: &'a str,
+    pub tokenizer_path_or_id: Option<&'a str>,
+    pub local_model_dir: Option<&'a Path>,
+    pub trust_remote_code: bool,
+    pub hf_token: Option<&'a str>,
+}
+
 /// Builds `vllm bench serve` CLI arguments for a single `(prompt_len, output_len)` matrix point.
 pub fn build_vllm_bench_args(
     base_url: &str,
@@ -759,6 +772,8 @@ pub fn build_vllm_bench_args(
     prompt_len: u32,
     output_len: u32,
     req: &LlamaBenchRequest,
+    tokenizer: Option<&str>,
+    trust_remote_code: bool,
 ) -> Vec<String> {
     let num_prompts = req.vllm_num_prompts.unwrap_or(10).max(1);
     let request_rate = req
@@ -789,10 +804,18 @@ pub fn build_vllm_bench_args(
         request_rate.to_string(),
         "--save-result".to_string(),
         "--result-dir".to_string(),
-        "/bench_out".to_string(),
+        "/tmp".to_string(),
         "--result-filename".to_string(),
-        "result.json".to_string(),
+        "bibulm_bench_result.json".to_string(),
     ];
+
+    if let Some(tok) = tokenizer.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--tokenizer".to_string());
+        args.push(tok.to_string());
+    }
+    if trust_remote_code {
+        args.push("--trust-remote-code".to_string());
+    }
 
     if let Some(mc) = req.vllm_max_concurrency.filter(|&c| c > 0) {
         args.push("--max-concurrency".to_string());
@@ -897,13 +920,10 @@ pub fn parse_vllm_bench_json(
 
 /// Runs `vllm bench serve` inside the configured vLLM Docker image against a running vLLM server.
 pub async fn run_vllm_bench(
-    image: &str,
-    upstream_host: &str,
-    port: u16,
-    served_model_name: &str,
+    ctx: &VllmBenchContext<'_>,
     req: &LlamaBenchRequest,
 ) -> Result<Vec<LlamaBenchRow>, BenchError> {
-    let clean_image = image.trim();
+    let clean_image = ctx.image.trim();
     if !bibulm_runtime::is_valid_docker_image_ref(clean_image) {
         return Err(BenchError::Process(format!(
             "Invalid vLLM Docker image: {clean_image}"
@@ -932,25 +952,24 @@ pub async fn run_vllm_bench(
     }
     let _cleanup = TempCleanup(tmp_dir.clone());
 
-    let docker_ctx = bibulm_runtime::detect_docker_execution_context();
-    let host_mount = bibulm_runtime::strip_windows_verbatim_prefix(&tmp_dir);
+    let docker_ctx = bibulm_runtime::detect_docker_execution_context().await;
 
     let (net_args, base_url): (Vec<String>, String) = if docker_ctx.running_in_docker {
         if let Some(ref net) = docker_ctx.self_network {
             (
                 vec!["--network".to_string(), net.clone()],
-                format!("http://{upstream_host}:{port}"),
+                format!("http://{}:{}", ctx.upstream_host, ctx.port),
             )
         } else {
             (
                 vec!["--network".to_string(), "host".to_string()],
-                format!("http://127.0.0.1:{port}"),
+                format!("http://127.0.0.1:{}", ctx.port),
             )
         }
     } else if cfg!(target_os = "linux") {
         (
             vec!["--network".to_string(), "host".to_string()],
-            format!("http://127.0.0.1:{port}"),
+            format!("http://127.0.0.1:{}", ctx.port),
         )
     } else {
         (
@@ -958,23 +977,79 @@ pub async fn run_vllm_bench(
                 "--add-host".to_string(),
                 "host.docker.internal:host-gateway".to_string(),
             ],
-            format!("http://host.docker.internal:{port}"),
+            format!("http://host.docker.internal:{}", ctx.port),
         )
     };
+
+    let mut volume_args = Vec::new();
+    if docker_ctx.running_in_docker {
+        let cache_vol = std::env::var("BIBULM_VLLM_HF_CACHE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "bibulm_vllm_hf_cache".to_string());
+        volume_args.push("-v".to_string());
+        volume_args.push(format!("{cache_vol}:/root/.cache/huggingface"));
+    } else if let Some(ref cache_dir) = docker_ctx.hf_cache_host_dir {
+        let _ = std::fs::create_dir_all(cache_dir);
+        let host_cache = bibulm_runtime::strip_windows_verbatim_prefix(cache_dir);
+        volume_args.push("-v".to_string());
+        volume_args.push(format!("{host_cache}:/root/.cache/huggingface"));
+    }
+
+    let mut resolved_tokenizer = ctx.tokenizer_path_or_id.map(str::to_string);
+    if let Some(local_dir) = ctx.local_model_dir
+        && local_dir.is_dir()
+    {
+        if docker_ctx.running_in_docker {
+            if let Some((src, dst)) =
+                bibulm_runtime::resolve_dind_mount_source(&docker_ctx, local_dir)
+            {
+                volume_args.push("-v".to_string());
+                volume_args.push(format!("{src}:{dst}:ro"));
+                resolved_tokenizer = Some(local_dir.to_string_lossy().into_owned());
+            }
+        } else {
+            let host_dir = bibulm_runtime::strip_windows_verbatim_prefix(local_dir);
+            volume_args.push("-v".to_string());
+            volume_args.push(format!("{host_dir}:/models/active:ro"));
+            resolved_tokenizer = Some("/models/active".to_string());
+        }
+    }
 
     let mut all_rows = Vec::new();
     for &p_len in &prompt_list {
         for &g_len in &gen_list {
             let result_file = tmp_dir.join("result.json");
             let _ = std::fs::remove_file(&result_file);
+            let cname = format!(
+                "bibulm-vllm-bench-{}",
+                &uuid::Uuid::new_v4().to_string()[..8]
+            );
 
-            let bench_args =
-                build_vllm_bench_args(&base_url, served_model_name, p_len, g_len, req);
-            let mut docker_args = vec!["run".to_string(), "--rm".to_string()];
+            let bench_args = build_vllm_bench_args(
+                &base_url,
+                ctx.served_model_name,
+                p_len,
+                g_len,
+                req,
+                resolved_tokenizer.as_deref(),
+                ctx.trust_remote_code,
+            );
+            let mut docker_args = vec![
+                "run".to_string(),
+                "--name".to_string(),
+                cname.clone(),
+                "--label".to_string(),
+                "bibulm.managed=true".to_string(),
+            ];
             docker_args.extend(net_args.iter().cloned());
+            docker_args.extend(volume_args.iter().cloned());
+            if ctx.hf_token.map(str::trim).is_some_and(|t| !t.is_empty()) {
+                docker_args.push("-e".to_string());
+                docker_args.push("HF_TOKEN".to_string());
+            }
             docker_args.extend([
-                "-v".to_string(),
-                format!("{host_mount}:/bench_out"),
                 "--entrypoint".to_string(),
                 "vllm".to_string(),
                 clean_image.to_string(),
@@ -986,20 +1061,34 @@ pub async fn run_vllm_bench(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            if let Some(tok) = ctx.hf_token.map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.env("HF_TOKEN", tok);
+            }
             #[cfg(target_os = "windows")]
             {
                 const CREATE_NO_WINDOW: u32 = 0x08000000;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
 
-            let output = tokio::time::timeout(Duration::from_secs(900), cmd.output())
-                .await
-                .map_err(|_| {
-                    BenchError::Process("vllm bench serve timed out after 15 minutes".to_string())
-                })?
-                .map_err(|e| BenchError::Process(format!("Failed to spawn docker vllm bench: {e}")))?;
+            let run_res = tokio::time::timeout(Duration::from_secs(900), cmd.output()).await;
+            let output = match run_res {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => {
+                    bibulm_runtime::force_remove_docker_container(&cname).await;
+                    return Err(BenchError::Process(format!(
+                        "Failed to spawn docker vllm bench: {e}"
+                    )));
+                }
+                Err(_) => {
+                    bibulm_runtime::force_remove_docker_container(&cname).await;
+                    return Err(BenchError::Process(
+                        "vllm bench serve timed out after 15 minutes".to_string(),
+                    ));
+                }
+            };
 
             if !output.status.success() {
+                bibulm_runtime::force_remove_docker_container(&cname).await;
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let combined = if stderr.trim().is_empty() {
@@ -1014,6 +1103,46 @@ pub async fn run_vllm_bench(
                     output.status.code(),
                     tail.trim()
                 )));
+            }
+
+            // Copy result JSON out of the container via Docker API so it works identically in DinD and host modes.
+            let mut cp_cmd = Command::new("docker");
+            cp_cmd
+                .args([
+                    "cp",
+                    &format!("{cname}:/tmp/bibulm_bench_result.json"),
+                    &result_file.to_string_lossy(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(target_os = "windows")]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                cp_cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let cp_out = tokio::time::timeout(Duration::from_secs(15), cp_cmd.output()).await;
+            bibulm_runtime::force_remove_docker_container(&cname).await;
+
+            match cp_out {
+                Ok(Ok(o)) if o.status.success() => {}
+                Ok(Ok(o)) => {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    return Err(BenchError::Process(format!(
+                        "vllm bench serve completed but copying result failed: {}",
+                        err.trim()
+                    )));
+                }
+                Ok(Err(e)) => {
+                    return Err(BenchError::Process(format!(
+                        "Failed to run docker cp for bench result: {e}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(BenchError::Process(
+                        "Timed out copying bench result from container".to_string(),
+                    ));
+                }
             }
 
             let json_raw = std::fs::read_to_string(&result_file).map_err(|e| {
@@ -1267,10 +1396,14 @@ ggml_cuda_init: found 1 CUDA devices
             512,
             128,
             &req,
+            Some("Qwen/Qwen4-35B-A3B-FP8"),
+            true,
         );
         assert_eq!(&args[0..2], ["bench", "serve"]);
         assert!(args.windows(2).any(|w| w == ["--base-url", "http://host.docker.internal:53000"]));
         assert!(args.windows(2).any(|w| w == ["--model", "qwen4"]));
+        assert!(args.windows(2).any(|w| w == ["--tokenizer", "Qwen/Qwen4-35B-A3B-FP8"]));
+        assert!(args.iter().any(|a| a == "--trust-remote-code"));
         assert!(args.windows(2).any(|w| w == ["--num-prompts", "20"]));
         assert!(args.windows(2).any(|w| w == ["--max-concurrency", "4"]));
         assert!(args.iter().any(|a| a == "--ignore-eos"));

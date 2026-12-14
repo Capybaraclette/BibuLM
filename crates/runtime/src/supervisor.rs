@@ -202,10 +202,12 @@ impl ModelSupervisor {
         is_jit: bool,
         evict_existing_before_load: bool,
     ) -> Result<LoadedModelInfo, SupervisorError> {
+        let runtime_backend = runtime_id.clone();
         self.load_model_with_token(
             model_id,
             display_name,
             runtime_id,
+            runtime_backend,
             runtime_tag,
             server_exe,
             config,
@@ -217,13 +219,14 @@ impl ModelSupervisor {
         .await
     }
 
-    /// Variant of [`ModelSupervisor::load_model`] accepting an optional `HF_TOKEN` for gated vLLM models.
+    /// Variant of [`ModelSupervisor::load_model`] accepting explicit `runtime_backend` and optional `HF_TOKEN` for gated vLLM models.
     #[allow(clippy::too_many_arguments)]
     pub async fn load_model_with_token(
         &self,
         model_id: String,
         display_name: String,
         runtime_id: String,
+        runtime_backend: String,
         runtime_tag: String,
         server_exe: &Path,
         config: LoadConfig,
@@ -245,8 +248,8 @@ impl ModelSupervisor {
             }
         }
 
-        let is_vllm = is_vllm_runtime(&runtime_id, server_exe);
-        let is_basalt = !is_vllm && is_basalt_runtime(&runtime_id, server_exe);
+        let is_vllm = is_vllm_runtime(&runtime_backend, server_exe);
+        let is_basalt = !is_vllm && is_basalt_runtime(&runtime_backend, server_exe);
 
         if !is_vllm && !server_exe.is_file() {
             return Err(SupervisorError::RuntimeNotFound(
@@ -277,62 +280,74 @@ impl ModelSupervisor {
             "llama.cpp".to_string()
         };
 
-        let (mut cmd, upstream_host, container_name, stored_cli_args, timeout_secs) = if is_vllm {
-            let image = vllm_image_from_server_exe(server_exe).ok_or_else(|| {
-                SupervisorError::RuntimeNotFound(server_exe.to_string_lossy().into_owned())
-            })?;
-            let docker_ctx = detect_docker_execution_context();
-            let plan = build_vllm_docker_run_plan(
-                &image,
-                &runtime_id,
-                &config,
-                &model_id,
-                port,
-                hf_token.as_deref(),
-                &docker_ctx,
-            )
-            .map_err(SupervisorError::InvalidConfig)?;
+        let (mut cmd, upstream_host, container_name, stored_cli_args, timeout_secs, mut resolved_alias) =
+            if is_vllm {
+                let image = vllm_image_from_server_exe(server_exe).ok_or_else(|| {
+                    SupervisorError::RuntimeNotFound(server_exe.to_string_lossy().into_owned())
+                })?;
+                let docker_ctx = detect_docker_execution_context().await;
+                let plan = build_vllm_docker_run_plan(
+                    &image,
+                    &runtime_backend,
+                    &config,
+                    &model_id,
+                    port,
+                    hf_token.as_deref(),
+                    &docker_ctx,
+                )
+                .map_err(SupervisorError::InvalidConfig)?;
 
-            let mut c = Command::new("docker");
-            c.args(&plan.docker_args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            #[cfg(target_os = "windows")]
-            {
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
-                c.creation_flags(CREATE_NO_WINDOW);
-            }
-            let wait_secs = if is_hf_repo_path(&config.model_path) {
-                1800
+                let mut c = Command::new("docker");
+                c.args(&plan.docker_args)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                for (k, v) in &plan.env_vars {
+                    c.env(k, v);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x08000000;
+                    c.creation_flags(CREATE_NO_WINDOW);
+                }
+                let wait_secs = if is_hf_repo_path(&config.model_path) {
+                    1800
+                } else {
+                    600
+                };
+                (
+                    c,
+                    plan.upstream_host,
+                    Some(plan.container_name),
+                    plan.redacted_docker_args,
+                    wait_secs,
+                    Some(plan.served_model_name),
+                )
             } else {
-                600
+                let args = if is_basalt {
+                    validate_basalt_launch_args(&config)?;
+                    build_basalt_serve_args(&config, "127.0.0.1", port)
+                } else {
+                    build_llama_server_args(&config, "127.0.0.1", port)
+                };
+                let mut c = Command::new(server_exe);
+                c.args(&args)
+                    .env("LLAMA_LOG_VERBOSITY", "4")
+                    .env("LLAMA_LOG_COLORS", "0")
+                    .env("NO_COLOR", "1")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                configure_runtime_command(&mut c, server_exe);
+                (
+                    c,
+                    "127.0.0.1".to_string(),
+                    None,
+                    args,
+                    180,
+                    config.model_alias.clone(),
+                )
             };
-            (
-                c,
-                plan.upstream_host,
-                Some(plan.container_name),
-                plan.redacted_docker_args,
-                wait_secs,
-            )
-        } else {
-            let args = if is_basalt {
-                validate_basalt_launch_args(&config)?;
-                build_basalt_serve_args(&config, "127.0.0.1", port)
-            } else {
-                build_llama_server_args(&config, "127.0.0.1", port)
-            };
-            let mut c = Command::new(server_exe);
-            c.args(&args)
-                .env("LLAMA_LOG_VERBOSITY", "4")
-                .env("LLAMA_LOG_COLORS", "0")
-                .env("NO_COLOR", "1")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            configure_runtime_command(&mut c, server_exe);
-            (c, "127.0.0.1".to_string(), None, args, 180)
-        };
 
         self.push_log(
             "INFO",
@@ -485,12 +500,30 @@ impl ModelSupervisor {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
+        if is_vllm
+            && let Ok(resp) = client
+                .get(format!("http://{upstream_host}:{port}/v1/models"))
+                .send()
+                .await
+            && resp.status().is_success()
+            && let Ok(json) = resp.json::<serde_json::Value>().await
+            && let Some(served_id) = json
+                .get("data")
+                .and_then(|d| d.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            resolved_alias = Some(served_id.to_string());
+        }
+
         let now = OffsetDateTime::now_utc();
-        let alias = config.model_alias.clone();
         let inst = ManagedInstance {
             model_id: model_id.clone(),
             display_name: display_name.clone(),
-            alias,
+            alias: resolved_alias,
             engine,
             runtime_id,
             runtime_tag,

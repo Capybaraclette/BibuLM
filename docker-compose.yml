@@ -18,13 +18,17 @@ services:
     volumes:
       - bibulm_data:/data
       # --- vLLM sibling Docker container orchestration ---
-      # Mount Docker socket so bibulm-server can dynamically launch & stop `vllm/vllm-openai` containers:
+      # Mount Docker socket so bibulm-server can dynamically launch & stop `vllm/vllm-openai` containers
+      # (Note: `/data` and `/var/run/docker.sock` are NEVER mounted into vLLM containers; mount a dedicated
+      # models directory or volume below if serving local Safetensors checkpoints):
       # - /var/run/docker.sock:/var/run/docker.sock
       # - vllm_hf_cache:/root/.cache/huggingface
+      # - ./models:/models:ro
     environment:
       BIBULM_DEVICE_NAME: ${BIBULM_DEVICE_NAME:-bibulm-docker}
       BIBULM_ACCESS_POLICY: ${BIBULM_ACCESS_POLICY:-self_only}
       BIBULM_VLLM_HF_CACHE: ${BIBULM_VLLM_HF_CACHE:-vllm_hf_cache}
+      # BIBULM_VLLM_MODELS_VOLUME: /absolute/host/path/to/models
     # --- NVIDIA GPU (requires nvidia-container-toolkit on the host) ---
     # deploy:
     #   resources:

@@ -250,6 +250,16 @@ export const VLLM_FLAGS_CATALOG: VllmFlagSpec[] = [
     description: 'Backend used for CPU KV cache offloading (native or lmcache).',
   },
   {
+    flag: '--engram-config',
+    label: 'Engram / N-gram Offload JSON',
+    category: 'memory_kv',
+    control: 'string',
+    aliases: ['--engram-config'],
+    placeholder: '{"cpu_offload":true}',
+    description:
+      'Controls Qwen4 N-gram/PLE conditional memory placement (e.g. {"cpu_offload":true} or {"disk_offload":true} when RAM is limited).',
+  },
+  {
     flag: '--enable-prefix-caching',
     negFlag: '--no-enable-prefix-caching',
     label: 'Automatic Prefix Caching',
@@ -439,6 +449,14 @@ export const VLLM_FLAGS_CATALOG: VllmFlagSpec[] = [
     control: 'bool',
     aliases: ['--disable-custom-all-reduce'],
     description: 'Fallback to NCCL instead of custom P2P all-reduce kernels (helpful on consumer multi-GPU setups without P2P).',
+  },
+  {
+    flag: '--disable-flashinfer-autotune',
+    label: 'Disable FlashInfer Autotune',
+    category: 'attention_perf',
+    control: 'bool',
+    aliases: ['--disable-flashinfer-autotune'],
+    description: 'Skip FlashInfer startup kernel autotuning (recommended in Qwen4 recipes for faster, deterministic startup).',
   },
   {
     flag: '--enable-sleep-mode',

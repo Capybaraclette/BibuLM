@@ -13,7 +13,8 @@ pub mod vllm_docker;
 pub use cli_builder::{
     build_basalt_serve_args, build_editable_basalt_args, build_editable_llama_args,
     build_editable_vllm_args, build_llama_server_args, build_vllm_custom_args,
-    build_vllm_serve_args, format_cli_args, format_cli_preview, split_extra_args,
+    build_vllm_serve_args, build_vllm_serve_args_with_remap, format_cli_args,
+    format_cli_preview, resolve_vllm_served_model_name, split_extra_args,
 };
 pub use github::{
     BASALT_GITHUB_RELEASES_URL, GitHubError, HardwareMatchContext, LlamaRelease, ReleaseAssetInfo,
@@ -39,10 +40,11 @@ pub use telemetry::{
     fetch_runtime_server_metrics, parse_prometheus_metrics,
 };
 pub use vllm_docker::{
-    DockerExecutionContext, DockerLaunchPlan, VLLM_DOCKER_PREFIX, VLLM_GITHUB_RELEASES_URL,
-    VllmPrerequisites, build_vllm_docker_run_plan, check_vllm_prerequisites,
-    detect_docker_execution_context, fetch_vllm_releases, force_remove_docker_container,
-    hf_repo_from_path, install_vllm_variant, is_hf_repo_path, is_valid_docker_image_ref,
-    is_vllm_backend, is_vllm_executable, is_vllm_runtime, register_custom_vllm_image,
+    DockerExecutionContext, DockerLaunchPlan, DockerMountInfo, VLLM_DOCKER_PREFIX,
+    VLLM_GITHUB_RELEASES_URL, VllmPrerequisites, build_vllm_docker_run_plan,
+    check_vllm_prerequisites, cleanup_orphaned_vllm_containers, detect_docker_execution_context,
+    fetch_vllm_releases, force_remove_docker_container, hf_repo_from_path, install_vllm_variant,
+    is_hf_repo_path, is_official_vllm_docker_image, is_valid_docker_image_ref, is_vllm_backend,
+    is_vllm_executable, is_vllm_runtime, register_custom_vllm_image, resolve_dind_mount_source,
     strip_windows_verbatim_prefix, vllm_image_from_server_exe,
 };

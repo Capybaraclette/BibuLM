@@ -1,8 +1,8 @@
 use crate::state::AppState;
 use bibulm_bench::{
     LlamaBenchRequest, LlamaBenchRow, PlaygroundTurnRequest, PlaygroundTurnResult,
-    QuickTestRequest, QuickTestResult, run_basalt_bench, run_llama_bench, run_playground_turn,
-    run_quick_speed_test_against_url, run_vllm_bench,
+    QuickTestRequest, QuickTestResult, VllmBenchContext, run_basalt_bench, run_llama_bench,
+    run_playground_turn, run_quick_speed_test_against_url, run_vllm_bench,
 };
 use bibulm_core::{BenchmarkRunRecord, LoadConfig, MemoryPlacementReport};
 use bibulm_runtime::{
@@ -230,15 +230,35 @@ pub async fn run_llama_bench_matrix(
             .or_else(|| loaded.load_config.model_alias.clone())
             .or_else(|| hf_repo_from_path(&loaded.load_config.model_path))
             .unwrap_or_else(|| loaded.display_name.clone());
-        run_vllm_bench(
-            &image,
-            &loaded.upstream_host,
-            loaded.port,
-            &served_model_name,
-            &request,
-        )
-        .await
-        .map_err(|e| e.to_string())?
+        let hf_token = state.settings.read().await.hf_token.clone();
+        let trust_remote_code = matches!(
+            loaded.load_config.cli_flags.get("--trust-remote-code"),
+            Some(bibulm_core::CliFlagValue::Flag(true))
+        ) || loaded
+            .load_config
+            .extra_args
+            .iter()
+            .any(|a| a.contains("--trust-remote-code"))
+            || loaded.display_name.to_ascii_lowercase().contains("qwen4");
+        let local_model_dir = loaded
+            .load_config
+            .model_path
+            .is_dir()
+            .then_some(loaded.load_config.model_path.as_path());
+        let hf_repo = hf_repo_from_path(&loaded.load_config.model_path);
+        let bench_ctx = VllmBenchContext {
+            image: &image,
+            upstream_host: &loaded.upstream_host,
+            port: loaded.port,
+            served_model_name: &served_model_name,
+            tokenizer_path_or_id: hf_repo.as_deref(),
+            local_model_dir,
+            trust_remote_code,
+            hf_token: hf_token.as_deref(),
+        };
+        run_vllm_bench(&bench_ctx, &request)
+            .await
+            .map_err(|e| e.to_string())?
     } else if is_basalt {
         run_basalt_bench(&bench_exe, &request)
             .await

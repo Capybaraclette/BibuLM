@@ -1081,6 +1081,7 @@ export const App: React.FC = () => {
             runtimes={runtimes}
             settings={settings}
             cpuLogicalCores={hwProfile?.cpu.logical_cores ?? 8}
+            hwProfile={hwProfile}
             onCancel={() => setConfiguringModel(null)}
             onConfirmLoad={(cfg, remember, forceOverride) =>
               handleExecuteLoad(configuringModel, cfg, remember, forceOverride)

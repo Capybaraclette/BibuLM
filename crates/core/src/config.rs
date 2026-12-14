@@ -211,7 +211,8 @@ pub fn canonical_file_within<'a>(
     (canon.is_file() && ext_ok && in_root).then_some(canon)
 }
 
-/// Canonical form of `path` when it is an existing file or directory inside one of `roots`.
+/// Canonical form of `path` when it is an existing file or directory strictly inside one of `roots`.
+/// Rejects `path == root` so a managed root folder itself can never be treated as a deletable child.
 pub fn canonical_path_within<'a>(
     path: &Path,
     roots: impl IntoIterator<Item = &'a PathBuf>,
@@ -219,7 +220,7 @@ pub fn canonical_path_within<'a>(
     let canon = std::fs::canonicalize(path).ok()?;
     let in_root = roots
         .into_iter()
-        .any(|root| std::fs::canonicalize(root).is_ok_and(|r| canon.starts_with(r)));
+        .any(|root| std::fs::canonicalize(root).is_ok_and(|r| canon != r && canon.starts_with(&r)));
     ((canon.is_file() || canon.is_dir()) && in_root).then_some(canon)
 }
 
@@ -487,6 +488,11 @@ mod tests {
         assert!(canonical_file_within(&root.join("m.gguf"), &roots, &[]).is_some());
         assert!(canonical_file_within(&root.join("../outside.gguf"), &roots, &["gguf"]).is_none());
         assert!(canonical_file_within(&root, &roots, &[]).is_none());
+
+        let child_dir = root.join("qwen4");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        assert!(canonical_path_within(&root, &roots).is_none());
+        assert!(canonical_path_within(&child_dir, &roots).is_some());
 
         std::fs::remove_dir_all(&base).unwrap();
     }

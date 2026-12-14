@@ -344,6 +344,7 @@ pub async fn load_model_cmd(
             model_id,
             display_name,
             runtime.id,
+            runtime.backend,
             runtime.tag,
             &PathBuf::from(&runtime.server_exe),
             config,
