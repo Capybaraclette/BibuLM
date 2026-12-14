@@ -815,7 +815,7 @@ fn run_rotating_log_writer(
     let mut writer: Option<BufWriter<std::fs::File>> = None;
 
     while let Some(entry) = rx.blocking_recv() {
-        let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let date = time::OffsetDateTime::now_utc().date().to_string();
         if date != current_date || writer.is_none() {
             if let Some(ref mut w) = writer {
                 let _ = w.flush();
@@ -853,7 +853,10 @@ fn prune_old_log_files(logs_dir: &std::path::Path, retention_days: u32) {
     if retention_days == 0 || !logs_dir.is_dir() {
         return;
     }
-    let cutoff = chrono::Utc::now().date_naive() - chrono::Duration::days(retention_days as i64);
+    const LOG_DATE_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day]");
+    let cutoff =
+        time::OffsetDateTime::now_utc().date() - time::Duration::days(i64::from(retention_days));
     let Ok(entries) = std::fs::read_dir(logs_dir) else {
         return;
     };
@@ -865,7 +868,7 @@ fn prune_old_log_files(logs_dir: &std::path::Path, retention_days: u32) {
         if let Some(date_str) = name
             .strip_prefix("bibulm-")
             .and_then(|s| s.strip_suffix(".log"))
-            && let Ok(file_date) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+            && let Ok(file_date) = time::Date::parse(date_str, LOG_DATE_FMT)
             && file_date < cutoff
         {
             let _ = std::fs::remove_file(&path);

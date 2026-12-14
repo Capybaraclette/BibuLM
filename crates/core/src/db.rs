@@ -1,6 +1,5 @@
 use crate::secrets::{decrypt_secret, encrypt_secret, mask_api_token, sha256_hex};
 use crate::{AppSettings, LoadConfig, MemoryPlacementReport};
-use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -283,7 +282,7 @@ impl Database {
             }
         }
         let json = serde_json::to_string(&stored)?;
-        let now = Utc::now().to_rfc3339();
+        let now = crate::utc_now_rfc3339();
         conn.execute(
             "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('app_settings', ?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
@@ -330,7 +329,7 @@ impl Database {
     pub fn save_model_preset(&self, model_id: &str, config: &LoadConfig) -> Result<(), DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let json = serde_json::to_string(config)?;
-        let now = Utc::now().to_rfc3339();
+        let now = crate::utc_now_rfc3339();
         conn.execute(
             "INSERT INTO model_presets (model_id, config_json, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(model_id) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at",
@@ -393,7 +392,7 @@ impl Database {
             name,
             kind,
             payload_json,
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: crate::utc_now_rfc3339(),
         };
         conn.execute(
             "INSERT INTO named_presets (id, name, kind, payload_json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -420,7 +419,7 @@ impl Database {
         );
         let token_hash = sha256_hex(&raw_token);
         let masked = mask_api_token(&raw_token);
-        let created_at = Utc::now().to_rfc3339();
+        let created_at = crate::utc_now_rfc3339();
         conn.execute(
             "INSERT INTO api_tokens (id, name, token, token_hash, token_prefix, created_at, enabled) VALUES (?1, ?2, ?3, ?4, ?3, ?5, 1)",
             params![id, name, masked, token_hash, created_at],
@@ -458,7 +457,7 @@ impl Database {
         }
         let id = Uuid::new_v4().to_string();
         let masked = mask_api_token(trimmed);
-        let created_at = Utc::now().to_rfc3339();
+        let created_at = crate::utc_now_rfc3339();
         conn.execute(
             "INSERT INTO api_tokens (id, name, token, token_hash, token_prefix, created_at, enabled) VALUES (?1, ?2, ?3, ?4, ?3, ?5, 1)",
             params![id, name, masked, token_hash, created_at],
@@ -508,7 +507,7 @@ impl Database {
         };
         let _ = conn.execute(
             "UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2",
-            params![Utc::now().to_rfc3339(), id],
+            params![crate::utc_now_rfc3339(), id],
         );
         Ok(true)
     }
@@ -826,7 +825,7 @@ mod tests {
 
         let run = BenchmarkRunRecord {
             id: Uuid::new_v4().to_string(),
-            created_at: Utc::now().to_rfc3339(),
+            created_at: crate::utc_now_rfc3339(),
             model_id: "test-model".into(),
             runtime_tag: "b5120".into(),
             kind: "quick_test".into(),
@@ -869,7 +868,7 @@ mod tests {
             status: "paused".into(),
             error: None,
             files_json: Some("[{\"file_name\":\"m.gguf\"}]".into()),
-            created_at: Utc::now().to_rfc3339(),
+            created_at: crate::utc_now_rfc3339(),
             completed_at: None,
         };
         db.upsert_download(&dl).unwrap();

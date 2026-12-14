@@ -45,3 +45,15 @@ pub use load_params::{
 pub use placement::{
     BufferAllocation, MemoryComponentBreakdown, MemoryPlacementReport, PlacementStatus,
 };
+
+/// Current UTC timestamp formatted as RFC 3339.
+pub fn utc_now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// Current UTC Unix timestamp in whole seconds.
+pub fn utc_now_unix_secs() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}

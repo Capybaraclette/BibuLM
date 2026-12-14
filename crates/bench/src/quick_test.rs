@@ -1,4 +1,3 @@
-use chrono::Utc;
 use futures_util::StreamExt;
 use bibulm_core::{
     BenchmarkRunRecord, LoadConfig, MemoryPlacementReport, SamplingParams,
@@ -271,7 +270,7 @@ where
 
     let record = BenchmarkRunRecord {
         id: run_id,
-        created_at: Utc::now().to_rfc3339(),
+        created_at: bibulm_core::utc_now_rfc3339(),
         model_id: record_model_id,
         runtime_tag,
         kind: "quick_test".to_string(),

@@ -15,7 +15,7 @@ futures-util.workspace = true
 zip.workspace = true
 flate2.workspace = true
 tar.workspace = true
-chrono.workspace = true
+time.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 

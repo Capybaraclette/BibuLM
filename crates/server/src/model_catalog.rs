@@ -5,7 +5,6 @@ use bibulm_core::{LoadConfig, ReasoningEffort, ReasoningFormat, SamplingParams};
 use bibulm_link::RemoteModelSummary;
 use bibulm_models::LocalModelEntry;
 use bibulm_runtime::LoadedModelInfo;
-use chrono::Utc;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -377,7 +376,7 @@ pub(crate) async fn list_bibulm_models_handler(
     let presets: HashMap<String, LoadConfig> = ctx.db.list_model_presets().unwrap_or_default();
     let settings = ctx.settings.read().await.clone();
     let global_max_tokens = settings.default_sampling.max_tokens;
-    let now = Utc::now().timestamp();
+    let now = bibulm_core::utc_now_unix_secs();
 
     let mut seen = BTreeSet::new();
     let mut data = Vec::new();

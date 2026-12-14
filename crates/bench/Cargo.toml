@@ -13,8 +13,4 @@ thiserror.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
-chrono.workspace = true
 uuid.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true

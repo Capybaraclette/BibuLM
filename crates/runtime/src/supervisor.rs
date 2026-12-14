@@ -1,7 +1,6 @@
 use crate::cli_builder::{build_basalt_serve_args, build_llama_server_args};
 use crate::github::{is_basalt_executable, is_basalt_runtime};
 use crate::placement_parser::parse_placement_line;
-use chrono::{DateTime, Utc};
 use bibulm_core::{
     LoadConfig, MemoryComponentBreakdown, MemoryPlacementReport, PlacementStatus,
 };
@@ -13,6 +12,12 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+use time::{
+    OffsetDateTime, format_description::well_known::Rfc3339, macros::format_description,
+};
+
+const LOG_TS_FORMAT: &[time::format_description::FormatItem<'_>] =
+    format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -94,8 +99,8 @@ struct ManagedInstance {
     port: u16,
     pid: Option<u32>,
     is_jit: bool,
-    loaded_at: DateTime<Utc>,
-    last_used_at: DateTime<Utc>,
+    loaded_at: OffsetDateTime,
+    last_used_at: OffsetDateTime,
     active_requests: u32,
     placement: Arc<RwLock<MemoryPlacementReport>>,
     load_config: LoadConfig,
@@ -155,7 +160,7 @@ impl ModelSupervisor {
 
     pub async fn push_log(&self, level: &str, source: &str, message: impl Into<String>) {
         let entry = ServerLogEntry {
-            timestamp: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            timestamp: OffsetDateTime::now_utc().format(LOG_TS_FORMAT).unwrap_or_default(),
             level: level.to_string(),
             source: source.to_string(),
             message: message.into(),
@@ -190,7 +195,7 @@ impl ModelSupervisor {
             let mut map = self.instances.write().await;
             if let Some(existing) = map.get_mut(&model_id) {
                 if matches!(existing.child.try_wait(), Ok(None)) {
-                    existing.last_used_at = Utc::now();
+                    existing.last_used_at = OffsetDateTime::now_utc();
                     return Ok(snapshot_instance(existing).await);
                 }
                 map.remove(&model_id);
@@ -374,7 +379,7 @@ impl ModelSupervisor {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let alias = config.model_alias.clone();
         let inst = ManagedInstance {
             model_id: model_id.clone(),
@@ -538,7 +543,7 @@ impl ModelSupervisor {
         let mut map = self.instances.write().await;
         if let Some(inst) = map.get_mut(model_id) {
             inst.active_requests = inst.active_requests.saturating_add(1);
-            inst.last_used_at = Utc::now();
+            inst.last_used_at = OffsetDateTime::now_utc();
         }
     }
 
@@ -546,7 +551,7 @@ impl ModelSupervisor {
         let mut map = self.instances.write().await;
         if let Some(inst) = map.get_mut(model_id) {
             inst.active_requests = inst.active_requests.saturating_sub(1);
-            inst.last_used_at = Utc::now();
+            inst.last_used_at = OffsetDateTime::now_utc();
         }
     }
 
@@ -598,14 +603,14 @@ impl ModelSupervisor {
     /// Evicts JIT-loaded (or idle) models that have exceeded `max_idle_ttl_minutes` with 0 active requests.
     pub async fn evict_idle_models(&self, max_idle_ttl_minutes: u32) -> Vec<String> {
         let ttl_secs = (max_idle_ttl_minutes as i64).max(1) * 60;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let to_evict: Vec<String> = {
             let map = self.instances.read().await;
             map.iter()
                 .filter(|(_, inst)| {
                     inst.is_jit
                         && inst.active_requests == 0
-                        && (now - inst.last_used_at).num_seconds() >= ttl_secs
+                        && (now - inst.last_used_at).whole_seconds() >= ttl_secs
                 })
                 .map(|(id, _)| id.clone())
                 .collect()
@@ -636,7 +641,9 @@ async fn snapshot_instance(inst: &ManagedInstance) -> LoadedModelInfo {
     let placement = inst.placement.read().await.clone();
     let status = placement.status();
     let breakdown = placement.resolved_breakdown();
-    let idle_seconds = (Utc::now() - inst.last_used_at).num_seconds().max(0) as u64;
+    let idle_seconds = (OffsetDateTime::now_utc() - inst.last_used_at)
+        .whole_seconds()
+        .max(0) as u64;
     LoadedModelInfo {
         model_id: inst.model_id.clone(),
         display_name: inst.display_name.clone(),
@@ -647,8 +654,8 @@ async fn snapshot_instance(inst: &ManagedInstance) -> LoadedModelInfo {
         port: inst.port,
         pid: inst.pid,
         is_jit: inst.is_jit,
-        loaded_at: inst.loaded_at.to_rfc3339(),
-        last_used_at: inst.last_used_at.to_rfc3339(),
+        loaded_at: inst.loaded_at.format(&Rfc3339).unwrap_or_default(),
+        last_used_at: inst.last_used_at.format(&Rfc3339).unwrap_or_default(),
         idle_seconds,
         active_requests: inst.active_requests,
         placement,
@@ -941,7 +948,7 @@ fn spawn_stream_pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                 engine_level_tag
             };
             let entry = ServerLogEntry {
-                timestamp: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                timestamp: OffsetDateTime::now_utc().format(LOG_TS_FORMAT).unwrap_or_default(),
                 level: level.to_string(),
                 source: source_label.clone(),
                 message: trimmed.to_string(),
@@ -1106,7 +1113,7 @@ mod tests {
         // Simulate the first loader finishing and registering the live child before releasing the lock.
         let child = spawn_dummy_child();
         let expected_pid = child.id();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         sup.instances.write().await.insert(
             model_id.clone(),
             ManagedInstance {

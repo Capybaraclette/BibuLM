@@ -10,7 +10,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
-use chrono::Utc;
 use bibulm_core::{AppSettings, ServerConfig};
 use bibulm_link::{
     DIRECT_PEER_HEADER, LINK_SECRET_HEADER, PeerInfoPayload, RemoteActionResponse,
@@ -419,7 +418,7 @@ async fn list_models_handler(
     let is_link_inbound = is_inbound_peer_request(&ctx, &headers);
     let loaded = ctx.supervisor.list_loaded().await;
     let settings = ctx.settings.read().await.clone();
-    let now = Utc::now().timestamp();
+    let now = bibulm_core::utc_now_unix_secs();
 
     let mut seen = BTreeSet::new();
     let mut data = Vec::new();

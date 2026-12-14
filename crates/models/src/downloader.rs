@@ -1,6 +1,5 @@
 use crate::hf_client::HfDownloadFile;
 use bibulm_core::{Database, DownloadRecord};
-use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -151,7 +150,7 @@ impl DownloadJobState {
             eta_seconds: None,
             status: JobStatus::Downloading,
             error: None,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: bibulm_core::utc_now_rfc3339(),
             completed_at: None,
         }
     }
@@ -174,7 +173,7 @@ impl DownloadJobState {
                 job.dest_dir = install_dir;
                 job.downloaded_bytes = job.total_bytes;
                 job.status = JobStatus::Completed;
-                job.completed_at = Some(Utc::now().to_rfc3339());
+                job.completed_at = Some(bibulm_core::utc_now_rfc3339());
             }
             Err(e) => {
                 job.status = JobStatus::Failed;
@@ -283,7 +282,7 @@ impl DownloadManager {
             eta_seconds: None,
             status: JobStatus::Queued,
             error: None,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: bibulm_core::utc_now_rfc3339(),
             completed_at: None,
         };
 
@@ -427,7 +426,7 @@ impl DownloadManager {
                     Ok(()) => {
                         job.status = JobStatus::Completed;
                         job.downloaded_bytes = job.total_bytes;
-                        job.completed_at = Some(Utc::now().to_rfc3339());
+                        job.completed_at = Some(bibulm_core::utc_now_rfc3339());
                         job.error = None;
                     }
                     Err(DownloadError::Paused) => {
@@ -1240,7 +1239,7 @@ mod tests {
             eta_seconds: None,
             status: JobStatus::Downloading,
             error: None,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: bibulm_core::utc_now_rfc3339(),
             completed_at: None,
         };
         db.upsert_download(&to_record(&job)).unwrap();

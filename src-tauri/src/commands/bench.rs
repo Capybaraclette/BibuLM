@@ -1,5 +1,4 @@
 use crate::state::AppState;
-use chrono::Utc;
 use bibulm_bench::{
     LlamaBenchRequest, LlamaBenchRow, PlaygroundTurnRequest, PlaygroundTurnResult,
     QuickTestRequest, QuickTestResult, run_basalt_bench, run_llama_bench, run_playground_turn,
@@ -226,7 +225,7 @@ pub async fn run_llama_bench_matrix(
         );
         let rec = BenchmarkRunRecord {
             id: Uuid::new_v4().to_string(),
-            created_at: Utc::now().to_rfc3339(),
+            created_at: bibulm_core::utc_now_rfc3339(),
             model_id: request.model_id.clone(),
             runtime_tag: runtime.tag.clone(),
             kind: if is_basalt {

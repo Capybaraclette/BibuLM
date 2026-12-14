@@ -1,5 +1,4 @@
 use crate::github::{HardwareMatchContext, RuntimeBackendVariant};
-use chrono::Utc;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -445,7 +444,7 @@ where
         server_exe: server_exe.to_string_lossy().into_owned(),
         bench_exe: bench_exe.map(|p| p.to_string_lossy().into_owned()),
         is_custom: false,
-        installed_at: Utc::now().to_rfc3339(),
+        installed_at: bibulm_core::utc_now_rfc3339(),
         release_notes,
         size_bytes,
     };
@@ -532,7 +531,7 @@ pub fn register_custom_runtime(
         server_exe: server_exe.to_string_lossy().into_owned(),
         bench_exe,
         is_custom: true,
-        installed_at: Utc::now().to_rfc3339(),
+        installed_at: bibulm_core::utc_now_rfc3339(),
         release_notes: None,
         size_bytes: fs::metadata(&server_exe).map(|m| m.len()).unwrap_or(0),
     };
