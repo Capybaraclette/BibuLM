@@ -57,6 +57,15 @@ const BASALT_QUICK_TAGS = [
   { label: 'Inkling', query: 'Inkling' },
 ];
 
+const SAFETENSORS_QUICK_TAGS = [
+  { label: 'Trending Safetensors', query: '' },
+  { label: 'Qwen4', query: 'Qwen4' },
+  { label: 'Qwen4-35B-A3B', query: 'Qwen4-35B-A3B' },
+  { label: 'DeepSeek', query: 'DeepSeek' },
+  { label: 'Gemma 4', query: 'gemma-4' },
+  { label: 'FP8', query: 'FP8' },
+];
+
 export const SearchView: React.FC<SearchViewProps> = ({
   hwProfile,
   linkPeers,
@@ -94,7 +103,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
   }, [selectedPeerId, selectedPeer, onSelectPeerId]);
 
   const blackwell = hasBlackwellSm12x(hwProfile);
-  const quickTags = modelFormat === 'basalt' ? BASALT_QUICK_TAGS : GGUF_QUICK_TAGS;
+  const quickTags =
+    modelFormat === 'basalt'
+      ? BASALT_QUICK_TAGS
+      : modelFormat === 'safetensors'
+        ? SAFETENSORS_QUICK_TAGS
+        : GGUF_QUICK_TAGS;
 
   const runSearch = async (q: string, s: HfSortOrder, fmt: HfModelFormat = modelFormat) => {
     setSearching(true);
@@ -245,7 +259,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
       <PageHeader
         icon={<Search className="w-4 h-4" />}
         title="Model Search"
-        subtitle="Discover HuggingFace GGUF & .basalt repositories with live VRAM & MoE fit verdicts and resumable downloads."
+        subtitle="Discover HuggingFace GGUF, Safetensors (vLLM) & .basalt repositories with live VRAM fit verdicts and resumable downloads."
       />
       {manageablePeers.length > 0 && (
         <div className="px-6 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-inset)] flex flex-wrap items-center gap-2 text-[12px] shrink-0">
@@ -325,6 +339,18 @@ export const SearchView: React.FC<SearchViewProps> = ({
                 </span>
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setModelFormat('safetensors');
+                runSearch(query, sort, 'safetensors');
+              }}
+              className={`apple-segmented-item flex-1 justify-center ${
+                modelFormat === 'safetensors' ? 'apple-segmented-item-active' : ''
+              }`}
+            >
+              <span>Safetensors</span>
+            </button>
           </div>
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[var(--label-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -333,9 +359,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && runSearch(query, sort)}
               placeholder={
-                modelFormat === 'basalt'
-                  ? 'Search HuggingFace .basalt packs…'
-                  : 'Search HuggingFace GGUF models…'
+                modelFormat === 'safetensors'
+                  ? 'Search Safetensors checkpoints for vLLM…'
+                  : modelFormat === 'basalt'
+                    ? 'Search HuggingFace .basalt packs…'
+                    : 'Search HuggingFace GGUF models…'
               }
               className="w-full bibulm-input h-9 pl-9 pr-3"
             />
@@ -386,7 +414,13 @@ export const SearchView: React.FC<SearchViewProps> = ({
             </div>
           ) : results.length === 0 ? (
             <div className="py-12 text-center text-[12px] text-[var(--label-tertiary)]">
-              No {modelFormat === 'basalt' ? '.basalt' : 'GGUF'} models matched.
+              No{' '}
+              {modelFormat === 'safetensors'
+                ? 'Safetensors'
+                : modelFormat === 'basalt'
+                  ? '.basalt'
+                  : 'GGUF'}{' '}
+              models matched.
             </div>
           ) : (
             results.map((item) => {
@@ -543,7 +577,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
                   </div>
                 )}
                 <span className="apple-badge apple-badge-accent font-mono font-semibold text-[11px]">
-                  {detail.summary.format === 'basalt' ? 'BASALT' : 'GGUF'}
+                  {detail.summary.format === 'basalt'
+                    ? 'BASALT'
+                    : detail.summary.format === 'safetensors'
+                      ? 'SAFETENSORS'
+                      : 'GGUF'}
                 </span>
                 <div className="flex flex-wrap gap-1.5 ml-auto">
                   {detail.summary.capabilities.vision && (

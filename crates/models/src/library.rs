@@ -1,7 +1,7 @@
 use bibulm_core::{
     ExternalSourceKind, GgufMetadata, discover_external_model_sources, discover_split_shards,
-    infer_quant_from_filename, is_ple_companion_path, is_secondary_split_shard, parse_basalt_file,
-    parse_gguf_file,
+    infer_quant_from_filename, is_hf_safetensors_dir, is_ple_companion_path,
+    is_secondary_split_shard, parse_basalt_file, parse_gguf_file, parse_hf_model_dir,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -71,6 +71,7 @@ pub fn scan_local_models_with_external(
     let mut entries = Vec::new();
     let mut seen_paths = HashSet::new();
     let mut seen_roots = HashSet::new();
+    let mut seen_safetensors_dirs: HashSet<PathBuf> = HashSet::new();
 
     for root in dirs {
         if !root.is_dir() {
@@ -82,7 +83,13 @@ pub fn scan_local_models_with_external(
         if root.join("manifests").is_dir() && root.join("blobs").is_dir() {
             scan_ollama_dir(root, None, &mut seen_paths, &mut entries);
         }
-        scan_gguf_dir(root, None, &mut seen_paths, &mut entries);
+        scan_gguf_dir(
+            root,
+            None,
+            &mut seen_paths,
+            &mut seen_safetensors_dirs,
+            &mut entries,
+        );
     }
 
     if auto_discover {
@@ -100,7 +107,13 @@ pub fn scan_local_models_with_external(
                     scan_ollama_dir(&src.path, Some(src.app_name), &mut seen_paths, &mut entries);
                 }
                 ExternalSourceKind::GgufDir => {
-                    scan_gguf_dir(&src.path, Some(src.app_name), &mut seen_paths, &mut entries);
+                    scan_gguf_dir(
+                        &src.path,
+                        Some(src.app_name),
+                        &mut seen_paths,
+                        &mut seen_safetensors_dirs,
+                        &mut entries,
+                    );
                 }
             }
         }
@@ -118,25 +131,43 @@ fn scan_gguf_dir(
     root: &Path,
     source: Option<String>,
     seen_paths: &mut HashSet<PathBuf>,
+    seen_safetensors_dirs: &mut HashSet<PathBuf>,
     entries: &mut Vec<LocalModelEntry>,
 ) {
-    for entry in WalkDir::new(root)
+    let mut it = WalkDir::new(root)
         .follow_links(true)
         .max_depth(8)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() > 0
-                && e.file_type().is_dir()
-                && let Some(name) = e.file_name().to_str()
+        .into_iter();
+    while let Some(Ok(entry)) = it.next() {
+        let path = entry.path();
+        if entry.file_type().is_dir() {
+            if entry.depth() > 0
+                && let Some(name) = entry.file_name().to_str()
                 && (name == ".git" || name == "node_modules" || name == "blobs")
             {
-                return false;
+                it.skip_current_dir();
+                continue;
             }
-            true
-        })
-        .flatten()
-    {
-        let path = entry.path();
+            if is_hf_safetensors_dir(path) {
+                let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if seen_safetensors_dirs.insert(canonical.clone()) && seen_paths.insert(canonical) {
+                    let id = build_safetensors_model_id(root, path);
+                    let fallback_name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("model")
+                        .to_string();
+                    entries.push(build_entry_from_safetensors(
+                        id,
+                        path.to_path_buf(),
+                        source.clone(),
+                        fallback_name,
+                    ));
+                }
+                it.skip_current_dir();
+            }
+            continue;
+        }
         if !path.is_file() {
             continue;
         }
@@ -197,6 +228,114 @@ fn scan_gguf_dir(
             fallback_name,
         ) {
             entries.push(model_entry);
+        }
+    }
+}
+
+fn build_entry_from_safetensors(
+    id: String,
+    dir: PathBuf,
+    source: Option<String>,
+    fallback_name: String,
+) -> LocalModelEntry {
+    match parse_hf_model_dir(&dir) {
+        Ok(meta) => {
+            let display_name = meta
+                .name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback_name);
+            let chat_template_preview = meta
+                .chat_template
+                .as_deref()
+                .map(|t| t.chars().take(4000).collect());
+            let gguf_meta = meta.to_gguf_metadata();
+            let routed_expert_layers = gguf_meta.tensor_summary.routed_expert_layer_count();
+            let mtp_bytes = gguf_meta.tensor_summary.total_mtp_bytes();
+            let mtp_layer_count = meta
+                .nextn_predict_layers
+                .unwrap_or(if meta.has_mtp { 1 } else { 0 });
+            let mmproj_size_bytes = (meta.vision_bytes > 0).then_some(meta.vision_bytes);
+            LocalModelEntry {
+                id,
+                display_name,
+                format: "safetensors".to_string(),
+                path: dir,
+                source,
+                shard_count: meta.shard_count.max(1),
+                mmproj_path: None,
+                mmproj_size_bytes,
+                ple_path: None,
+                ple_size_bytes: None,
+                size_bytes: meta.total_size_bytes,
+                architecture: meta.architecture,
+                quantization: meta.quantization,
+                parameter_count: meta.parameter_count,
+                is_moe: meta.is_moe,
+                expert_count: meta.expert_count,
+                expert_used_count: meta.expert_used_count,
+                routed_expert_layers,
+                has_mtp: meta.has_mtp,
+                mtp_layer_count,
+                mtp_bytes,
+                layer_count: meta.layer_count,
+                head_count: meta.head_count,
+                head_count_kv: meta.head_count_kv,
+                max_context_length: meta.context_length,
+                supports_reasoning: meta.supports_reasoning,
+                supports_reasoning_effort: meta.supports_reasoning_effort,
+                supports_enable_thinking: meta.supports_enable_thinking,
+                supports_tools: meta.supports_tools,
+                supports_vision: meta.has_vision,
+                is_embedding: meta.is_embedding,
+                has_chat_template: meta.chat_template.is_some(),
+                chat_template_preview,
+                gguf: Some(gguf_meta),
+            }
+        }
+        Err(_) => {
+            let size_bytes = fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                .sum();
+            LocalModelEntry {
+                id,
+                display_name: fallback_name,
+                format: "safetensors".to_string(),
+                path: dir,
+                source,
+                shard_count: 1,
+                mmproj_path: None,
+                mmproj_size_bytes: None,
+                ple_path: None,
+                ple_size_bytes: None,
+                size_bytes,
+                architecture: None,
+                quantization: None,
+                parameter_count: None,
+                is_moe: false,
+                expert_count: None,
+                expert_used_count: None,
+                routed_expert_layers: 0,
+                has_mtp: false,
+                mtp_layer_count: 0,
+                mtp_bytes: 0,
+                layer_count: None,
+                head_count: None,
+                head_count_kv: None,
+                max_context_length: None,
+                supports_reasoning: false,
+                supports_reasoning_effort: false,
+                supports_enable_thinking: false,
+                supports_tools: false,
+                supports_vision: false,
+                is_embedding: false,
+                has_chat_template: false,
+                chat_template_preview: None,
+                gguf: None,
+            }
         }
     }
 }
@@ -591,8 +730,18 @@ fn build_entry_from_parsed_gguf(
     }
 }
 
-/// Deletes a model GGUF and all of its sibling split shards from disk.
+/// Deletes a model GGUF/basalt (and split shards) or a local safetensors directory from disk.
 pub fn delete_local_model(primary_path: &Path) -> std::io::Result<usize> {
+    if primary_path.is_dir() {
+        let count = WalkDir::new(primary_path)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .count()
+            .max(1);
+        fs::remove_dir_all(primary_path)?;
+        return Ok(count);
+    }
     let shards = discover_split_shards(primary_path);
     let mut deleted = 0usize;
     for shard in shards {
@@ -740,6 +889,34 @@ fn build_model_id(root: &Path, path: &Path) -> String {
         return norm.join("/").to_ascii_lowercase();
     }
 
+    parts.join("/").to_ascii_lowercase()
+}
+
+fn build_safetensors_model_id(root: &Path, dir: &Path) -> String {
+    let rel = dir.strip_prefix(root).unwrap_or(dir);
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.len() >= 3
+        && let Some(repo_slug) = parts[0].strip_prefix("models--")
+        && parts[1] == "snapshots"
+    {
+        let mut norm = vec!["hf".to_string()];
+        for seg in repo_slug.split("--") {
+            if !seg.is_empty() {
+                norm.push(seg.to_string());
+            }
+        }
+        return norm.join("/").to_ascii_lowercase();
+    }
+    if parts.is_empty() {
+        return dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_ascii_lowercase();
+    }
     parts.join("/").to_ascii_lowercase()
 }
 
@@ -986,6 +1163,44 @@ mod tests {
         assert_eq!(b.max_context_length, Some(262144));
         assert!(b.is_moe);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scans_safetensors_directories_and_deletes_dir_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("bibulm_st_scan_{}", uuid::Uuid::new_v4()));
+        let model_dir = tmp.join("Qwen").join("Qwen4-35B-A3B-FP8");
+        fs::create_dir_all(&model_dir).unwrap();
+        let cfg = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "max_position_embeddings": 1048576,
+            "quantization_config": { "quant_method": "fp8" }
+        });
+        fs::write(model_dir.join("config.json"), cfg.to_string()).unwrap();
+        let hdr = serde_json::json!({
+            "model.embed_tokens.weight": { "dtype": "BF16", "shape": [100, 2048], "data_offsets": [0, 409600] }
+        });
+        let hb = hdr.to_string();
+        let mut sf = Vec::new();
+        sf.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        sf.extend_from_slice(hb.as_bytes());
+        fs::write(model_dir.join("model.safetensors"), sf).unwrap();
+
+        let results = scan_local_models(std::slice::from_ref(&tmp));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].format, "safetensors");
+        assert_eq!(results[0].id, "qwen/qwen4-35b-a3b-fp8");
+        assert_eq!(results[0].quantization.as_deref(), Some("FP8"));
+        assert!(results[0].gguf.is_some());
+
+        let deleted = delete_local_model(&model_dir).unwrap();
+        assert_eq!(deleted, 2);
+        assert!(!model_dir.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

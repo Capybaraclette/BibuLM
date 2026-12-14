@@ -2,14 +2,16 @@ use super::hardware::compute_live_memory_context;
 use crate::state::AppState;
 use bibulm_core::{
     AppSettings, GuardrailLevel, InstalledRuntimeRecord, LoadConfig,
-    estimate_memory_usage_with_context, parse_basalt_file, parse_gguf_file,
+    estimate_memory_usage_with_sizes, parse_basalt_file, parse_gguf_file, parse_hf_model_dir,
 };
-use bibulm_models::DownloadJobState;
+use bibulm_models::{DownloadJobState, inspect_hf_repo_for_vllm};
 use bibulm_runtime::{
     BasaltPrerequisites, DiscoveredCliFlag, LlamaRelease, LlamaServerMetrics, LoadedModelInfo,
-    RuntimeBackendVariant, ServerLogEntry, check_basalt_prerequisites, discover_runtime_cli_flags,
-    fetch_basalt_releases, fetch_llama_cpp_releases, fetch_llama_server_metrics,
-    install_runtime_variant, is_basalt_backend, prune_old_runtimes, register_custom_runtime,
+    RuntimeBackendVariant, ServerLogEntry, VllmPrerequisites, check_basalt_prerequisites,
+    check_vllm_prerequisites, discover_runtime_cli_flags, fetch_basalt_releases,
+    fetch_llama_cpp_releases, fetch_runtime_server_metrics, fetch_vllm_releases,
+    install_runtime_variant, is_basalt_backend, is_hf_repo_path, is_vllm_backend,
+    prune_old_runtimes, register_custom_runtime, register_custom_vllm_image,
     select_runtime_for_model, uninstall_runtime,
 };
 use std::path::PathBuf;
@@ -26,11 +28,25 @@ pub async fn fetch_github_releases(
         fetch_basalt_releases(token.as_deref(), &hw_ctx)
             .await
             .map_err(|e| e.to_string())
+    } else if engine.as_deref() == Some("vllm") {
+        fetch_vllm_releases(token.as_deref(), &hw_ctx)
+            .await
+            .map_err(|e| e.to_string())
     } else {
         fetch_llama_cpp_releases(token.as_deref(), &hw_ctx)
             .await
             .map_err(|e| e.to_string())
     }
+}
+
+#[tauri::command]
+pub async fn check_vllm_prerequisites_cmd(
+    state: State<'_, AppState>,
+) -> Result<VllmPrerequisites, String> {
+    let hw_ctx = state.link_hw_snapshot.read().await.to_runtime_match_context();
+    tokio::task::spawn_blocking(move || check_vllm_prerequisites(&hw_ctx))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -61,6 +77,8 @@ pub async fn install_runtime(
     let settings = state.settings.read().await.clone();
     let engine_label = if is_basalt_backend(&variant.backend) {
         "Basalt"
+    } else if is_vllm_backend(&variant.backend) {
+        "vLLM (Docker)"
     } else {
         "llama.cpp"
     };
@@ -98,7 +116,9 @@ pub async fn install_runtime(
         .collect();
     let keep_old = {
         let mut s = state.settings.write().await;
-        if s.active_runtime_id.is_none() || !is_basalt_backend(&rec.backend) {
+        if s.active_runtime_id.is_none()
+            || (!is_basalt_backend(&rec.backend) && !is_vllm_backend(&rec.backend))
+        {
             s.active_runtime_id = Some(rec.id.clone());
             let _ = state.db.save_settings(&s);
         }
@@ -119,6 +139,25 @@ pub async fn register_custom_runtime_cmd(
     let mut s = state.settings.write().await;
     s.active_runtime_id = Some(rec.id.clone());
     let _ = state.db.save_settings(&s);
+    Ok(rec)
+}
+
+#[tauri::command]
+pub async fn register_custom_vllm_image_cmd(
+    state: State<'_, AppState>,
+    display_name: String,
+    image: String,
+    backend: Option<String>,
+) -> Result<InstalledRuntimeRecord, String> {
+    let backend_str = backend.unwrap_or_else(|| "vllm-cuda".to_string());
+    let rec = register_custom_vllm_image(&state.db, display_name, &image, &backend_str)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut s = state.settings.write().await;
+    if s.active_runtime_id.is_none() {
+        s.active_runtime_id = Some(rec.id.clone());
+        let _ = state.db.save_settings(&s);
+    }
     Ok(rec)
 }
 
@@ -180,7 +219,7 @@ pub async fn get_loaded_model_metrics(
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .map_err(|e| e.to_string())?;
-    fetch_llama_server_metrics(&client, loaded.port).await
+    fetch_runtime_server_metrics(&client, &loaded.upstream_host, loaded.port).await
 }
 
 #[tauri::command]
@@ -216,23 +255,63 @@ pub async fn load_model_cmd(
     let model_path_clone = config.model_path.clone();
     let config_for_est = config.clone();
     let guardrail = settings.guardrail_level;
-    let estimate = tokio::task::spawn_blocking(move || {
-        let meta = if model_path_clone
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
-        {
-            parse_basalt_file(&model_path_clone)
-                .ok()
-                .map(|m| m.to_gguf_metadata())
-        } else {
-            parse_gguf_file(&model_path_clone).ok()
-        };
-        meta.map(|m| estimate_memory_usage_with_context(&m, &config_for_est, live_ctx, guardrail))
-    })
-    .await
-    .ok()
-    .flatten();
+    let hf_meta = if is_hf_repo_path(&config.model_path) {
+        inspect_hf_repo_for_vllm(
+            &config.model_path.to_string_lossy(),
+            settings.hf_token.as_deref(),
+        )
+        .await
+        .ok()
+        .and_then(|entry| {
+            let mmproj_sz = entry.mmproj_size_bytes.filter(|&b| b > 0);
+            entry.gguf.map(|gguf| (gguf, mmproj_sz))
+        })
+    } else {
+        None
+    };
+
+    let estimate = if let Some((meta, mmproj_sz)) = hf_meta {
+        Some(estimate_memory_usage_with_sizes(
+            &meta,
+            &config_for_est,
+            live_ctx,
+            guardrail,
+            mmproj_sz,
+            None,
+        ))
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let meta_with_mmproj = if model_path_clone.is_dir() {
+                parse_hf_model_dir(&model_path_clone).ok().map(|m| {
+                    let vision = (m.vision_bytes > 0).then_some(m.vision_bytes);
+                    (m.to_gguf_metadata(), vision)
+                })
+            } else if model_path_clone
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
+            {
+                parse_basalt_file(&model_path_clone)
+                    .ok()
+                    .map(|m| (m.to_gguf_metadata(), None))
+            } else {
+                parse_gguf_file(&model_path_clone).ok().map(|m| (m, None))
+            };
+            meta_with_mmproj.map(|(m, mmproj_sz)| {
+                estimate_memory_usage_with_sizes(
+                    &m,
+                    &config_for_est,
+                    live_ctx,
+                    guardrail,
+                    mmproj_sz,
+                    None,
+                )
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    };
 
     if !force_override.unwrap_or(false)
         && let Some(ref est) = estimate
@@ -261,7 +340,7 @@ pub async fn load_model_cmd(
 
     let mut info = state
         .supervisor
-        .load_model(
+        .load_model_with_token(
             model_id,
             display_name,
             runtime.id,
@@ -271,6 +350,7 @@ pub async fn load_model_cmd(
             estimated_breakdown,
             false,
             false,
+            settings.hf_token.clone(),
         )
         .await
         .map_err(|e| e.to_string())?;

@@ -38,6 +38,12 @@ pub struct LlamaBenchRequest {
     pub basalt_max_context: Option<u32>,
     #[serde(default)]
     pub basalt_gpu: Option<String>,
+    #[serde(default)]
+    pub vllm_num_prompts: Option<u32>,
+    #[serde(default)]
+    pub vllm_request_rate: Option<String>,
+    #[serde(default)]
+    pub vllm_max_concurrency: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +64,12 @@ pub struct LlamaBenchRow {
     pub accept_pct: Option<f64>,
     #[serde(default)]
     pub draft_len: Option<f64>,
+    #[serde(default)]
+    pub mean_ttft_ms: Option<f64>,
+    #[serde(default)]
+    pub mean_tpot_ms: Option<f64>,
+    #[serde(default)]
+    pub request_throughput: Option<f64>,
 }
 
 /// Builds deterministic `llama-bench` CLI arguments requesting JSON output.
@@ -198,6 +210,9 @@ pub fn parse_llama_bench_json(stdout: &str) -> Result<Vec<LlamaBenchRow>, BenchE
             test_label,
             accept_pct: None,
             draft_len: None,
+            mean_ttft_ms: None,
+            mean_tpot_ms: None,
+            request_throughput: None,
         });
     }
 
@@ -483,6 +498,9 @@ pub fn parse_basalt_bench_json(
             test_label: agg.test_label.clone(),
             accept_pct,
             draft_len,
+            mean_ttft_ms: None,
+            mean_tpot_ms: None,
+            request_throughput: None,
         });
     }
 
@@ -521,6 +539,9 @@ pub fn parse_basalt_bench_json(
                 },
                 accept_pct,
                 draft_len,
+                mean_ttft_ms: None,
+                mean_tpot_ms: None,
+                request_throughput: None,
             });
         }
     }
@@ -731,6 +752,283 @@ pub async fn run_basalt_bench(
     parse_basalt_bench_json(&stdout, kv_fallback)
 }
 
+/// Builds `vllm bench serve` CLI arguments for a single `(prompt_len, output_len)` matrix point.
+pub fn build_vllm_bench_args(
+    base_url: &str,
+    served_model_name: &str,
+    prompt_len: u32,
+    output_len: u32,
+    req: &LlamaBenchRequest,
+) -> Vec<String> {
+    let num_prompts = req.vllm_num_prompts.unwrap_or(10).max(1);
+    let request_rate = req
+        .vllm_request_rate
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("inf");
+
+    let mut args = vec![
+        "bench".to_string(),
+        "serve".to_string(),
+        "--backend".to_string(),
+        "openai".to_string(),
+        "--base-url".to_string(),
+        base_url.to_string(),
+        "--model".to_string(),
+        served_model_name.to_string(),
+        "--dataset-name".to_string(),
+        "random".to_string(),
+        "--random-input-len".to_string(),
+        prompt_len.max(1).to_string(),
+        "--random-output-len".to_string(),
+        output_len.max(1).to_string(),
+        "--num-prompts".to_string(),
+        num_prompts.to_string(),
+        "--request-rate".to_string(),
+        request_rate.to_string(),
+        "--save-result".to_string(),
+        "--result-dir".to_string(),
+        "/bench_out".to_string(),
+        "--result-filename".to_string(),
+        "result.json".to_string(),
+    ];
+
+    if let Some(mc) = req.vllm_max_concurrency.filter(|&c| c > 0) {
+        args.push("--max-concurrency".to_string());
+        args.push(mc.to_string());
+    }
+
+    for raw in &req.extra_args {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            args.extend(split_extra_args(trimmed));
+        }
+    }
+
+    args
+}
+
+/// Parses a `vllm bench serve --save-result` JSON file into `pp` and `tg` [`LlamaBenchRow`] entries.
+pub fn parse_vllm_bench_json(
+    json_str: &str,
+    prompt_len: u32,
+    output_len: u32,
+) -> Result<Vec<LlamaBenchRow>, BenchError> {
+    let val: Value = serde_json::from_str(json_str)
+        .map_err(|e| BenchError::Process(format!("Failed parsing vllm bench JSON: {e}")))?;
+
+    let model_type = val
+        .get("model_id")
+        .or_else(|| val.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or("vllm")
+        .to_string();
+    let duration_ns = val
+        .get("duration")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        * 1e9;
+    let input_ts = val
+        .get("input_throughput")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let output_ts = val
+        .get("output_throughput")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let mean_ttft_ms = val.get("mean_ttft_ms").and_then(Value::as_f64);
+    let mean_tpot_ms = val.get("mean_tpot_ms").and_then(Value::as_f64);
+    let request_throughput = val.get("request_throughput").and_then(Value::as_f64);
+    let n_prompt = val
+        .get("total_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(prompt_len as u64) as u32;
+    let n_gen = val
+        .get("total_output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(output_len as u64) as u32;
+
+    let mut rows = Vec::with_capacity(2);
+    if input_ts > 0.0 {
+        rows.push(LlamaBenchRow {
+            model_type: model_type.clone(),
+            model_size: 0,
+            n_prompt,
+            n_gen: 0,
+            n_gpu_layers: 99,
+            flash_attn: true,
+            type_k: "vllm".to_string(),
+            type_v: "vllm".to_string(),
+            avg_ts: input_ts,
+            stddev_ts: 0.0,
+            avg_ns: duration_ns,
+            test_label: format!("pp{prompt_len}"),
+            accept_pct: None,
+            draft_len: None,
+            mean_ttft_ms,
+            mean_tpot_ms,
+            request_throughput,
+        });
+    }
+    if output_ts > 0.0 || rows.is_empty() {
+        rows.push(LlamaBenchRow {
+            model_type,
+            model_size: 0,
+            n_prompt: 0,
+            n_gen,
+            n_gpu_layers: 99,
+            flash_attn: true,
+            type_k: "vllm".to_string(),
+            type_v: "vllm".to_string(),
+            avg_ts: output_ts,
+            stddev_ts: 0.0,
+            avg_ns: duration_ns,
+            test_label: format!("tg{output_len}"),
+            accept_pct: None,
+            draft_len: None,
+            mean_ttft_ms,
+            mean_tpot_ms,
+            request_throughput,
+        });
+    }
+    Ok(rows)
+}
+
+/// Runs `vllm bench serve` inside the configured vLLM Docker image against a running vLLM server.
+pub async fn run_vllm_bench(
+    image: &str,
+    upstream_host: &str,
+    port: u16,
+    served_model_name: &str,
+    req: &LlamaBenchRequest,
+) -> Result<Vec<LlamaBenchRow>, BenchError> {
+    let clean_image = image.trim();
+    if !bibulm_runtime::is_valid_docker_image_ref(clean_image) {
+        return Err(BenchError::Process(format!(
+            "Invalid vLLM Docker image: {clean_image}"
+        )));
+    }
+    let prompt_list = if req.prompt_sizes.is_empty() {
+        vec![512u32]
+    } else {
+        req.prompt_sizes.clone()
+    };
+    let gen_list = if req.gen_sizes.is_empty() {
+        vec![128u32]
+    } else {
+        req.gen_sizes.clone()
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("bibulm_vllm_bench_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| BenchError::Process(format!("Failed creating temp bench dir: {e}")))?;
+
+    struct TempCleanup(PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = TempCleanup(tmp_dir.clone());
+
+    let docker_ctx = bibulm_runtime::detect_docker_execution_context();
+    let host_mount = bibulm_runtime::strip_windows_verbatim_prefix(&tmp_dir);
+
+    let (net_args, base_url): (Vec<String>, String) = if docker_ctx.running_in_docker {
+        if let Some(ref net) = docker_ctx.self_network {
+            (
+                vec!["--network".to_string(), net.clone()],
+                format!("http://{upstream_host}:{port}"),
+            )
+        } else {
+            (
+                vec!["--network".to_string(), "host".to_string()],
+                format!("http://127.0.0.1:{port}"),
+            )
+        }
+    } else if cfg!(target_os = "linux") {
+        (
+            vec!["--network".to_string(), "host".to_string()],
+            format!("http://127.0.0.1:{port}"),
+        )
+    } else {
+        (
+            vec![
+                "--add-host".to_string(),
+                "host.docker.internal:host-gateway".to_string(),
+            ],
+            format!("http://host.docker.internal:{port}"),
+        )
+    };
+
+    let mut all_rows = Vec::new();
+    for &p_len in &prompt_list {
+        for &g_len in &gen_list {
+            let result_file = tmp_dir.join("result.json");
+            let _ = std::fs::remove_file(&result_file);
+
+            let bench_args =
+                build_vllm_bench_args(&base_url, served_model_name, p_len, g_len, req);
+            let mut docker_args = vec!["run".to_string(), "--rm".to_string()];
+            docker_args.extend(net_args.iter().cloned());
+            docker_args.extend([
+                "-v".to_string(),
+                format!("{host_mount}:/bench_out"),
+                "--entrypoint".to_string(),
+                "vllm".to_string(),
+                clean_image.to_string(),
+            ]);
+            docker_args.extend(bench_args);
+
+            let mut cmd = Command::new("docker");
+            cmd.args(&docker_args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(target_os = "windows")]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+
+            let output = tokio::time::timeout(Duration::from_secs(900), cmd.output())
+                .await
+                .map_err(|_| {
+                    BenchError::Process("vllm bench serve timed out after 15 minutes".to_string())
+                })?
+                .map_err(|e| BenchError::Process(format!("Failed to spawn docker vllm bench: {e}")))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let combined = if stderr.trim().is_empty() {
+                    stdout.as_ref()
+                } else {
+                    stderr.as_ref()
+                };
+                let chars: Vec<char> = combined.chars().collect();
+                let tail: String = chars[chars.len().saturating_sub(1200)..].iter().collect();
+                return Err(BenchError::Process(format!(
+                    "vllm bench serve exited with status {:?}: {}",
+                    output.status.code(),
+                    tail.trim()
+                )));
+            }
+
+            let json_raw = std::fs::read_to_string(&result_file).map_err(|e| {
+                BenchError::Process(format!(
+                    "vllm bench serve completed but result.json was not written: {e}"
+                ))
+            })?;
+            let rows = parse_vllm_bench_json(&json_raw, p_len, g_len)?;
+            all_rows.extend(rows);
+        }
+    }
+
+    Ok(all_rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,6 +1056,9 @@ mod tests {
             basalt_spec: None,
             basalt_max_context: None,
             basalt_gpu: None,
+            vllm_num_prompts: None,
+            vllm_request_rate: None,
+            vllm_max_concurrency: None,
         };
         let args = build_llama_bench_args(&req);
         assert!(args.windows(2).any(|w| w == ["-o", "json"]));
@@ -867,6 +1168,9 @@ ggml_cuda_init: found 1 CUDA devices
             basalt_spec: Some(7),
             basalt_max_context: Some(16384),
             basalt_gpu: Some("0".into()),
+            vllm_num_prompts: None,
+            vllm_request_rate: None,
+            vllm_max_concurrency: None,
         };
 
         let args = build_basalt_bench_args(&req);
@@ -928,5 +1232,69 @@ ggml_cuda_init: found 1 CUDA devices
         assert_eq!(rows[1].stddev_ts, 1.4);
         assert_eq!(rows[1].accept_pct, Some(65.0));
         assert_eq!(rows[1].draft_len, Some(4.3));
+    }
+
+    #[test]
+    fn builds_vllm_bench_args_and_parses_result_json() {
+        let req = LlamaBenchRequest {
+            model_path: PathBuf::from("hf://Qwen/Qwen4-35B-A3B-FP8"),
+            model_id: "Qwen/Qwen4-35B-A3B-FP8".into(),
+            runtime_tag: "latest".into(),
+            prompt_sizes: vec![512],
+            gen_sizes: vec![128],
+            n_gpu_layers: vec![],
+            flash_attn: vec![],
+            cache_types_k: vec![],
+            cache_types_v: vec![],
+            threads: None,
+            batch_size: None,
+            ubatch_size: None,
+            repetitions: 1,
+            ple_path: None,
+            extra_args: vec!["--ignore-eos".into()],
+            basalt_fixtures: vec![],
+            basalt_kv: None,
+            basalt_spec: None,
+            basalt_max_context: None,
+            basalt_gpu: None,
+            vllm_num_prompts: Some(20),
+            vllm_request_rate: Some("inf".into()),
+            vllm_max_concurrency: Some(4),
+        };
+        let args = build_vllm_bench_args(
+            "http://host.docker.internal:53000",
+            "qwen4",
+            512,
+            128,
+            &req,
+        );
+        assert_eq!(&args[0..2], ["bench", "serve"]);
+        assert!(args.windows(2).any(|w| w == ["--base-url", "http://host.docker.internal:53000"]));
+        assert!(args.windows(2).any(|w| w == ["--model", "qwen4"]));
+        assert!(args.windows(2).any(|w| w == ["--num-prompts", "20"]));
+        assert!(args.windows(2).any(|w| w == ["--max-concurrency", "4"]));
+        assert!(args.iter().any(|a| a == "--ignore-eos"));
+
+        let sample = r#"{
+            "model_id": "qwen4",
+            "duration": 4.5,
+            "completed": 20,
+            "total_input_tokens": 10240,
+            "total_output_tokens": 2560,
+            "request_throughput": 4.44,
+            "input_throughput": 2275.5,
+            "output_throughput": 568.9,
+            "mean_ttft_ms": 42.3,
+            "mean_tpot_ms": 6.8
+        }"#;
+        let rows = parse_vllm_bench_json(sample, 512, 128).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].test_label, "pp512");
+        assert_eq!(rows[0].avg_ts, 2275.5);
+        assert_eq!(rows[1].test_label, "tg128");
+        assert_eq!(rows[1].avg_ts, 568.9);
+        assert_eq!(rows[1].mean_ttft_ms, Some(42.3));
+        assert_eq!(rows[1].mean_tpot_ms, Some(6.8));
+        assert_eq!(rows[1].request_throughput, Some(4.44));
     }
 }

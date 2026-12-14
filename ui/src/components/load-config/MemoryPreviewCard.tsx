@@ -8,6 +8,7 @@ interface MemoryPreviewCardProps {
   estimate: MemoryEstimate | null;
   config: LoadConfig;
   isBasalt?: boolean;
+  isVllm?: boolean;
   guardrailLevel: GuardrailLevel;
   limitDedicatedVram: boolean;
   forceOverride: boolean;
@@ -21,6 +22,7 @@ export const MemoryPreviewCard: React.FC<MemoryPreviewCardProps> = ({
   estimate,
   config,
   isBasalt = false,
+  isVllm = false,
   guardrailLevel,
   limitDedicatedVram,
   forceOverride,
@@ -50,6 +52,11 @@ export const MemoryPreviewCard: React.FC<MemoryPreviewCardProps> = ({
             Estimated Memory Breakdown
           </span>
           {estimate && <FitVerdictBadge verdict={estimate.fit_verdict} />}
+          {isVllm && (
+            <span className="apple-badge apple-badge-accent font-mono text-[10px]">
+              vLLM · PagedAttention
+            </span>
+          )}
         </div>
         {estimate ? (
           <div className="flex items-center gap-3 font-mono text-[12px] tabular-nums">
@@ -131,6 +138,7 @@ export const MemoryPreviewCard: React.FC<MemoryPreviewCardProps> = ({
           visionDisabledSavedMib={!config.enable_vision ? estimate.vision_available_mib : 0}
           mtpDisabledAvailableMib={
             !isBasalt &&
+            !isVllm &&
             !(
               config.mtp_enabled &&
               (!config.mtp_spec_type ||

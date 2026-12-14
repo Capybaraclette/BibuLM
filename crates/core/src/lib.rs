@@ -8,7 +8,9 @@ pub mod estimator;
 pub mod gguf;
 pub mod load_params;
 pub mod placement;
+pub mod safetensors;
 pub mod secrets;
+pub mod vllm;
 
 pub use basalt::{
     BasaltError, BasaltMetadata, basalt_default_kv_format, basalt_supported_kv_formats,
@@ -16,8 +18,8 @@ pub use basalt::{
 };
 pub use config::{
     AppSettings, DirectServerEntry, ExternalModelSource, ExternalSourceKind, GuardrailLevel,
-    LinkAccessPolicy, LinkConfig, canonical_file_within, data_dir_settings_default,
-    default_data_dir, discover_external_model_sources,
+    LinkAccessPolicy, LinkConfig, canonical_file_within, canonical_path_within,
+    data_dir_settings_default, default_data_dir, discover_external_model_sources,
 };
 pub use db::{
     ApiTokenRecord, BenchmarkRunRecord, Database, DbError, DownloadRecord, InstalledRuntimeRecord,
@@ -27,7 +29,7 @@ pub use estimator::{
     FitVerdict, LiveMemoryContext, MemoryEstimate, auto_fit_moe, auto_fit_moe_with_sizes,
     estimate_compute_buffer_mib, estimate_hf_file_fit, estimate_kv_cache_bytes,
     estimate_memory_usage, estimate_memory_usage_with_context, estimate_memory_usage_with_sizes,
-    estimate_vision_mib, estimate_vision_mib_from_bytes,
+    estimate_vision_mib, estimate_vision_mib_from_bytes, is_vllm_load_config,
 };
 pub use gguf::{
     DraftCompatibilityLevel, DraftCompatibilityReport, GgmlType, GgufError, GgufMetadata,
@@ -40,11 +42,17 @@ pub use load_params::{
     CliFlagValue, FlashAttentionMode, KvQuantType, LoadConfig, ModelAliasRule, MoeOffloadMode,
     ReasoningConfig, ReasoningEffort, ReasoningFormat, RopeScalingType, SamplingParams,
     ServerConfig, SplitMode, TensorOverride, apply_sampling_to_openai_body,
-    sanitize_openai_body_for_basalt, spec_type_is_native_mtp, spec_type_uses_external_draft,
+    sanitize_openai_body_for_basalt, sanitize_openai_body_for_vllm, spec_type_is_native_mtp,
+    spec_type_uses_external_draft,
 };
 pub use placement::{
     BufferAllocation, MemoryComponentBreakdown, MemoryPlacementReport, PlacementStatus,
 };
+pub use safetensors::{
+    HfSafetensorsMetadata, SafetensorsError, is_hf_safetensors_dir, parse_hf_config_json,
+    parse_hf_model_dir,
+};
+pub use vllm::{vllm_default_kv_dtype, vllm_recommended_parsers, vllm_supported_kv_dtypes};
 
 /// Current UTC timestamp formatted as RFC 3339.
 pub fn utc_now_rfc3339() -> String {

@@ -31,8 +31,16 @@ import type {
   RuntimeBackendVariant,
   RuntimeEngine,
   SystemHardwareProfile,
+  VllmPrerequisites,
 } from '../types';
-import { api, formatBytes, formatRelativeDate, hasBlackwellSm12x, isBasaltRuntime } from '../api';
+import {
+  api,
+  formatBytes,
+  formatRelativeDate,
+  hasBlackwellSm12x,
+  isBasaltRuntime,
+  isVllmRuntime,
+} from '../api';
 import { Toggle } from '../components/Toggle';
 import { PageHeader } from '../components/PageHeader';
 
@@ -102,8 +110,12 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
   const [remoteData, setRemoteData] = useState<RemoteRuntimesResponse | null>(null);
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [basaltPrereqs, setBasaltPrereqs] = useState<BasaltPrerequisites | null>(null);
+  const [vllmPrereqs, setVllmPrereqs] = useState<VllmPrerequisites | null>(null);
   const [loadingPrereqs, setLoadingPrereqs] = useState(false);
   const [showPrereqGuide, setShowPrereqGuide] = useState(false);
+  const [customVllmImage, setCustomVllmImage] = useState('');
+  const [customVllmBackend, setCustomVllmBackend] = useState<'vllm-cuda' | 'vllm-rocm'>('vllm-cuda');
+  const [registeringVllm, setRegisteringVllm] = useState(false);
   const [guideOs, setGuideOs] = useState<'windows' | 'linux' | 'macos'>(() =>
     typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('linux')
       ? 'linux'
@@ -154,11 +166,29 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
     }
   }, [engineTab, selectedPeer?.node_id, selectedPeer?.allow_remote_manage]);
 
+  const refreshVllmPrereqs = useCallback(async () => {
+    if (engineTab !== 'vllm') return;
+    if (selectedPeer && !selectedPeer.allow_remote_manage) return;
+    setLoadingPrereqs(true);
+    try {
+      const res = selectedPeer
+        ? await api.remoteCheckVllmPrerequisites(selectedPeer.node_id)
+        : await api.checkVllmPrerequisites();
+      setVllmPrereqs(res);
+    } catch {
+      setVllmPrereqs(null);
+    } finally {
+      setLoadingPrereqs(false);
+    }
+  }, [engineTab, selectedPeer?.node_id, selectedPeer?.allow_remote_manage]);
+
   useEffect(() => {
     if (engineTab === 'basalt') {
       refreshBasaltPrereqs();
+    } else if (engineTab === 'vllm') {
+      refreshVllmPrereqs();
     }
-  }, [engineTab, refreshBasaltPrereqs]);
+  }, [engineTab, refreshBasaltPrereqs, refreshVllmPrereqs]);
 
   const loadDataForTarget = useCallback(async () => {
     setInstallError(null);
@@ -325,12 +355,28 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
     }
   };
 
+  const handleRegisterCustomVllm = async () => {
+    const img = customVllmImage.trim();
+    if (!img || registeringVllm) return;
+    setRegisteringVllm(true);
+    setInstallError(null);
+    try {
+      await api.registerCustomVllmImage(`vLLM (${img})`, img, customVllmBackend);
+      setCustomVllmImage('');
+      await onRefreshInstalled();
+    } catch (e) {
+      setInstallError(String(e));
+    } finally {
+      setRegisteringVllm(false);
+    }
+  };
+
   return (
     <div className="h-full flex flex-col overflow-hidden">
       <PageHeader
         icon={<Activity className="w-4 h-4" />}
         title="Runtime Manager"
-        subtitle="Download official ggml-org/llama.cpp builds or jesdga95/basalt (Blackwell sm120/121) locally or on a linked server."
+        subtitle="Manage llama.cpp (GGUF), jesdga95/basalt (.basalt sm120/121), or vLLM Docker images (Safetensors / HF)."
         actions={
           <>
             {!isRemote && (
@@ -554,10 +600,16 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                               </span>
                               <span
                                 className={`apple-badge font-mono text-[10px] ${
-                                  isBasaltRuntime(rt) ? 'apple-badge-accent' : ''
+                                  isBasaltRuntime(rt) || isVllmRuntime(rt)
+                                    ? 'apple-badge-accent'
+                                    : ''
                                 }`}
                               >
-                                {isBasaltRuntime(rt) ? 'basalt' : 'llama.cpp'}
+                                {isVllmRuntime(rt)
+                                  ? 'vllm'
+                                  : isBasaltRuntime(rt)
+                                    ? 'basalt'
+                                    : 'llama.cpp'}
                               </span>
                               <span className="apple-badge font-mono text-[10px]">{rt.tag}</span>
                               {rt.is_custom && (
@@ -585,7 +637,7 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                                 Set Active
                               </button>
                             )}
-                            {!isRemote && (
+                            {!isRemote && !isVllmRuntime(rt) && (
                               <button
                                 type="button"
                                 onClick={() => api.revealInExplorer(rt.install_dir)}
@@ -644,6 +696,15 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                           </span>
                         )}
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setEngineTab('vllm')}
+                        className={`apple-segmented-item ${
+                          engineTab === 'vllm' ? 'apple-segmented-item-active' : ''
+                        }`}
+                      >
+                        <span>vLLM (Docker · Safetensors)</span>
+                      </button>
                     </div>
                   </div>
                   {!isRemote && blackwell.matched && engineTab === 'basalt' && (
@@ -652,6 +713,133 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                     </span>
                   )}
                 </div>
+
+                {engineTab === 'vllm' && (
+                  <div className="bibulm-card p-3.5 space-y-3 text-[12px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Terminal className="w-4 h-4 text-[var(--accent-text)]" />
+                        <span className="font-semibold text-[var(--label-primary)]">
+                          vLLM Docker Prerequisites ({selectedPeer ? selectedPeer.device_name : 'This Machine'})
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={refreshVllmPrereqs}
+                        disabled={loadingPrereqs}
+                        className="bibulm-btn-secondary h-7 px-2.5 text-[11px]"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${loadingPrereqs ? 'animate-spin' : ''}`} />
+                        <span>Re-check Docker</span>
+                      </button>
+                    </div>
+
+                    {vllmPrereqs ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {vllmPrereqs.docker_found ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-[var(--signal-red)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">Docker CLI</div>
+                            <div className="text-[var(--label-secondary)] font-mono truncate">
+                              {vllmPrereqs.docker_version ?? 'Not installed'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {vllmPrereqs.docker_running ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-[var(--signal-red)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">Docker Daemon</div>
+                            <div className="text-[var(--label-secondary)] font-mono truncate">
+                              {vllmPrereqs.docker_running
+                                ? `Running (${vllmPrereqs.docker_os_type ?? 'linux'})`
+                                : 'Daemon not running'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {vllmPrereqs.nvidia_gpu_ready || vllmPrereqs.rocm_gpu_ready ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5 text-[var(--signal-amber)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">Container GPU</div>
+                            <div className="text-[var(--label-secondary)] font-mono truncate">
+                              {vllmPrereqs.nvidia_gpu_ready
+                                ? 'NVIDIA CUDA Ready'
+                                : vllmPrereqs.rocm_gpu_ready
+                                  ? 'AMD ROCm Ready'
+                                  : 'Check Container Toolkit'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0 mt-0.5" />
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">Execution Mode</div>
+                            <div className="text-[var(--label-secondary)] font-mono truncate">
+                              {vllmPrereqs.running_in_docker ? 'Docker sibling' : 'Host Docker'}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : loadingPrereqs ? (
+                      <div className="text-[11px] text-[var(--label-secondary)] flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Inspecting Docker daemon &amp; GPU runtime…</span>
+                      </div>
+                    ) : null}
+
+                    {vllmPrereqs?.detail && (
+                      <div className="text-[11px] text-[var(--label-secondary)] apple-card-inset px-3 py-2 font-mono">
+                        {vllmPrereqs.detail}
+                      </div>
+                    )}
+
+                    {!isRemote && (
+                      <div className="pt-2 border-t border-[var(--border-hairline)] flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] text-[var(--label-secondary)] font-medium">
+                          Register Custom vLLM Image:
+                        </span>
+                        <input
+                          value={customVllmImage}
+                          onChange={(e) => setCustomVllmImage(e.target.value)}
+                          placeholder="e.g. vllm/vllm-openai:v0.35.0 or vllm/vllm-openai:qwen4"
+                          className="flex-1 min-w-[220px] bibulm-input h-7 font-mono text-[11px]"
+                        />
+                        <select
+                          value={customVllmBackend}
+                          onChange={(e) =>
+                            setCustomVllmBackend(e.target.value as 'vllm-cuda' | 'vllm-rocm')
+                          }
+                          className="apple-select h-7 text-[11px] font-mono"
+                        >
+                          <option value="vllm-cuda">vllm-cuda</option>
+                          <option value="vllm-rocm">vllm-rocm</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={handleRegisterCustomVllm}
+                          disabled={!customVllmImage.trim() || registeringVllm}
+                          className="bibulm-btn-secondary h-7 px-3 text-[11px]"
+                        >
+                          {registeringVllm ? 'Adding…' : 'Register Image'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {engineTab === 'basalt' && (
                   <div className="bibulm-card p-3.5 space-y-3 text-[12px]">
@@ -910,10 +1098,12 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                   <div className="bibulm-card py-12 flex flex-col items-center gap-2 text-[12px] text-[var(--label-secondary)]">
                     <Loader2 className="w-5 h-5 animate-spin text-[var(--accent)]" />
                     <span>
-                      Fetching latest builds from{' '}
-                      {engineTab === 'basalt'
-                        ? 'github.com/jesdga95/basalt'
-                        : 'github.com/ggml-org/llama.cpp'}
+                      Fetching latest {engineTab === 'vllm' ? 'Docker images & ' : ''}builds from{' '}
+                      {engineTab === 'vllm'
+                        ? 'vllm-project/vllm'
+                        : engineTab === 'basalt'
+                          ? 'github.com/jesdga95/basalt'
+                          : 'github.com/ggml-org/llama.cpp'}
                       …
                     </span>
                   </div>
@@ -979,8 +1169,14 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                                     <>
                                       <Download className="w-3.5 h-3.5" />
                                       <span>
-                                        {selectedPeer ? 'Install on Server' : 'Install'}{' '}
-                                        {formatBytes(v.total_size_bytes)}
+                                        {selectedPeer
+                                          ? 'Install on Server'
+                                          : v.backend.startsWith('vllm')
+                                            ? 'Pull Docker Image'
+                                            : 'Install'}{' '}
+                                        {v.total_size_bytes > 0
+                                          ? formatBytes(v.total_size_bytes)
+                                          : ''}
                                       </span>
                                     </>
                                   )}
@@ -1017,7 +1213,13 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                 ) : (
                   <div className="bibulm-card py-10 px-4 text-center space-y-2 text-[12px] text-[var(--label-secondary)]">
                     <div>
-                      No matching {engineTab === 'basalt' ? 'Basalt' : 'llama.cpp'} releases found from GitHub.
+                      No matching{' '}
+                      {engineTab === 'vllm'
+                        ? 'vLLM'
+                        : engineTab === 'basalt'
+                          ? 'Basalt'
+                          : 'llama.cpp'}{' '}
+                      releases found from GitHub.
                     </div>
                     <button
                       type="button"

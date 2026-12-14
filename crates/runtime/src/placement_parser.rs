@@ -129,7 +129,76 @@ pub fn parse_placement_line(report: &mut MemoryPlacementReport, raw_line: &str) 
         changed |= upsert_buffer(&mut report.model_buffers, alloc);
     }
 
+    // 5c. vLLM v0/v1 engine memory lines:
+    //     `Model loading took 15.23 GiB and 4.12 seconds`
+    //     `Available KV cache memory: 4.82 GiB`
+    //     `Graph capturing finished in 3 secs, took 0.65 GiB`
+    if parse_vllm_placement_line(report, line, &lower) {
+        changed = true;
+    }
+
     changed
+}
+
+fn parse_vllm_placement_line(
+    report: &mut MemoryPlacementReport,
+    line: &str,
+    lower: &str,
+) -> bool {
+    if lower.contains("model loading took")
+        && let Some(mib) = parse_labelled_mib(line, "model loading took")
+    {
+        return upsert_buffer(
+            &mut report.model_buffers,
+            BufferAllocation {
+                backend: "CUDA".to_string(),
+                is_gpu: true,
+                size_mib: mib,
+            },
+        );
+    }
+    if lower.contains("available kv cache memory:")
+        && let Some(mib) = parse_labelled_mib(line, "available kv cache memory:")
+        && mib > 0.0
+    {
+        return upsert_buffer(
+            &mut report.kv_buffers,
+            BufferAllocation {
+                backend: "CUDA_KV".to_string(),
+                is_gpu: true,
+                size_mib: mib,
+            },
+        );
+    }
+    if (lower.contains("graph capturing finished") || lower.contains("cudagraph"))
+        && lower.contains("took")
+        && let Some(mib) = parse_labelled_mib(line, "took")
+        && mib > 0.0
+    {
+        return upsert_buffer(
+            &mut report.compute_buffers,
+            BufferAllocation {
+                backend: "CUDA_GRAPH".to_string(),
+                is_gpu: true,
+                size_mib: mib,
+            },
+        );
+    }
+    if lower.contains("cpu offload")
+        && let Some(mib) = parse_labelled_mib(line, "cpu offload:")
+            .or_else(|| parse_labelled_mib(line, "cpu offload"))
+        && mib > 0.0
+    {
+        return upsert_buffer(
+            &mut report.model_buffers,
+            BufferAllocation {
+                backend: "CPU".to_string(),
+                is_gpu: false,
+                size_mib: mib,
+            },
+        );
+    }
+    false
 }
 
 fn parse_basalt_placed_line(line: &str) -> Option<BufferAllocation> {
@@ -440,5 +509,19 @@ alloc_compute_meta:  CUDA0 compute buffer size =  110.25 MiB\n";
         assert!((report.cpu_model_mib() - 1.9 * 1024.0).abs() < 0.1);
         assert!((report.gpu_model_mib() - 11.5 * 1024.0).abs() < 0.1);
         assert_eq!(report.status(), PlacementStatus::HybridGpuCpu);
+    }
+
+    #[test]
+    fn parses_vllm_startup_memory_logs() {
+        let log = "\
+INFO 12-14 08:12:01 model_runner.py:1123] Model loading took 15.25 GiB and 4.10 seconds
+INFO 12-14 08:12:05 gpu_executor.py:121] Available KV cache memory: 5.50 GiB
+INFO 12-14 08:12:08 model_runner.py:1430] Graph capturing finished in 3 secs, took 0.75 GiB
+";
+        let report = parse_placement_logs(log);
+        assert!((report.gpu_model_mib() - 15.25 * 1024.0).abs() < 0.5);
+        assert!((report.gpu_kv_mib() - 5.50 * 1024.0).abs() < 0.5);
+        assert!((report.gpu_compute_mib() - 0.75 * 1024.0).abs() < 0.5);
+        assert_eq!(report.status(), PlacementStatus::GpuOnly);
     }
 }

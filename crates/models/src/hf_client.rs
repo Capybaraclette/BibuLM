@@ -1,10 +1,11 @@
+use crate::library::LocalModelEntry;
 use bibulm_core::{
     FitVerdict, estimate_hf_file_fit, infer_quant_from_filename, is_ple_companion_path,
-    parse_split_shard_pattern,
+    parse_hf_config_json, parse_split_shard_pattern,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const HF_API_BASE: &str = "https://huggingface.co/api";
@@ -24,6 +25,7 @@ pub enum HfModelFormat {
     #[default]
     Gguf,
     Basalt,
+    Safetensors,
     All,
 }
 
@@ -186,25 +188,31 @@ pub async fn search_hf_models_by_format(
         HfModelFormat::Basalt => {
             query_hf_models(query, sort, "basalt", extra_filter, limit, hf_token).await
         }
+        HfModelFormat::Safetensors => {
+            query_hf_models(query, sort, "safetensors", extra_filter, limit, hf_token).await
+        }
         HfModelFormat::All => {
-            let per = (limit / 2).max(10);
-            let (gguf_res, basalt_res) = tokio::join!(
+            let per = (limit / 3).max(8);
+            let (gguf_res, basalt_res, st_res) = tokio::join!(
                 query_hf_models(query, sort, "gguf", extra_filter, per, hf_token),
                 query_hf_models(query, sort, "basalt", extra_filter, per, hf_token),
+                query_hf_models(query, sort, "safetensors", extra_filter, per, hf_token),
             );
             let mut merged = gguf_res?;
-            if let Ok(basalt_list) = basalt_res {
-                let mut seen: std::collections::HashSet<String> =
-                    merged.iter().map(|m| m.repo_id.clone()).collect();
-                for item in basalt_list {
+            let mut seen: std::collections::HashSet<String> =
+                merged.iter().map(|m| m.repo_id.clone()).collect();
+            for list in [basalt_res, st_res].into_iter().flatten() {
+                for item in list {
                     if seen.insert(item.repo_id.clone()) {
                         merged.push(item);
                     }
                 }
             }
             match sort {
-                HfSortOrder::MostDownloads => merged.sort_by(|a, b| b.downloads.cmp(&a.downloads)),
-                HfSortOrder::MostLikes => merged.sort_by(|a, b| b.likes.cmp(&a.likes)),
+                HfSortOrder::MostDownloads => {
+                    merged.sort_by_key(|a| std::cmp::Reverse(a.downloads))
+                }
+                HfSortOrder::MostLikes => merged.sort_by_key(|a| std::cmp::Reverse(a.likes)),
                 HfSortOrder::RecentlyUpdated => {
                     merged.sort_by(|a, b| b.last_modified.cmp(&a.last_modified))
                 }
@@ -329,7 +337,7 @@ pub async fn get_hf_model_detail(
         summary.capabilities.reasoning = true;
     }
 
-    let (quant_options, mmproj_files, ple_files) = group_gguf_tree(
+    let (mut quant_options, mmproj_files, ple_files) = group_gguf_tree(
         repo_id,
         &tree_entries,
         summary.capabilities.moe,
@@ -337,8 +345,20 @@ pub async fn get_hf_model_detail(
         avail_ram_bytes,
     );
 
+    if let Some(st_opt) = build_safetensors_quant_option(
+        repo_id,
+        &tree_entries,
+        summary.capabilities.moe,
+        avail_vram_bytes,
+        avail_ram_bytes,
+    ) {
+        quant_options.push(st_opt);
+    }
+
     if quant_options.iter().any(|q| q.format == "basalt") {
         summary.format = "basalt".to_string();
+    } else if quant_options.iter().all(|q| q.format == "safetensors") && !quant_options.is_empty() {
+        summary.format = "safetensors".to_string();
     }
     if !mmproj_files.is_empty() {
         summary.capabilities.vision = true;
@@ -350,6 +370,127 @@ pub async fn get_hf_model_detail(
         quant_options,
         mmproj_files,
         ple_files,
+    })
+}
+
+/// Inspects an arbitrary HuggingFace repository ID (`org/model`) for direct execution with vLLM,
+/// fetching `config.json`, optional `tokenizer_config.json`, and safetensors shard sizes from HF Hub.
+pub async fn inspect_hf_repo_for_vllm(
+    repo_id: &str,
+    hf_token: Option<&str>,
+) -> Result<LocalModelEntry, HfError> {
+    let clean_repo = repo_id
+        .trim()
+        .strip_prefix("hf://")
+        .unwrap_or_else(|| repo_id.trim())
+        .trim_matches('/');
+    let client = build_client()?;
+    let auth = hf_token.map(str::trim).filter(|s| !s.is_empty());
+
+    let cfg_url = format!("{HF_WEB_BASE}/{clean_repo}/resolve/main/config.json");
+    let mut cfg_req = client.get(&cfg_url);
+    if let Some(t) = auth {
+        cfg_req = cfg_req.bearer_auth(t);
+    }
+    let cfg_resp = cfg_req.send().await?;
+    if !cfg_resp.status().is_success() {
+        return Err(HfError::ApiStatus {
+            status: cfg_resp.status().as_u16(),
+            body: cfg_resp.text().await.unwrap_or_default(),
+        });
+    }
+    let cfg_val: serde_json::Value = cfg_resp.json().await?;
+
+    let tree_url = format!("{HF_API_BASE}/models/{clean_repo}/tree/main?recursive=true");
+    let mut tree_req = client.get(&tree_url);
+    if let Some(t) = auth {
+        tree_req = tree_req.bearer_auth(t);
+    }
+    let tree_entries: Vec<RawHfTreeEntry> = match tree_req.send().await {
+        Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    let tok_url = format!("{HF_WEB_BASE}/{clean_repo}/resolve/main/tokenizer_config.json");
+    let mut tok_req = client.get(&tok_url);
+    if let Some(t) = auth {
+        tok_req = tok_req.bearer_auth(t);
+    }
+    let chat_template = match tok_req.send().await {
+        Ok(r) if r.status().is_success() => r
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| {
+                v.get("chat_template")
+                    .and_then(|ct| ct.as_str())
+                    .map(|s| s.chars().take(65536).collect::<String>())
+            }),
+        _ => None,
+    };
+
+    let safetensor_entries: Vec<&RawHfTreeEntry> = tree_entries
+        .iter()
+        .filter(|e| {
+            e.entry_type == "file"
+                && e.path.to_ascii_lowercase().ends_with(".safetensors")
+                && !e.path.contains('/')
+        })
+        .collect();
+    let total_size_bytes: u64 = safetensor_entries
+        .iter()
+        .map(|e| e.lfs.as_ref().and_then(|l| l.size).unwrap_or(e.size))
+        .sum();
+    let shard_count = safetensor_entries.len().max(1);
+
+    let mut meta = parse_hf_config_json(clean_repo, &cfg_val, total_size_bytes, chat_template);
+    meta.shard_count = shard_count;
+    let gguf_meta = meta.to_gguf_metadata();
+    let routed_expert_layers = gguf_meta.tensor_summary.routed_expert_layer_count();
+    let mtp_bytes = gguf_meta.tensor_summary.total_mtp_bytes();
+    let mtp_layer_count = meta
+        .nextn_predict_layers
+        .unwrap_or(if meta.has_mtp { 1 } else { 0 });
+    let chat_template_preview = meta
+        .chat_template
+        .as_deref()
+        .map(|t| t.chars().take(4000).collect());
+
+    Ok(LocalModelEntry {
+        id: clean_repo.to_string(),
+        display_name: clean_repo.to_string(),
+        format: "vllm_hf".to_string(),
+        path: PathBuf::from(format!("hf://{clean_repo}")),
+        source: Some("HuggingFace".to_string()),
+        shard_count,
+        mmproj_path: None,
+        mmproj_size_bytes: (meta.vision_bytes > 0).then_some(meta.vision_bytes),
+        ple_path: None,
+        ple_size_bytes: None,
+        size_bytes: total_size_bytes,
+        architecture: meta.architecture,
+        quantization: meta.quantization,
+        parameter_count: meta.parameter_count,
+        is_moe: meta.is_moe,
+        expert_count: meta.expert_count,
+        expert_used_count: meta.expert_used_count,
+        routed_expert_layers,
+        has_mtp: meta.has_mtp,
+        mtp_layer_count,
+        mtp_bytes,
+        layer_count: meta.layer_count,
+        head_count: meta.head_count,
+        head_count_kv: meta.head_count_kv,
+        max_context_length: meta.context_length,
+        supports_reasoning: meta.supports_reasoning,
+        supports_reasoning_effort: meta.supports_reasoning_effort,
+        supports_enable_thinking: meta.supports_enable_thinking,
+        supports_tools: meta.supports_tools,
+        supports_vision: meta.has_vision,
+        is_embedding: meta.is_embedding,
+        has_chat_template: meta.chat_template.is_some(),
+        chat_template_preview,
+        gguf: Some(gguf_meta),
     })
 }
 
@@ -378,10 +519,16 @@ fn raw_to_summary(raw: RawHfModel) -> HfModelSummary {
     let capabilities = detect_capabilities(&raw.id, &raw.tags, architecture.as_deref());
     let has_basalt_tag = raw.tags.iter().any(|t| t.eq_ignore_ascii_case("basalt"));
     let has_gguf_tag = raw.tags.iter().any(|t| t.eq_ignore_ascii_case("gguf"));
+    let has_safetensors_tag = raw
+        .tags
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("safetensors"));
     let format = if has_basalt_tag
         || (!has_gguf_tag && raw.id.to_ascii_lowercase().ends_with("-basalt"))
     {
         "basalt".to_string()
+    } else if has_safetensors_tag && !has_gguf_tag {
+        "safetensors".to_string()
     } else {
         "gguf".to_string()
     };
@@ -564,6 +711,100 @@ fn group_gguf_tree(
     ple_files.sort_by_key(|f| f.size_bytes);
 
     (quants, mmproj_files, ple_files)
+}
+
+fn build_safetensors_quant_option(
+    repo_id: &str,
+    entries: &[RawHfTreeEntry],
+    is_moe: bool,
+    avail_vram_bytes: u64,
+    avail_ram_bytes: u64,
+) -> Option<HfQuantOption> {
+    let mut has_config = false;
+    let mut shard_count = 0usize;
+    let mut files = Vec::new();
+    let mut total_size_bytes = 0u64;
+
+    for entry in entries {
+        if entry.entry_type != "file" || entry.path.contains('/') {
+            continue;
+        }
+        let low = entry.path.to_ascii_lowercase();
+        if low == "config.json" {
+            has_config = true;
+        }
+        let is_st = low.ends_with(".safetensors");
+        let is_support = low.ends_with(".json")
+            || low.ends_with(".jinja")
+            || low.ends_with(".model")
+            || low.ends_with(".tiktoken")
+            || low.ends_with(".txt")
+            || low.ends_with(".py");
+        if !is_st && !is_support {
+            continue;
+        }
+        if low.starts_with("pytorch_model")
+            || low.starts_with("flax_model")
+            || low.starts_with("tf_model")
+            || low.starts_with("rust_model")
+        {
+            continue;
+        }
+        if is_st {
+            shard_count += 1;
+        }
+        let size_bytes = entry
+            .lfs
+            .as_ref()
+            .and_then(|l| l.size)
+            .unwrap_or(entry.size);
+        let sha256 = entry.lfs.as_ref().and_then(|l| l.oid.clone());
+        total_size_bytes = total_size_bytes.saturating_add(size_bytes);
+        files.push(HfDownloadFile {
+            path: entry.path.clone(),
+            file_name: entry.path.clone(),
+            url: format!(
+                "{HF_WEB_BASE}/{repo_id}/resolve/main/{}",
+                encode_path_segments(&entry.path)
+            ),
+            size_bytes,
+            sha256,
+        });
+    }
+
+    if !has_config || shard_count == 0 {
+        return None;
+    }
+    files.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+
+    let low_repo = repo_id.to_ascii_lowercase();
+    let quantization = if low_repo.contains("nvfp4") {
+        "NVFP4".to_string()
+    } else if low_repo.contains("mxfp4") {
+        "MXFP4".to_string()
+    } else if low_repo.contains("fp8") {
+        "FP8".to_string()
+    } else if low_repo.contains("awq") {
+        "AWQ".to_string()
+    } else if low_repo.contains("gptq") {
+        "GPTQ".to_string()
+    } else {
+        "SAFETENSORS".to_string()
+    };
+
+    let fit_verdict =
+        estimate_hf_file_fit(total_size_bytes, is_moe, avail_vram_bytes, avail_ram_bytes);
+
+    Some(HfQuantOption {
+        id: format!("safetensors:{repo_id}"),
+        label: format!("{quantization} · {shard_count} shard(s) (vLLM)"),
+        format: "safetensors".to_string(),
+        quantization,
+        total_size_bytes,
+        shard_count,
+        files,
+        fit_verdict,
+    })
 }
 
 fn format_param_count(total: u64) -> String {

@@ -48,6 +48,7 @@ import type {
   ServerLogEntry,
   SystemHardwareProfile,
   TelemetrySnapshot,
+  VllmPrerequisites,
 } from './types';
 
 export const api = {
@@ -150,6 +151,8 @@ export const api = {
       targetVramBytes: targetVramBytes ?? null,
       targetRamBytes: targetRamBytes ?? null,
     }),
+  inspectHfRepoForVllm: (repoId: string) =>
+    invoke<LocalModelEntry>('inspect_hf_repo_for_vllm_cmd', { repoId }),
   enqueueModelDownload: (title: string, repoId: string, files: HfDownloadFile[]) =>
     invoke<DownloadJobState>('enqueue_model_download', { title, repoId, files }),
   listDownloads: () => invoke<DownloadJobState[]>('list_downloads'),
@@ -163,11 +166,19 @@ export const api = {
     invoke<LlamaRelease[]>('fetch_github_releases', { engine: engine ?? 'llama.cpp' }),
   checkBasaltPrerequisites: () =>
     invoke<BasaltPrerequisites>('check_basalt_prerequisites_cmd'),
+  checkVllmPrerequisites: () =>
+    invoke<VllmPrerequisites>('check_vllm_prerequisites_cmd'),
   listInstalledRuntimes: () => invoke<InstalledRuntimeRecord[]>('list_installed_runtimes'),
   installRuntime: (variant: RuntimeBackendVariant, releaseNotes: string | null) =>
     invoke<InstalledRuntimeRecord>('install_runtime', { variant, releaseNotes }),
   registerCustomRuntime: (displayName: string, path: string) =>
     invoke<InstalledRuntimeRecord>('register_custom_runtime_cmd', { displayName, path }),
+  registerCustomVllmImage: (displayName: string, image: string, backend?: string) =>
+    invoke<InstalledRuntimeRecord>('register_custom_vllm_image_cmd', {
+      displayName,
+      image,
+      backend: backend ?? null,
+    }),
   uninstallRuntime: (id: string) => invoke<void>('uninstall_runtime_cmd', { id }),
   setActiveRuntime: (runtimeId: string) =>
     invoke<AppSettings>('set_active_runtime', { runtimeId }),
@@ -259,6 +270,15 @@ export const api = {
     }),
   remoteCheckBasaltPrerequisites: (peerId: string) =>
     invoke<BasaltPrerequisites>('remote_check_basalt_prerequisites', { peerId }),
+  remoteCheckVllmPrerequisites: (peerId: string) =>
+    invoke<VllmPrerequisites>('remote_check_vllm_prerequisites', { peerId }),
+  remoteDiscoverRuntimeFlags: (peerId: string, runtimeId?: string | null) =>
+    invoke<DiscoveredCliFlag[]>('remote_discover_runtime_flags', {
+      peerId,
+      runtimeId: runtimeId ?? null,
+    }),
+  remoteInspectHfRepoForVllm: (peerId: string, repoId: string) =>
+    invoke<LocalModelEntry>('remote_inspect_hf_repo_for_vllm', { peerId, repoId }),
   remoteInstallRuntime: (
     peerId: string,
     variant: RuntimeBackendVariant,
@@ -444,6 +464,59 @@ export function isBasaltRuntime(
   );
 }
 
+export function isVllmRuntime(
+  rt?: { backend?: string | null; server_exe?: string | null; id?: string | null } | null,
+): boolean {
+  if (!rt) return false;
+  const backend = (rt.backend ?? '').toLowerCase();
+  const exe = (rt.server_exe ?? '').toLowerCase();
+  const id = (rt.id ?? '').toLowerCase();
+  return (
+    backend.startsWith('vllm') ||
+    id.startsWith('vllm-') ||
+    exe.startsWith('docker://')
+  );
+}
+
+export function isVllmModel(
+  model?: { format?: string | null; path?: string | null } | null,
+): boolean {
+  if (!model) return false;
+  const fmt = (model.format ?? '').toLowerCase();
+  const p = (model.path ?? '').toLowerCase();
+  return fmt === 'safetensors' || fmt === 'vllm_hf' || p.startsWith('hf://');
+}
+
+export function getVllmKvOptions(architecture?: string | null): {
+  defaultKv: string;
+  options: { value: string; label: string }[];
+} {
+  const arch = (architecture ?? '').trim().toLowerCase();
+  if (arch.startsWith('qwen4')) {
+    return {
+      defaultKv: 'nvfp4',
+      options: [
+        { value: 'nvfp4', label: 'nvfp4 (Qwen4 FP4 recommended)' },
+        { value: 'fp8', label: 'fp8' },
+        { value: 'fp8_e4m3', label: 'fp8_e4m3' },
+        { value: 'auto', label: 'auto (model dtype)' },
+        { value: 'bfloat16', label: 'bfloat16' },
+      ],
+    };
+  }
+  return {
+    defaultKv: 'auto',
+    options: [
+      { value: 'auto', label: 'auto (model dtype)' },
+      { value: 'fp8', label: 'fp8 (half KV VRAM)' },
+      { value: 'fp8_e4m3', label: 'fp8_e4m3' },
+      { value: 'fp8_e5m2', label: 'fp8_e5m2' },
+      { value: 'nvfp4', label: 'nvfp4 (Blackwell / Hopper FP4)' },
+      { value: 'bfloat16', label: 'bfloat16' },
+    ],
+  };
+}
+
 export function getBasaltKvOptions(architecture?: string | null): {
   defaultKv: string;
   options: { value: string; label: string }[];
@@ -543,19 +616,73 @@ export function defaultLoadConfigForModel(
   settings?: AppSettings | null,
 ): LoadConfig {
   const isBasalt = model.format === 'basalt' || model.path.toLowerCase().endsWith('.basalt');
+  const isVllm = isVllmModel(model);
   const maxCtx = model.max_context_length ?? 32768;
+  const arch = (model.architecture ?? '').toLowerCase();
+  const vllmFlags: LoadConfig['cli_flags'] = {};
+  if (isVllm) {
+    vllmFlags['--gpu-memory-utilization'] = { kind: 'value', value: '0.90' };
+    vllmFlags['--enable-prefix-caching'] = { kind: 'flag', value: true };
+    vllmFlags['--trust-remote-code'] = { kind: 'flag', value: true };
+    if (arch.startsWith('qwen4')) {
+      vllmFlags['--kv-cache-dtype'] = { kind: 'value', value: 'nvfp4' };
+      vllmFlags['--attention-config.indexer_kv_dtype'] = { kind: 'value', value: 'fp8' };
+      if (model.supports_reasoning) {
+        vllmFlags['--reasoning-parser'] = { kind: 'value', value: 'qwen4' };
+      }
+      if (model.supports_tools) {
+        vllmFlags['--enable-auto-tool-choice'] = { kind: 'flag', value: true };
+        vllmFlags['--tool-call-parser'] = { kind: 'value', value: 'qwen4' };
+      }
+      if (model.has_mtp) {
+        vllmFlags['--speculative-config'] = {
+          kind: 'value',
+          value: JSON.stringify({
+            method: 'mtp',
+            num_speculative_tokens: 3,
+            index_share_for_mtp_iteration: true,
+          }),
+        };
+      }
+    } else if (arch.startsWith('qwen3')) {
+      if (model.supports_reasoning) {
+        vllmFlags['--reasoning-parser'] = { kind: 'value', value: 'qwen3' };
+      }
+      if (model.supports_tools) {
+        vllmFlags['--enable-auto-tool-choice'] = { kind: 'flag', value: true };
+        vllmFlags['--tool-call-parser'] = { kind: 'value', value: 'qwen3_xml' };
+      }
+    } else if (arch.startsWith('gemma4')) {
+      if (model.supports_reasoning) {
+        vllmFlags['--reasoning-parser'] = { kind: 'value', value: 'gemma4' };
+      }
+      if (model.supports_tools) {
+        vllmFlags['--enable-auto-tool-choice'] = { kind: 'flag', value: true };
+        vllmFlags['--tool-call-parser'] = { kind: 'value', value: 'gemma4' };
+      }
+    } else if (arch.startsWith('deepseek')) {
+      if (model.supports_reasoning) {
+        vllmFlags['--reasoning-parser'] = { kind: 'value', value: 'deepseek_r1' };
+      }
+      if (model.supports_tools) {
+        vllmFlags['--enable-auto-tool-choice'] = { kind: 'flag', value: true };
+        vllmFlags['--tool-call-parser'] = { kind: 'value', value: 'deepseek_v3' };
+      }
+    }
+  }
   return {
     model_path: model.path,
     model_alias: model.id,
+    engine: isVllm ? 'vllm' : isBasalt ? 'basalt' : null,
     runtime_id: null,
-    enable_vision: isBasalt ? model.supports_vision : Boolean(model.mmproj_path),
+    enable_vision: isBasalt || isVllm ? model.supports_vision : Boolean(model.mmproj_path),
     mmproj_path: model.mmproj_path,
     offload_mmproj: true,
     ple_path: model.ple_path ?? null,
-    ctx_size: isBasalt ? Math.min(8192, maxCtx) : Math.min(16384, maxCtx),
+    ctx_size: isVllm ? Math.min(65536, maxCtx) : isBasalt ? Math.min(8192, maxCtx) : Math.min(16384, maxCtx),
     batch_size: 2048,
     ubatch_size: 512,
-    parallel_slots: 1,
+    parallel_slots: isVllm ? 8 : 1,
     unified_kv_cache: true,
     cache_ram_mib: null,
     context_shift: null,
@@ -572,8 +699,8 @@ export function defaultLoadConfigForModel(
     tensor_split: null,
     offload_kv_cache: settings?.default_offload_kv_cache ?? true,
     flash_attention: 'on',
-    cache_type_k: isBasalt ? null : 'q8_0',
-    cache_type_v: isBasalt ? null : 'q8_0',
+    cache_type_k: isBasalt || isVllm ? null : 'q8_0',
+    cache_type_v: isBasalt || isVllm ? null : 'q8_0',
     use_mmap: true,
     use_mlock: false,
     direct_io: false,
@@ -603,7 +730,7 @@ export function defaultLoadConfigForModel(
     draft_p_min: null,
     seed: null,
     embeddings: model.is_embedding,
-    cli_flags: {},
+    cli_flags: vllmFlags,
     extra_args: [],
     custom_cli_args: null,
     sampling_defaults: null,

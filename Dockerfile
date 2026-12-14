@@ -18,10 +18,13 @@ COPY src-tauri ./src-tauri
 RUN cargo build --release -p bibulm-cli \
     && mkdir -p /out && cp target/release/bibulm /out/bibulm
 
+FROM docker:27-cli AS docker-cli
+
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libgomp1 libssl3 libvulkan1 curl \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=rust-builder /out/bibulm /usr/local/bin/bibulm
 COPY --from=go-builder /out/bibulm-linkd /usr/local/bin/bibulm-linkd
 

@@ -639,6 +639,25 @@ pub fn estimate_memory_usage_with_context(
     estimate_memory_usage_with_sizes(meta, config, live_ctx, guardrail, None, None)
 }
 
+pub fn is_vllm_load_config(meta: &GgufMetadata, config: &LoadConfig) -> bool {
+    if config.engine.as_deref() == Some("vllm") {
+        return true;
+    }
+    if config
+        .runtime_id
+        .as_deref()
+        .is_some_and(|r| r.to_ascii_lowercase().starts_with("vllm"))
+    {
+        return true;
+    }
+    let cfg_path_str = config.model_path.to_string_lossy();
+    let meta_path_str = meta.path.to_string_lossy();
+    cfg_path_str.starts_with("hf://")
+        || meta_path_str.starts_with("hf://")
+        || config.model_path.is_dir()
+        || meta.path.is_dir()
+}
+
 /// Estimates VRAM vs RAM usage with optional pre-resolved `mmproj` and `draft` byte sizes
 /// (used when estimating for a remote BibuLM Link peer whose paths are not local).
 pub fn estimate_memory_usage_with_sizes(
@@ -666,6 +685,16 @@ pub fn estimate_memory_usage_with_sizes(
             live_ctx,
             guardrail,
             mmproj_size_bytes,
+        );
+    }
+    if is_vllm_load_config(meta, config) {
+        return estimate_vllm_memory_usage(
+            meta,
+            config,
+            live_ctx,
+            guardrail,
+            mmproj_size_bytes,
+            draft_size_bytes,
         );
     }
     let avail_vram_mib = live_ctx.available_vram_mib;
@@ -1152,6 +1181,305 @@ fn estimate_basalt_memory_usage(
         total_vram_mib,
         total_ram_mib,
     );
+
+    MemoryEstimate {
+        weights_vram_mib,
+        weights_ram_mib,
+        kv_cache_vram_mib: kv_vram_mib,
+        kv_cache_ram_mib: kv_ram_mib,
+        compute_vram_mib,
+        compute_ram_mib,
+        total_vram_mib,
+        total_ram_mib,
+        vram_utilization_pct,
+        ram_utilization_pct,
+        fit_verdict,
+        recommended_n_cpu_moe: None,
+        guardrail_warning,
+        breakdown,
+        vision_available_mib,
+        mtp_available_mib,
+        ple_available_mib,
+        hardware_vram_total_mib: live_ctx.hardware_vram_total_mib,
+        current_vram_used_mib: live_ctx.current_vram_used_mib,
+        available_vram_mib: live_ctx.available_vram_mib,
+        hardware_ram_total_mib: live_ctx.hardware_ram_total_mib,
+        current_ram_used_mib: live_ctx.current_ram_used_mib,
+        available_ram_mib: live_ctx.available_ram_mib,
+        vram_sample_count: live_ctx.vram_sample_count,
+    }
+}
+
+fn vllm_flag_bool(config: &LoadConfig, tokens: &[&str], flag: &str) -> bool {
+    matches!(config.cli_flags.get(flag), Some(CliFlagValue::Flag(true)))
+        || tokens.contains(&flag)
+}
+
+fn vllm_flag_scalar<'a>(config: &'a LoadConfig, tokens: &[&'a str], keys: &[&str]) -> Option<&'a str> {
+    cli_flag_scalar(config, keys).or_else(|| extra_flag_last_value(tokens, keys))
+}
+
+fn estimate_vllm_weight_scale(meta: &GgufMetadata, quant_flag: Option<&str>, dtype_flag: Option<&str>) -> f64 {
+    let existing_q = meta.quantization.as_deref().unwrap_or("").to_ascii_uppercase();
+    let already_quantized = existing_q.contains("FP8")
+        || existing_q.contains("FP4")
+        || existing_q.contains("AWQ")
+        || existing_q.contains("GPTQ")
+        || existing_q.contains("4BIT")
+        || existing_q.contains("INT4")
+        || existing_q.contains("COMPRESSED");
+    if already_quantized {
+        return 1.0;
+    }
+    if let Some(q) = quant_flag.map(|s| s.trim().to_ascii_lowercase()) {
+        if q.contains("fp8") || q == "fbgemm_fp8" || q == "torchao" {
+            return 0.5;
+        }
+        if q.contains("bitsandbytes") || q.contains("awq") || q.contains("gptq") || q.contains("fp4") || q.contains("mxfp4") {
+            return 0.28;
+        }
+    }
+    if let Some(dt) = dtype_flag.map(|s| s.trim().to_ascii_lowercase())
+        && (dt == "float32" || dt == "float")
+    {
+        return 2.0;
+    }
+    1.0
+}
+
+fn estimate_vllm_memory_usage(
+    meta: &GgufMetadata,
+    config: &LoadConfig,
+    live_ctx: LiveMemoryContext,
+    guardrail: GuardrailLevel,
+    mmproj_size_bytes: Option<u64>,
+    draft_size_bytes: Option<u64>,
+) -> MemoryEstimate {
+    let avail_vram_mib = live_ctx.available_vram_mib;
+    let avail_ram_mib = live_ctx.available_ram_mib;
+    let tokens = extra_args_tokens(config);
+
+    let quant_flag = vllm_flag_scalar(config, &tokens, &["--quantization", "-q"]);
+    let dtype_flag = vllm_flag_scalar(config, &tokens, &["--dtype"]);
+    let weight_scale = estimate_vllm_weight_scale(meta, quant_flag, dtype_flag);
+
+    let kv_dtype_str = vllm_flag_scalar(config, &tokens, &["--kv-cache-dtype"])
+        .map(|s| s.trim().to_ascii_lowercase());
+    let kv_q = match kv_dtype_str.as_deref().unwrap_or("auto") {
+        "fp8" | "fp8_e4m3" | "fp8_e5m2" => KvQuantType::F8E4m3,
+        "nvfp4" | "fp4" => KvQuantType::Q4_0,
+        "fp32" | "float32" => KvQuantType::F32,
+        _ => KvQuantType::F16,
+    };
+
+    let max_model_len_raw = vllm_flag_scalar(config, &tokens, &["--max-model-len"]);
+    let effective_ctx = match max_model_len_raw.map(str::trim) {
+        Some("auto") => meta.context_length.unwrap_or(32768),
+        Some(v) => v.parse::<u32>().unwrap_or(config.ctx_size).max(256),
+        None => {
+            if config.ctx_size > 0 {
+                config.ctx_size
+            } else {
+                meta.context_length.unwrap_or(32768)
+            }
+        }
+    };
+
+    let max_num_seqs = vllm_flag_scalar(config, &tokens, &["--max-num-seqs"])
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or_else(|| config.parallel_slots.max(1));
+
+    let mut kv_cfg = config.clone();
+    kv_cfg.ctx_size = effective_ctx;
+    kv_cfg.parallel_slots = max_num_seqs.max(1);
+    kv_cfg.cache_type_k = Some(kv_q);
+    kv_cfg.cache_type_v = Some(kv_q);
+    kv_cfg.offload_kv_cache = true;
+    kv_cfg.unified_kv_cache = true;
+    kv_cfg.flash_attention = FlashAttentionMode::On;
+
+    // PagedAttention allocates 16-token blocks; ~5% fragmentation/block-table margin.
+    let kv_vram_mib = (estimate_kv_cache_bytes(meta, &kv_cfg) * 1.05) / MIB;
+
+    let swap_gib = vllm_flag_scalar(config, &tokens, &["--swap-space"])
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let kv_offload_gib = vllm_flag_scalar(config, &tokens, &["--kv-offloading-size"])
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let kv_ram_mib = (swap_gib + kv_offload_gib) * 1024.0;
+
+    let (raw_dense_vram, raw_moe_vram) = if meta.tensor_summary.total_tensor_bytes > 0 {
+        (
+            (meta.tensor_summary.total_hot_bytes() as f64 * weight_scale) / MIB,
+            (meta.tensor_summary.total_routed_expert_bytes() as f64 * weight_scale) / MIB,
+        )
+    } else {
+        let tot = (meta.total_size_bytes as f64 * weight_scale) / MIB;
+        if meta.is_moe {
+            (tot * 0.28, tot * 0.72)
+        } else {
+            (tot, 0.0)
+        }
+    };
+
+    let tp = vllm_flag_scalar(config, &tokens, &["--tensor-parallel-size", "-tp"])
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(1.0)
+        .max(1.0);
+    let cpu_offload_gib = vllm_flag_scalar(config, &tokens, &["--cpu-offload-gb"])
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let offload_mib = (cpu_offload_gib * 1024.0 * tp).min(raw_dense_vram + raw_moe_vram);
+
+    // Offload routed MoE experts first when --cpu-offload-gb is requested, then dense weights.
+    let moe_experts_ram_mib = offload_mib.min(raw_moe_vram);
+    let moe_experts_vram_mib = (raw_moe_vram - moe_experts_ram_mib).max(0.0);
+    let rem_offload = (offload_mib - moe_experts_ram_mib).max(0.0);
+    let dense_ram_mib = rem_offload.min(raw_dense_vram);
+    let dense_vram_mib = (raw_dense_vram - dense_ram_mib).max(0.0);
+
+    // Qwen4 N-gram / PLE tables in vLLM reside in host CPU RAM rather than GPU VRAM.
+    let ple_available_mib = meta.tensor_summary.per_layer_embd_bytes as f64 / MIB;
+    let ple_ram_mib = ple_available_mib;
+
+    // Speculative decoding / MTP head accounting
+    let spec_raw = vllm_flag_scalar(config, &tokens, &["--speculative-config"]);
+    let spec_uses_mtp = config.mtp_enabled
+        || spec_raw.is_some_and(|s| s.to_ascii_lowercase().contains("mtp"));
+    let mtp_available_mib = meta.tensor_summary.total_mtp_bytes() as f64 / MIB;
+    let (mtp_vram_mib, mtp_ram_mib) = if spec_uses_mtp && mtp_available_mib > 0.0 {
+        (mtp_available_mib + 64.0, 0.0)
+    } else if let Some(draft_b) = draft_size_bytes.filter(|&b| b > 0) {
+        (draft_b as f64 / MIB, 0.0)
+    } else if let Some(dp) = config
+        .draft_model_path
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let db = fs::metadata(dp).map(|m| m.len()).unwrap_or(0) as f64 / MIB;
+        (db, 0.0)
+    } else {
+        (0.0, 0.0)
+    };
+
+    // Multimodal vision encoder (kept on GPU in vLLM unless --language-model-only)
+    let language_only = vllm_flag_bool(config, &tokens, "--language-model-only");
+    let vision_available_mib = mmproj_size_bytes
+        .filter(|&b| b > 0)
+        .map(|b| b as f64 / MIB)
+        .unwrap_or(0.0);
+    let (vision_vram_mib, vision_ram_mib) =
+        if !language_only && config.enable_vision && vision_available_mib > 0.0 {
+            (vision_available_mib, 0.0)
+        } else {
+            (0.0, 0.0)
+        };
+
+    // PyTorch runtime + CUDA graphs + FlashAttention/FlashInfer activation scratch
+    let enforce_eager = vllm_flag_bool(config, &tokens, "--enforce-eager");
+    let embd = meta.embedding_length.unwrap_or(4096) as f64;
+    let max_batched = vllm_flag_scalar(config, &tokens, &["--max-num-batched-tokens"])
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(8192.0)
+        .clamp(512.0, 32768.0);
+    let act_mib = ((embd * max_batched * 4.0) / MIB * 0.45).clamp(256.0, 1280.0);
+    let graph_mib = if enforce_eager { 256.0 } else { 768.0 };
+    let compute_vram_mib = (act_mib + graph_mib) * tp.min(4.0).sqrt();
+    let compute_ram_mib = 512.0 + if ple_ram_mib > 0.0 { 256.0 } else { 0.0 };
+
+    let breakdown = MemoryComponentBreakdown {
+        dense_vram_mib,
+        dense_ram_mib,
+        moe_experts_vram_mib,
+        moe_experts_ram_mib,
+        mtp_vram_mib,
+        mtp_ram_mib,
+        ple_vram_mib: 0.0,
+        ple_ram_mib,
+        ple_disk_mib: 0.0,
+        vision_vram_mib,
+        vision_ram_mib,
+        kv_cache_vram_mib: kv_vram_mib,
+        kv_cache_ram_mib: kv_ram_mib,
+        compute_vram_mib,
+        compute_ram_mib,
+        source: "estimated_vllm".to_string(),
+    };
+
+    let weights_vram_mib = dense_vram_mib + moe_experts_vram_mib + mtp_vram_mib + vision_vram_mib;
+    let weights_ram_mib =
+        dense_ram_mib + moe_experts_ram_mib + mtp_ram_mib + ple_ram_mib + vision_ram_mib;
+    let total_vram_mib = breakdown.total_vram_mib();
+    let total_ram_mib = breakdown.total_ram_mib();
+
+    let vram_utilization_pct = if avail_vram_mib > 0.0 {
+        (total_vram_mib / avail_vram_mib) * 100.0
+    } else {
+        0.0
+    };
+    let ram_utilization_pct = if avail_ram_mib > 0.0 {
+        (total_ram_mib / avail_ram_mib) * 100.0
+    } else {
+        0.0
+    };
+
+    let gpu_mem_util = vllm_flag_scalar(config, &tokens, &["--gpu-memory-utilization"])
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(0.90)
+        .clamp(0.05, 1.0);
+    let hw_vram = if live_ctx.hardware_vram_total_mib > 0.0 {
+        live_ctx.hardware_vram_total_mib
+    } else {
+        avail_vram_mib
+    };
+    let vllm_budget_mib = hw_vram * gpu_mem_util;
+
+    let fit_verdict = if avail_vram_mib <= 0.0
+        || total_vram_mib > avail_vram_mib * 1.02
+        || total_ram_mib > avail_ram_mib * 0.98
+        || (vllm_budget_mib > 0.0 && total_vram_mib > vllm_budget_mib * 1.02)
+    {
+        FitVerdict::TooLarge
+    } else if weights_ram_mib > 1.0 && meta.is_moe {
+        FitVerdict::MoeHybrid
+    } else if weights_ram_mib > 1.0 {
+        FitVerdict::PartialOffload
+    } else {
+        FitVerdict::FullGpu
+    };
+
+    let mut guardrail_warning = evaluate_guardrail_warning(
+        guardrail,
+        &live_ctx,
+        total_vram_mib,
+        total_ram_mib,
+    );
+    if guardrail_warning.is_none() && vllm_budget_mib > 0.0 {
+        if total_vram_mib > vllm_budget_mib * 1.01 {
+            guardrail_warning = Some(format!(
+                "Estimated VRAM ({:.2} GB) exceeds vLLM --gpu-memory-utilization {:.2} budget ({:.2} GB). Raise --gpu-memory-utilization or lower --max-model-len.",
+                total_vram_mib / 1024.0,
+                gpu_mem_util,
+                vllm_budget_mib / 1024.0,
+            ));
+        } else if avail_vram_mib > 0.0
+            && live_ctx.current_vram_used_mib > 128.0
+            && vllm_budget_mib > avail_vram_mib * 1.03
+        {
+            guardrail_warning = Some(format!(
+                "vLLM --gpu-memory-utilization {:.2} requests {:.2} GB of total VRAM, but only {:.2} GB is currently free ({:.2} GB used by desktop/apps). Lower --gpu-memory-utilization to ~{:.2}.",
+                gpu_mem_util,
+                vllm_budget_mib / 1024.0,
+                avail_vram_mib / 1024.0,
+                live_ctx.current_vram_used_mib / 1024.0,
+                (avail_vram_mib / hw_vram * 0.95).clamp(0.10, 0.95),
+            ));
+        }
+    }
 
     MemoryEstimate {
         weights_vram_mib,
@@ -1819,5 +2147,76 @@ mod tests {
         cfg.cli_flags.insert("--kv".into(), CliFlagValue::Value("int8".into()));
         let est_int8 = estimate_memory_usage(&meta, &cfg, 16000.0, 32000.0, GuardrailLevel::Balanced);
         assert!(est_int8.kv_cache_vram_mib < est_8k.kv_cache_vram_mib * 0.65);
+    }
+
+    #[test]
+    fn estimates_vllm_qwen4_35b_a3b_with_cpu_ngram_nvfp4_kv_and_mtp() {
+        let mut meta = sample_moe_meta();
+        meta.path = PathBuf::from("hf://Qwen/Qwen4-35B-A3B-FP8");
+        meta.architecture = Some("qwen4_moe_text".into());
+        meta.name = Some("Qwen4-35B-A3B-FP8".into());
+        meta.quantization = Some("FP8".into());
+        meta.block_count = Some(40);
+        meta.effective_block_count = Some(40);
+        meta.head_count = Some(16);
+        meta.head_count_kv = Some(2);
+        meta.key_length = Some(256);
+        meta.value_length = Some(256);
+        meta.full_attention_interval = Some(4);
+        meta.ssm_state_size = Some(128);
+        meta.ssm_inner_size = Some(4096);
+        meta.ssm_conv_kernel = Some(4);
+        meta.ssm_group_count = Some(16);
+        meta.has_per_layer_embd = true;
+        meta.has_mtp = true;
+        meta.nextn_predict_layers = Some(1);
+        meta.attention_indexer_head_count = Some(4);
+        meta.attention_indexer_key_length = Some(64);
+        meta.attention_indexer_kpool = Some(4);
+
+        meta.tensor_summary.per_layer_hot_bytes.clear();
+        meta.tensor_summary.per_layer_routed_expert_bytes.clear();
+        for i in 0..40 {
+            meta.tensor_summary.per_layer_hot_bytes.insert(i, 60 * 1024 * 1024);
+            meta.tensor_summary
+                .per_layer_routed_expert_bytes
+                .insert(i, 300 * 1024 * 1024);
+        }
+        meta.tensor_summary.per_layer_embd_bytes = 14 * 1024 * 1024 * 1024;
+        meta.tensor_summary.non_layer_mtp_bytes = 2 * 1024 * 1024 * 1024;
+
+        let mut cfg = LoadConfig::new("hf://Qwen/Qwen4-35B-A3B-FP8");
+        cfg.engine = Some("vllm".into());
+        cfg.ctx_size = 65536;
+        cfg.mtp_enabled = true;
+        cfg.cli_flags
+            .insert("--kv-cache-dtype".into(), CliFlagValue::Value("nvfp4".into()));
+        cfg.cli_flags
+            .insert("--gpu-memory-utilization".into(), CliFlagValue::Value("0.90".into()));
+
+        let est = estimate_memory_usage(&meta, &cfg, 24576.0, 65536.0, GuardrailLevel::Balanced);
+        assert_eq!(est.breakdown.source, "estimated_vllm");
+        // N-gram / PLE stays in RAM under vLLM
+        assert_eq!(est.breakdown.ple_vram_mib, 0.0);
+        assert!((est.breakdown.ple_ram_mib - 14.0 * 1024.0).abs() < 1.0);
+        // MTP module stays in VRAM when enabled
+        assert!(est.breakdown.mtp_vram_mib > 2048.0);
+
+        // --enforce-eager lowers compute graph overhead
+        let mut cfg_eager = cfg.clone();
+        cfg_eager
+            .cli_flags
+            .insert("--enforce-eager".into(), CliFlagValue::Flag(true));
+        let est_eager = estimate_memory_usage(&meta, &cfg_eager, 24576.0, 65536.0, GuardrailLevel::Balanced);
+        assert!(est_eager.compute_vram_mib < est.compute_vram_mib);
+
+        // --cpu-offload-gb moves weights from VRAM to RAM
+        let mut cfg_offload = cfg.clone();
+        cfg_offload
+            .cli_flags
+            .insert("--cpu-offload-gb".into(), CliFlagValue::Value("4".into()));
+        let est_off = estimate_memory_usage(&meta, &cfg_offload, 24576.0, 65536.0, GuardrailLevel::Balanced);
+        assert!(est_off.weights_vram_mib < est.weights_vram_mib - 3000.0);
+        assert!(est_off.weights_ram_mib > est.weights_ram_mib + 3000.0);
     }
 }

@@ -4,7 +4,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use bibulm_core::{SamplingParams, apply_sampling_to_openai_body, sanitize_openai_body_for_basalt};
+use bibulm_core::{
+    SamplingParams, apply_sampling_to_openai_body, sanitize_openai_body_for_basalt,
+    sanitize_openai_body_for_vllm,
+};
 use bibulm_runtime::ModelSupervisor;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -102,6 +105,16 @@ pub async fn proxy_openai_post(
                     .unwrap_or(&loaded.model_id);
                 obj.insert("model".into(), json!(target_alias));
                 sanitize_openai_body_for_basalt(obj);
+            } else if loaded.engine == "vllm"
+                && let Some(obj) = payload.as_object_mut()
+            {
+                let target_alias = loaded
+                    .alias
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&loaded.model_id);
+                obj.insert("model".into(), json!(target_alias));
+                sanitize_openai_body_for_vllm(obj);
             }
 
             ctx.supervisor.begin_request(&loaded.model_id).await;
@@ -116,15 +129,16 @@ pub async fn proxy_openai_post(
                     "INFO",
                     log_src,
                     format!(
-                        "POST {path} -> '{}' (:{}){}",
+                        "POST {path} -> '{}' ({}:{}){}",
                         loaded.model_id,
+                        loaded.upstream_host,
                         loaded.port,
                         if is_stream { " [stream]" } else { "" }
                     ),
                 )
                 .await;
 
-            let upstream_url = format!("http://127.0.0.1:{}{path}", loaded.port);
+            let upstream_url = format!("http://{}:{}{path}", loaded.upstream_host, loaded.port);
             let upstream_resp = match ctx
                 .http_client
                 .post(&upstream_url)

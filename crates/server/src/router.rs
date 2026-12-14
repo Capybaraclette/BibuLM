@@ -225,9 +225,12 @@ fn remote_manage_routes(state: Arc<GatewayContext>) -> Router<Arc<GatewayContext
         .route("/link/v1/runtimes", get(link_list_runtimes_handler))
         .route("/link/v1/runtimes/releases", get(link_fetch_runtime_releases_handler))
         .route("/link/v1/runtimes/basalt-prereqs", get(link_basalt_prereqs_handler))
+        .route("/link/v1/runtimes/vllm-prereqs", get(link_vllm_prereqs_handler))
+        .route("/link/v1/runtimes/flags", get(link_discover_runtime_flags_handler))
         .route("/link/v1/runtimes/install", post(link_install_runtime_handler))
         .route("/link/v1/runtimes/active", post(link_set_active_runtime_handler))
         .route("/link/v1/runtimes/uninstall", post(link_uninstall_runtime_handler))
+        .route("/link/v1/models/inspect-hf", post(link_inspect_hf_repo_handler))
         .route("/link/v1/models/download", post(link_enqueue_model_download_handler))
         .route("/link/v1/models/delete", post(link_delete_model_handler))
         .route("/link/v1/downloads", get(link_list_downloads_handler))
@@ -654,7 +657,16 @@ async fn link_inspect_model_handler(
         );
     }
 
-    let Some(local) = ctx.find_local_model(&req.model_id).await else {
+    let local = if let Some(found) = ctx.find_local_model(&req.model_id).await {
+        found
+    } else if let Some(repo) = req.model_id.strip_prefix("hf://") {
+        match bibulm_models::inspect_hf_repo_for_vllm(repo, settings.hf_token.as_deref()).await {
+            Ok(entry) => entry,
+            Err(e) => {
+                return openai_error(StatusCode::BAD_GATEWAY, &format!("HF inspect failed: {e}"));
+            }
+        }
+    } else {
         return openai_error(
             StatusCode::NOT_FOUND,
             &format!("No local model matching '{}' found.", req.model_id),
@@ -778,9 +790,13 @@ async fn link_unload_model_handler(
     .into_response()
 }
 
-/// Only official `ggml-org/llama.cpp` or `jesdga95/basalt` release assets may be installed remotely.
+/// Only official `ggml-org/llama.cpp`, `jesdga95/basalt`, or official `docker://vllm/...` / `docker://rocm/...` references may be installed remotely.
 pub fn is_valid_llama_release_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
+    if let Some(img) = url.strip_prefix(bibulm_runtime::VLLM_DOCKER_PREFIX) {
+        return bibulm_runtime::is_valid_docker_image_ref(img)
+            && (img.starts_with("vllm/") || img.starts_with("rocm/vllm"));
+    }
     (url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/")
         || url.starts_with("https://github.com/jesdga95/basalt/releases/download/"))
         && !lower.contains("..")
@@ -875,10 +891,17 @@ async fn link_fetch_runtime_releases_handler(
     Query(q): Query<ReleasesQuery>,
 ) -> Response {
     let hw_ctx = ctx.hw_snapshot.read().await.to_runtime_match_context();
-    let res = if q.engine.as_deref() == Some("basalt") {
-        bibulm_runtime::fetch_basalt_releases(settings.github_token.as_deref(), &hw_ctx).await
-    } else {
-        bibulm_runtime::fetch_llama_cpp_releases(settings.github_token.as_deref(), &hw_ctx).await
+    let res = match q.engine.as_deref() {
+        Some("basalt") => {
+            bibulm_runtime::fetch_basalt_releases(settings.github_token.as_deref(), &hw_ctx).await
+        }
+        Some("vllm") => {
+            bibulm_runtime::fetch_vllm_releases(settings.github_token.as_deref(), &hw_ctx).await
+        }
+        _ => {
+            bibulm_runtime::fetch_llama_cpp_releases(settings.github_token.as_deref(), &hw_ctx)
+                .await
+        }
     };
     match res {
         Ok(releases) => axum::Json(releases).into_response(),
@@ -902,6 +925,58 @@ async fn link_basalt_prereqs_handler(
     }
 }
 
+async fn link_vllm_prereqs_handler(State(ctx): State<Arc<GatewayContext>>) -> Response {
+    let hw_ctx = ctx.hw_snapshot.read().await.to_runtime_match_context();
+    match tokio::task::spawn_blocking(move || bibulm_runtime::check_vllm_prerequisites(&hw_ctx)).await
+    {
+        Ok(prereqs) => axum::Json(prereqs).into_response(),
+        Err(e) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FlagsQuery {
+    #[serde(default)]
+    runtime_id: Option<String>,
+}
+
+async fn link_discover_runtime_flags_handler(
+    State(ctx): State<Arc<GatewayContext>>,
+    Extension(settings): Extension<AppSettings>,
+    Query(q): Query<FlagsQuery>,
+) -> Response {
+    let runtimes = match ctx.db.list_runtimes() {
+        Ok(r) => r,
+        Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let preferred = q
+        .runtime_id
+        .as_deref()
+        .or(settings.active_runtime_id.as_deref());
+    let Some(rt) = preferred
+        .and_then(|id| runtimes.iter().find(|r| r.id == id))
+        .or_else(|| runtimes.first())
+    else {
+        return openai_error(StatusCode::NOT_FOUND, "No runtime installed on this device.");
+    };
+    match bibulm_runtime::discover_runtime_cli_flags(&PathBuf::from(&rt.server_exe)).await {
+        Ok(flags) => axum::Json(flags).into_response(),
+        Err(e) => openai_error(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+async fn link_inspect_hf_repo_handler(
+    Extension(settings): Extension<AppSettings>,
+    axum::Json(req): axum::Json<RemoteModelInspectRequest>,
+) -> Response {
+    match bibulm_models::inspect_hf_repo_for_vllm(&req.model_id, settings.hf_token.as_deref())
+        .await
+    {
+        Ok(entry) => axum::Json(entry).into_response(),
+        Err(e) => openai_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+    }
+}
+
 async fn link_install_runtime_handler(
     State(ctx): State<Arc<GatewayContext>>,
     Extension(settings): Extension<AppSettings>,
@@ -914,16 +989,17 @@ async fn link_install_runtime_handler(
         );
     };
     let variant = req.variant;
+    let is_vllm = bibulm_runtime::is_vllm_backend(&variant.backend);
     if variant.assets.is_empty()
         || !is_safe_single_filename(&variant.id)
-        || variant
-            .assets
-            .iter()
-            .any(|a| !is_valid_llama_release_url(&a.download_url) || !is_safe_single_filename(&a.name))
+        || variant.assets.iter().any(|a| {
+            !is_valid_llama_release_url(&a.download_url)
+                || (!is_vllm && !is_safe_single_filename(&a.name))
+        })
     {
         return openai_error(
             StatusCode::BAD_REQUEST,
-            "Runtime assets must be official llama.cpp or Basalt release downloads.",
+            "Runtime assets must be official llama.cpp, Basalt, or vLLM release downloads.",
         );
     }
 
@@ -942,7 +1018,9 @@ async fn link_install_runtime_handler(
         );
     }
 
-    let engine_label = if bibulm_runtime::is_basalt_backend(&variant.backend) {
+    let engine_label = if bibulm_runtime::is_vllm_backend(&variant.backend) {
+        "vLLM"
+    } else if bibulm_runtime::is_basalt_backend(&variant.backend) {
         "Basalt"
     } else {
         "llama.cpp"
@@ -1005,7 +1083,8 @@ async fn link_install_runtime_handler(
                 let keep_old = {
                     let mut s = task_ctx.settings.write().await;
                     if s.active_runtime_id.is_none()
-                        || !bibulm_runtime::is_basalt_backend(&rec.backend)
+                        || (!bibulm_runtime::is_basalt_backend(&rec.backend)
+                            && !bibulm_runtime::is_vllm_backend(&rec.backend))
                     {
                         s.active_runtime_id = Some(rec.id.clone());
                         let _ = task_ctx.db.save_settings(&s);
@@ -1113,7 +1192,7 @@ async fn link_enqueue_model_download_handler(
         return openai_error(StatusCode::BAD_REQUEST, "Invalid repository id.");
     };
     if req.files.is_empty()
-        || req.files.len() > 128
+        || req.files.len() > 512
         || req
             .files
             .iter()
@@ -1187,7 +1266,16 @@ async fn link_delete_model_handler(
     Extension(settings): Extension<AppSettings>,
     axum::Json(req): axum::Json<RemoteDeleteModelRequest>,
 ) -> Response {
-    let Some(local) = ctx.find_local_model(&req.model_id).await else {
+    let local = if let Some(found) = ctx.find_local_model(&req.model_id).await {
+        found
+    } else if let Some(repo) = req.model_id.strip_prefix("hf://") {
+        match bibulm_models::inspect_hf_repo_for_vllm(repo, settings.hf_token.as_deref()).await {
+            Ok(entry) => entry,
+            Err(e) => {
+                return openai_error(StatusCode::BAD_GATEWAY, &format!("HF inspect failed: {e}"));
+            }
+        }
+    } else {
         return openai_error(
             StatusCode::NOT_FOUND,
             &format!("No local model matching '{}' found.", req.model_id),
@@ -1195,7 +1283,7 @@ async fn link_delete_model_handler(
     };
     // Only models inside this device's configured model directories may be deleted remotely.
     let in_managed_dir =
-        bibulm_core::canonical_file_within(&local.path, &settings.models_dirs, &[]).is_some();
+        bibulm_core::canonical_path_within(&local.path, &settings.models_dirs).is_some();
     if !in_managed_dir {
         return openai_error(
             StatusCode::FORBIDDEN,

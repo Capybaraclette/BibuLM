@@ -63,23 +63,24 @@ OPTIONS:
 ";
 
 pub const RUNTIME_HELP: &str = "\
-bibulm runtime - manage llama.cpp and Basalt runtimes
+bibulm runtime - manage llama.cpp, Basalt, and vLLM (Docker) runtimes
 
 USAGE:
     bibulm runtime list
-    bibulm runtime releases [--engine llama.cpp|basalt] [--basalt]
-    bibulm runtime install [--engine llama.cpp|basalt] [--basalt] [--tag <TAG>] [--backend <BACKEND>]
+    bibulm runtime releases [--engine llama.cpp|basalt|vllm] [--basalt|--vllm]
+    bibulm runtime install [--engine llama.cpp|basalt|vllm] [--basalt|--vllm] [--tag <TAG>] [--backend <BACKEND>]
     bibulm runtime check-basalt
+    bibulm runtime check-vllm
     bibulm runtime use <ID>
     bibulm runtime remove <ID>
 ";
 
 pub const MODELS_HELP: &str = "\
-bibulm models - manage GGUF and .basalt models
+bibulm models - manage GGUF, .basalt, and Safetensors models
 
 USAGE:
     bibulm models list
-    bibulm models search <QUERY> [--format gguf|basalt|all]
+    bibulm models search <QUERY> [--format gguf|basalt|safetensors|all]
     bibulm models pull <REPO_ID> [--quant <QUANT>] [--mmproj]
     bibulm models remove <MODEL_ID>
 ";
@@ -136,6 +137,7 @@ pub enum RuntimeCmd {
         backend: Option<String>,
     },
     CheckBasalt,
+    CheckVllm,
     Use(String),
     Remove(String),
 }
@@ -386,9 +388,19 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
             }
             let engine_opt = nonempty(o.value(&["--engine"])?);
             let basalt_flag = o.flag(&["--basalt"]);
+            let vllm_flag = o.flag(&["--vllm"]);
             let tag = nonempty(o.value(&["--tag"])?);
             let backend = nonempty(o.value(&["--backend"])?);
-            let engine = if basalt_flag
+            let engine = if vllm_flag
+                || engine_opt
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("vllm"))
+                || backend
+                    .as_deref()
+                    .is_some_and(|b| b.to_ascii_lowercase().starts_with("vllm"))
+            {
+                "vllm".to_string()
+            } else if basalt_flag
                 || engine_opt
                     .as_deref()
                     .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
@@ -407,6 +419,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
                 "releases" => RuntimeCmd::Releases { engine },
                 "install" => RuntimeCmd::Install { engine, tag, backend },
                 "check-basalt" => RuntimeCmd::CheckBasalt,
+                "check-vllm" => RuntimeCmd::CheckVllm,
                 "use" => RuntimeCmd::Use(
                     pos.get(1)
                         .cloned()
@@ -584,6 +597,20 @@ mod tests {
         assert_eq!(
             p(&["runtime", "check-basalt"]).unwrap().command,
             Command::Runtime(RuntimeCmd::CheckBasalt)
+        );
+        assert_eq!(
+            p(&["runtime", "check-vllm"]).unwrap().command,
+            Command::Runtime(RuntimeCmd::CheckVllm)
+        );
+        assert_eq!(
+            p(&["runtime", "install", "--vllm", "--tag", "channels"])
+                .unwrap()
+                .command,
+            Command::Runtime(RuntimeCmd::Install {
+                engine: "vllm".into(),
+                tag: Some("channels".into()),
+                backend: None,
+            })
         );
         assert_eq!(
             p(&["runtime", "use", "b5200-cpu"]).unwrap().command,

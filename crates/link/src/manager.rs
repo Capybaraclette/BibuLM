@@ -895,10 +895,10 @@ impl LinkManager {
         engine: Option<&str>,
     ) -> Result<Vec<bibulm_runtime::LlamaRelease>, String> {
         let peer = self.require_manageable_peer(peer_id_or_slug).await?;
-        let path = if engine == Some("basalt") {
-            "/link/v1/runtimes/releases?engine=basalt"
-        } else {
-            "/link/v1/runtimes/releases"
+        let path = match engine {
+            Some("basalt") => "/link/v1/runtimes/releases?engine=basalt",
+            Some("vllm") => "/link/v1/runtimes/releases?engine=vllm",
+            _ => "/link/v1/runtimes/releases",
         };
         self.remote_get(&peer, path, "runtime releases").await
     }
@@ -914,6 +914,45 @@ impl LinkManager {
             "basalt prerequisites",
         )
         .await
+    }
+
+    pub async fn remote_check_vllm_prerequisites(
+        &self,
+        peer_id_or_slug: &str,
+    ) -> Result<bibulm_runtime::VllmPrerequisites, String> {
+        let peer = self.require_manageable_peer(peer_id_or_slug).await?;
+        self.remote_get(
+            &peer,
+            "/link/v1/runtimes/vllm-prereqs",
+            "vllm prerequisites",
+        )
+        .await
+    }
+
+    pub async fn remote_discover_runtime_flags(
+        &self,
+        peer_id_or_slug: &str,
+        runtime_id: Option<&str>,
+    ) -> Result<Vec<bibulm_runtime::DiscoveredCliFlag>, String> {
+        let peer = self.require_manageable_peer(peer_id_or_slug).await?;
+        let path = match runtime_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(rid) => format!("/link/v1/runtimes/flags?runtime_id={rid}"),
+            None => "/link/v1/runtimes/flags".to_string(),
+        };
+        self.remote_get(&peer, &path, "runtime flags").await
+    }
+
+    pub async fn remote_inspect_hf_repo_for_vllm(
+        &self,
+        peer_id_or_slug: &str,
+        repo_id: &str,
+    ) -> Result<bibulm_models::LocalModelEntry, String> {
+        let peer = self.require_manageable_peer(peer_id_or_slug).await?;
+        let req = RemoteModelInspectRequest {
+            model_id: repo_id.to_string(),
+        };
+        self.remote_post(&peer, "/link/v1/models/inspect-hf", &req, "inspect hf repo")
+            .await
     }
 
     pub async fn remote_install_runtime(

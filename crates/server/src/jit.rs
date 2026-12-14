@@ -1,8 +1,13 @@
 use axum::http::StatusCode;
-use bibulm_core::{AppSettings, Database, LiveMemoryContext, LoadConfig, canonical_file_within};
+use bibulm_core::{
+    AppSettings, Database, LiveMemoryContext, LoadConfig, canonical_file_within,
+    vllm_default_kv_dtype, vllm_recommended_parsers,
+};
 use bibulm_hardware::{HardwareMonitor, LiveMemoryBudget, TelemetrySnapshot};
 use bibulm_link::{LinkManager, RemotePeer};
-use bibulm_models::{LocalModelEntry, scan_local_models_with_external};
+use bibulm_models::{
+    LocalModelEntry, inspect_hf_repo_for_vllm, scan_local_models_with_external,
+};
 use bibulm_runtime::{LoadedModelInfo, ModelSupervisor};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -459,6 +464,39 @@ impl GatewayContext {
                     c.cache_type_v = None;
                     c.enable_vision = local.supports_vision;
                     c.ctx_size = c.ctx_size.min(8192);
+                } else if local.format == "safetensors" || local.format == "vllm_hf" {
+                    c.engine = Some("vllm".to_string());
+                    c.cache_type_k = None;
+                    c.cache_type_v = None;
+                    c.enable_vision = local.supports_vision;
+                    c.ctx_size = c.ctx_size.max(16384);
+                    let kv_default = vllm_default_kv_dtype(local.architecture.as_deref());
+                    if kv_default != "auto" {
+                        c.cli_flags.insert(
+                            "--kv-cache-dtype".to_string(),
+                            bibulm_core::CliFlagValue::Value(kv_default.to_string()),
+                        );
+                    }
+                    let (rp, tp) = vllm_recommended_parsers(
+                        local.architecture.as_deref(),
+                        Some(&local.display_name),
+                    );
+                    if let Some(r_parser) = rp {
+                        c.cli_flags.insert(
+                            "--reasoning-parser".to_string(),
+                            bibulm_core::CliFlagValue::Value(r_parser.to_string()),
+                        );
+                    }
+                    if let Some(t_parser) = tp {
+                        c.cli_flags.insert(
+                            "--enable-auto-tool-choice".to_string(),
+                            bibulm_core::CliFlagValue::Flag(true),
+                        );
+                        c.cli_flags.insert(
+                            "--tool-call-parser".to_string(),
+                            bibulm_core::CliFlagValue::Value(t_parser.to_string()),
+                        );
+                    }
                 }
                 if let Some(max_ctx) = local.max_context_length {
                     c.ctx_size = c.ctx_size.min(max_ctx);
@@ -496,11 +534,13 @@ impl GatewayContext {
             .compute_link_live_memory_context(Some(&local.id))
             .await;
         let estimate = local.gguf.as_ref().map(|meta| {
-            bibulm_core::estimate_memory_usage_with_context(
+            bibulm_core::estimate_memory_usage_with_sizes(
                 meta,
                 &load_cfg,
                 live_ctx,
                 cfg_snap.guardrail_level,
+                local.mmproj_size_bytes,
+                None,
             )
         });
         if let Some(ref est) = estimate {
@@ -533,7 +573,7 @@ impl GatewayContext {
 
         let loaded = self
             .supervisor
-            .load_model(
+            .load_model_with_token(
                 local.id.clone(),
                 local.display_name.clone(),
                 runtime.id,
@@ -543,6 +583,7 @@ impl GatewayContext {
                 estimated_breakdown,
                 true,
                 cfg_snap.server.only_keep_last_jit_model,
+                cfg_snap.hf_token.clone(),
             )
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, format!("JIT load failed: {e}")))?;
@@ -551,17 +592,30 @@ impl GatewayContext {
     }
 
     /// Loads (or reloads) a local model with an explicit `LoadConfig` supplied by a Link peer.
-    /// Sanitizes local filesystem paths against discovered library models before spawning `llama-server`.
+    /// Sanitizes local filesystem paths against discovered library models before spawning `llama-server` / `vllm`.
     pub async fn load_local_with_config(
         &self,
         model_id: &str,
         mut load_cfg: LoadConfig,
         remember_preset: bool,
     ) -> Result<LoadedModelInfo, (StatusCode, String)> {
-        let Some(local) = self.find_local_model(model_id).await else {
+        let cfg_snap_pre = self.settings.read().await.clone();
+        let local = if let Some(found) = self.find_local_model(model_id).await {
+            found
+        } else if let Some(repo) = bibulm_runtime::hf_repo_from_path(&load_cfg.model_path)
+            .or_else(|| model_id.strip_prefix("hf://").map(str::to_string))
+            .or_else(|| {
+                (load_cfg.engine.as_deref() == Some("vllm") && model_id.contains('/'))
+                    .then(|| model_id.to_string())
+            })
+        {
+            inspect_hf_repo_for_vllm(&repo, cfg_snap_pre.hf_token.as_deref())
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("HF inspect failed: {e}")))?
+        } else {
             return Err((
                 StatusCode::NOT_FOUND,
-                format!("No local GGUF model matching '{model_id}' found in library."),
+                format!("No local model matching '{model_id}' found in library."),
             ));
         };
 
@@ -692,11 +746,13 @@ impl GatewayContext {
             .compute_link_live_memory_context(Some(&local.id))
             .await;
         let estimate = local.gguf.as_ref().map(|meta| {
-            bibulm_core::estimate_memory_usage_with_context(
+            bibulm_core::estimate_memory_usage_with_sizes(
                 meta,
                 &load_cfg,
                 live_ctx,
                 cfg_snap.guardrail_level,
+                local.mmproj_size_bytes,
+                None,
             )
         });
         if let Some(ref est) = estimate {
@@ -729,7 +785,7 @@ impl GatewayContext {
 
         let loaded = self
             .supervisor
-            .load_model(
+            .load_model_with_token(
                 local.id.clone(),
                 local.display_name.clone(),
                 runtime.id,
@@ -739,6 +795,7 @@ impl GatewayContext {
                 estimated_breakdown,
                 false,
                 false,
+                cfg_snap.hf_token.clone(),
             )
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Remote load failed: {e}")))?;
@@ -817,5 +874,50 @@ fn is_safe_remote_cli_flag(flag: &str) -> bool {
             | "--cache-reuse"
             | "--n-predict"
             | "--keep"
+            // Basalt flags
+            | "--kv"
+            | "--spec"
+            | "--gpu-mode"
+            | "--vram-reserve-mib"
+            | "--no-kv-pool"
+            // vLLM flags
+            | "--served-model-name"
+            | "--dtype"
+            | "--quantization"
+            | "--kv-cache-dtype"
+            | "--gpu-memory-utilization"
+            | "--max-model-len"
+            | "--max-num-seqs"
+            | "--max-num-batched-tokens"
+            | "--tensor-parallel-size"
+            | "--pipeline-parallel-size"
+            | "--data-parallel-size"
+            | "--enable-expert-parallel"
+            | "--enable-prefix-caching"
+            | "--no-enable-prefix-caching"
+            | "--enable-chunked-prefill"
+            | "--no-enable-chunked-prefill"
+            | "--enforce-eager"
+            | "--trust-remote-code"
+            | "--cpu-offload-gb"
+            | "--swap-space"
+            | "--kv-offloading-backend"
+            | "--kv-offloading-size"
+            | "--enable-auto-tool-choice"
+            | "--tool-call-parser"
+            | "--reasoning-parser"
+            | "--speculative-config"
+            | "--attention-config.indexer_kv_dtype"
+            | "--attention-backend"
+            | "--compilation-config"
+            | "--language-model-only"
+            | "--disable-flashinfer-autotune"
+            | "--enable-sleep-mode"
+            | "--load-format"
+            | "--tokenizer-mode"
+            | "--enable-lora"
+            | "--max-loras"
+            | "--max-lora-rank"
+            | "--generation-config"
     )
 }

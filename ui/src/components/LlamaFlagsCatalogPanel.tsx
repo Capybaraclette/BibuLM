@@ -1,22 +1,37 @@
 import React, { useMemo, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { FolderOpen, Plus, RotateCcw, Search, SlidersHorizontal, X } from 'lucide-react';
-import type { CliFlagValue, DiscoveredCliFlag } from '../types';
+import type { CliFlagValue, DiscoveredCliFlag, RuntimeEngine } from '../types';
 import {
   LLAMA_FLAG_CATEGORIES,
   LLAMA_FLAGS_CATALOG,
-  type LlamaFlagCategoryId,
-  type LlamaFlagSpec,
+  type LlamaFlagControlType,
 } from '../data/llamaFlagsCatalog';
+import { VLLM_FLAG_CATEGORIES, VLLM_FLAGS_CATALOG } from '../data/vllmFlagsCatalog';
 import { Toggle } from './Toggle';
+
+interface CatalogFlagSpec {
+  flag: string;
+  negFlag?: string;
+  label: string;
+  category: string;
+  control: LlamaFlagControlType;
+  aliases: string[];
+  description: string;
+  options?: string[];
+  placeholder?: string;
+  envVar?: string;
+  multiArgLabels?: string[];
+}
 
 interface LlamaFlagsCatalogPanelProps {
   cliFlags: Record<string, CliFlagValue>;
   discoveredFlags?: DiscoveredCliFlag[];
   onChange: (next: Record<string, CliFlagValue>) => void;
+  engine?: RuntimeEngine;
 }
 
-function isSpecModified(spec: LlamaFlagSpec, cliFlags: Record<string, CliFlagValue>): boolean {
+function isSpecModified(spec: CatalogFlagSpec, cliFlags: Record<string, CliFlagValue>): boolean {
   if (spec.control === 'tri_bool') {
     const pos = cliFlags[spec.flag];
     const neg = spec.negFlag ? cliFlags[spec.negFlag] : undefined;
@@ -35,9 +50,18 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
   cliFlags,
   discoveredFlags,
   onChange,
+  engine = 'llama.cpp',
 }) => {
+  const isVllm = engine === 'vllm';
+  const activeCatalog: readonly CatalogFlagSpec[] = isVllm
+    ? VLLM_FLAGS_CATALOG
+    : LLAMA_FLAGS_CATALOG;
+  const activeCategories: readonly { id: string; label: string }[] = isVllm
+    ? VLLM_FLAG_CATEGORIES
+    : LLAMA_FLAG_CATEGORIES;
+
   const [search, setSearch] = useState('');
-  const [activeCategory, setActiveCategory] = useState<LlamaFlagCategoryId | 'all'>('all');
+  const [activeCategory, setActiveCategory] = useState<string>('all');
   const [modifiedOnly, setModifiedOnly] = useState(false);
 
   const discoveredSet = useMemo(() => {
@@ -53,7 +77,7 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
   const uncatalogedFlags = useMemo(() => {
     if (!discoveredFlags || discoveredFlags.length === 0) return [];
     const known = new Set<string>();
-    for (const s of LLAMA_FLAGS_CATALOG) {
+    for (const s of activeCatalog) {
       known.add(s.flag);
       if (s.negFlag) known.add(s.negFlag);
       for (const a of s.aliases) known.add(a);
@@ -67,28 +91,28 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
         d.description.toLowerCase().includes(q)
       );
     });
-  }, [discoveredFlags, search]);
+  }, [discoveredFlags, search, activeCatalog]);
 
   const modifiedCount = useMemo(
-    () => LLAMA_FLAGS_CATALOG.filter((spec) => isSpecModified(spec, cliFlags)).length,
-    [cliFlags],
+    () => activeCatalog.filter((spec) => isSpecModified(spec, cliFlags)).length,
+    [cliFlags, activeCatalog],
   );
 
   const categoryCounts = useMemo(() => {
     const total: Record<string, number> = {};
     const modified: Record<string, number> = {};
-    for (const spec of LLAMA_FLAGS_CATALOG) {
+    for (const spec of activeCatalog) {
       total[spec.category] = (total[spec.category] ?? 0) + 1;
       if (isSpecModified(spec, cliFlags)) {
         modified[spec.category] = (modified[spec.category] ?? 0) + 1;
       }
     }
     return { total, modified };
-  }, [cliFlags]);
+  }, [cliFlags, activeCatalog]);
 
   const filteredSpecs = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return LLAMA_FLAGS_CATALOG.filter((spec) => {
+    return activeCatalog.filter((spec) => {
       if (activeCategory !== 'all' && spec.category !== activeCategory) return false;
       if (modifiedOnly && !isSpecModified(spec, cliFlags)) return false;
       if (!q) return true;
@@ -114,14 +138,14 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
     onChange(next);
   };
 
-  const clearSpec = (spec: LlamaFlagSpec) => {
+  const clearSpec = (spec: CatalogFlagSpec) => {
     const next = { ...cliFlags };
     delete next[spec.flag];
     if (spec.negFlag) delete next[spec.negFlag];
     onChange(next);
   };
 
-  const handleBrowsePath = async (spec: LlamaFlagSpec) => {
+  const handleBrowsePath = async (spec: CatalogFlagSpec) => {
     const isDir =
       spec.placeholder?.toUpperCase().includes('DIR') ||
       spec.flag.endsWith('-dir') ||
@@ -142,11 +166,11 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
         <div className="flex items-center gap-2">
           <SlidersHorizontal className="w-4 h-4 text-[var(--accent-text)]" />
           <span className="font-semibold text-[var(--label-primary)]">
-            All llama.cpp Flags ({LLAMA_FLAGS_CATALOG.length})
+            All {isVllm ? 'vLLM Serve' : 'llama.cpp'} Flags ({activeCatalog.length})
           </span>
           {discoveredFlags && discoveredFlags.length > 0 && (
             <span className="apple-badge apple-badge-green font-mono text-[10px]">
-              {discoveredFlags.length} detected via --help
+              {discoveredFlags.length} detected via {isVllm ? 'vllm serve --help=all' : '--help'}
             </span>
           )}
           {modifiedCount > 0 && (
@@ -187,7 +211,7 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
         <input
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search all llama-server flags by name, --flag, alias, env var, or description…"
+          placeholder={`Search all ${isVllm ? 'vllm serve' : 'llama-server'} flags by name, --flag, alias, env var, or description…`}
           className="w-full bibulm-input pl-8 pr-7"
         />
         {search && (
@@ -213,9 +237,9 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
               : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] text-[var(--label-secondary)] hover:text-[var(--label-primary)]'
           }`}
         >
-          All ({LLAMA_FLAGS_CATALOG.length})
+          All ({activeCatalog.length})
         </button>
-        {LLAMA_FLAG_CATEGORIES.map((cat) => {
+        {activeCategories.map((cat) => {
           const count = categoryCounts.total[cat.id] ?? 0;
           const mod = categoryCounts.modified[cat.id] ?? 0;
           if (count === 0) return null;
@@ -246,7 +270,7 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
       <div className="max-h-80 overflow-y-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] divide-y divide-[var(--border-hairline)]">
         {filteredSpecs.length === 0 ? (
           <div className="p-4 text-center text-[var(--label-tertiary)] text-[11px]">
-            No llama.cpp flags match your current filter.
+            No {isVllm ? 'vLLM' : 'llama.cpp'} flags match your current filter.
           </div>
         ) : (
           filteredSpecs.map((spec) => {
@@ -277,7 +301,7 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
                       {inCurrentBuild && (
                         <span
                           className="apple-badge apple-badge-green font-mono text-[9px] py-0 px-1"
-                          title="Verified present in the installed llama-server --help output"
+                          title={`Verified present in the installed ${isVllm ? 'vllm serve --help=all' : 'llama-server --help'} output`}
                         >
                           in build
                         </span>
@@ -535,7 +559,10 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-[var(--label-primary)]">
               Additional flags detected in installed{' '}
-              <code className="text-[var(--signal-green)]">llama-server --help</code> (
+              <code className="text-[var(--signal-green)]">
+                {isVllm ? 'vllm serve --help=all' : 'llama-server --help'}
+              </code>{' '}
+              (
               {uncatalogedFlags.length})
             </span>
             <span className="text-[10px] text-[var(--label-tertiary)]">

@@ -477,6 +477,10 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
                 bibulm_runtime::fetch_basalt_releases(settings.github_token.as_deref(), &hw)
                     .await
                     .map_err(|e| anyhow!(e.to_string()))?
+            } else if engine.eq_ignore_ascii_case("vllm") {
+                bibulm_runtime::fetch_vllm_releases(settings.github_token.as_deref(), &hw)
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?
             } else {
                 bibulm_runtime::fetch_llama_cpp_releases(settings.github_token.as_deref(), &hw)
                     .await
@@ -545,6 +549,46 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
                 );
             }
         }
+        RuntimeCmd::CheckVllm => {
+            let hw = node.hardware_match_context().await;
+            let prereqs = tokio::task::spawn_blocking(move || {
+                bibulm_runtime::check_vllm_prerequisites(&hw)
+            })
+            .await
+            .context("vLLM prerequisite check failed")?;
+            if json_out {
+                print_json(&prereqs);
+            } else {
+                println!("vLLM (Docker) prerequisites ({}/{}):", prereqs.os, prereqs.arch);
+                println!(
+                    "  Docker CLI     : {} ({})",
+                    if prereqs.docker_found { "OK" } else { "MISSING" },
+                    prereqs.docker_version.as_deref().unwrap_or("not found")
+                );
+                println!(
+                    "  Docker daemon  : {}",
+                    if prereqs.docker_running { "running" } else { "NOT RUNNING" }
+                );
+                println!(
+                    "  NVIDIA GPU     : {}",
+                    if prereqs.nvidia_gpu_ready { "ready" } else { "not ready" }
+                );
+                println!(
+                    "  AMD ROCm       : {}",
+                    if prereqs.rocm_gpu_ready { "ready" } else { "not ready" }
+                );
+                if prereqs.running_in_docker {
+                    println!(
+                        "  DinD / Socket  : self={} net={}",
+                        prereqs.self_container_id.as_deref().unwrap_or("?"),
+                        prereqs.self_network.as_deref().unwrap_or("?")
+                    );
+                }
+                if let Some(ref d) = prereqs.detail {
+                    println!("  Detail         : {d}");
+                }
+            }
+        }
         RuntimeCmd::Install {
             engine,
             tag,
@@ -552,8 +596,13 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
         } => {
             let hw = node.hardware_match_context().await;
             let is_basalt = engine.eq_ignore_ascii_case("basalt");
+            let is_vllm = engine.eq_ignore_ascii_case("vllm");
             let releases = if is_basalt {
                 bibulm_runtime::fetch_basalt_releases(settings.github_token.as_deref(), &hw)
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?
+            } else if is_vllm {
+                bibulm_runtime::fetch_vllm_releases(settings.github_token.as_deref(), &hw)
                     .await
                     .map_err(|e| anyhow!(e.to_string()))?
             } else {
@@ -626,7 +675,9 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
             eprintln!();
             let keep_old = {
                 let mut s = node.settings.write().await;
-                if s.active_runtime_id.is_none() || !bibulm_runtime::is_basalt_backend(&rec.backend)
+                if s.active_runtime_id.is_none()
+                    || (!bibulm_runtime::is_basalt_backend(&rec.backend)
+                        && !bibulm_runtime::is_vllm_backend(&rec.backend))
                 {
                     s.active_runtime_id = Some(rec.id.clone());
                     save_settings(node, &s).await?;
@@ -641,7 +692,9 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
             println!(
                 "Installed runtime '{}'{} at {}",
                 rec.id,
-                if bibulm_runtime::is_basalt_backend(&rec.backend) {
+                if bibulm_runtime::is_basalt_backend(&rec.backend)
+                    || bibulm_runtime::is_vllm_backend(&rec.backend)
+                {
                     ""
                 } else {
                     " (active)"
@@ -706,6 +759,7 @@ pub async fn cmd_models(node: &HeadlessNode, cmd: ModelsCmd, json_out: bool) -> 
         ModelsCmd::Search { query, format } => {
             let fmt = match format.as_str() {
                 "basalt" => HfModelFormat::Basalt,
+                "safetensors" | "vllm" => HfModelFormat::Safetensors,
                 "all" => HfModelFormat::All,
                 _ => HfModelFormat::Gguf,
             };
@@ -739,7 +793,7 @@ pub async fn cmd_models(node: &HeadlessNode, cmd: ModelsCmd, json_out: bool) -> 
                 .await
                 .map_err(|e| anyhow!(e.to_string()))?;
             if detail.quant_options.is_empty() {
-                bail!("repository '{repo}' has no GGUF or Basalt files");
+                bail!("repository '{repo}' has no GGUF, Basalt, or Safetensors files");
             }
             let option = if let Some(q) = quant.as_deref() {
                 let wanted = q.to_ascii_lowercase();

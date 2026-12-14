@@ -515,6 +515,11 @@ export const ServerView: React.FC<ServerViewProps> = ({
                             </span>
                             <PlacementBadge status={m.placement_status} compact />
                             <MemorySourceBadge source={m.breakdown?.source} />
+                            {m.engine && (
+                              <span className="apple-badge font-mono text-[10px]">
+                                {m.engine}
+                              </span>
+                            )}
                             {m.is_jit && (
                               <span className="apple-badge apple-badge-accent text-[10px]">
                                 JIT
@@ -551,7 +556,7 @@ export const ServerView: React.FC<ServerViewProps> = ({
                           </div>
                           <div className="text-[11px] text-[var(--label-secondary)] font-mono flex flex-wrap gap-x-3 gap-y-0.5 tabular-nums">
                             <span>id: {m.alias ?? m.model_id}</span>
-                            <span>backend: 127.0.0.1:{m.port}</span>
+                            <span>backend: {m.upstream_host ?? '127.0.0.1'}:{m.port}</span>
                             <span>runtime: {m.runtime_tag}</span>
                             <span className="text-[var(--signal-green)]">
                               VRAM {formatMiB(pt.totalGpu)}

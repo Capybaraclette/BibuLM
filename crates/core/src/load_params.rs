@@ -289,6 +289,8 @@ pub struct LoadConfig {
     pub model_path: PathBuf,
     pub model_alias: Option<String>,
     pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
     /// When `false`, vision (`--mmproj`) is omitted even if a paired `mmproj_path` exists.
     pub enable_vision: bool,
     pub mmproj_path: Option<PathBuf>,
@@ -384,6 +386,7 @@ impl LoadConfig {
             model_path: model_path.into(),
             model_alias: None,
             runtime_id: None,
+            engine: None,
             enable_vision: true,
             mmproj_path: None,
             offload_mmproj: true,
@@ -615,6 +618,35 @@ pub fn sanitize_openai_body_for_basalt(obj: &mut serde_json::Map<String, serde_j
     }
 }
 
+/// Normalizes an OpenAI-compatible JSON request body for `vllm serve`, mapping
+/// `repeat_penalty` -> `repetition_penalty` and stripping `llama.cpp`-specific sampling keys.
+pub fn sanitize_openai_body_for_vllm(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(rp) = obj.remove("repeat_penalty")
+        && !obj.contains_key("repetition_penalty")
+    {
+        obj.insert("repetition_penalty".to_string(), rp);
+    }
+    for key in [
+        "repeat_last_n",
+        "typical_p",
+        "dry_multiplier",
+        "dry_base",
+        "dry_allowed_length",
+        "xtc_probability",
+        "xtc_threshold",
+        "dynatemp_range",
+        "mirostat",
+        "mirostat_tau",
+        "mirostat_eta",
+        "timings_per_token",
+        "grammar",
+        "n_predict",
+        "cache_prompt",
+    ] {
+        obj.remove(key);
+    }
+}
+
 fn default_true_alias() -> bool {
     true
 }
@@ -792,5 +824,33 @@ mod tests {
         assert!(!obj.contains_key("typical_p"));
         assert!(!obj.contains_key("xtc_probability"));
         assert!(!obj.contains_key("timings_per_token"));
+    }
+
+    #[test]
+    fn sanitize_openai_body_for_vllm_maps_penalty_and_strips_llamacpp_keys() {
+        let mut val = serde_json::json!({
+            "model": "qwen4",
+            "temperature": 0.7,
+            "repeat_penalty": 1.05,
+            "repeat_last_n": 64,
+            "typical_p": 0.9,
+            "dry_multiplier": 0.8,
+            "grammar": "root ::= \"ok\"",
+            "n_predict": 256,
+            "cache_prompt": true
+        });
+        let obj = val.as_object_mut().unwrap();
+        sanitize_openai_body_for_vllm(obj);
+        assert_eq!(
+            obj.get("repetition_penalty").and_then(|v| v.as_f64()),
+            Some(1.05)
+        );
+        assert!(!obj.contains_key("repeat_penalty"));
+        assert!(!obj.contains_key("repeat_last_n"));
+        assert!(!obj.contains_key("typical_p"));
+        assert!(!obj.contains_key("dry_multiplier"));
+        assert!(!obj.contains_key("grammar"));
+        assert!(!obj.contains_key("n_predict"));
+        assert!(!obj.contains_key("cache_prompt"));
     }
 }

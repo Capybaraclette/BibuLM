@@ -8,7 +8,7 @@ import type {
   LoadedModelInfo,
   LocalModelEntry,
 } from '../../types';
-import { api, formatBytes, getBasaltKvOptions, isBasaltRuntime } from '../../api';
+import { api, formatBytes, getBasaltKvOptions, isBasaltRuntime, isVllmModel, isVllmRuntime } from '../../api';
 import { fileNameOnly } from '../load-config/FieldPrimitives';
 
 interface MatrixBenchTabProps {
@@ -95,6 +95,13 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
   const [rows, setRows] = useState<LlamaBenchRow[]>([]);
   const [lastRunWasBasalt, setLastRunWasBasalt] = useState(false);
 
+  // vLLM serve benchmark controls
+  const [vllmNumPrompts, setVllmNumPrompts] = useState(32);
+  const [vllmInputLen, setVllmInputLen] = useState(1024);
+  const [vllmOutputLen, setVllmOutputLen] = useState(256);
+  const [vllmRequestRateRaw, setVllmRequestRateRaw] = useState('');
+  const [vllmMaxConcurrencyRaw, setVllmMaxConcurrencyRaw] = useState('4');
+
   useEffect(() => {
     if (!selectedModelId && defaultModelId) setSelectedModelId(defaultModelId);
   }, [defaultModelId, selectedModelId]);
@@ -108,8 +115,10 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
     [localModels, selectedModelId],
   );
 
+  const isVllmModelSelected = Boolean(chosenModel && isVllmModel(chosenModel));
   const isBasaltModel = Boolean(
-    chosenModel &&
+    !isVllmModelSelected &&
+      chosenModel &&
       (chosenModel.format === 'basalt' || chosenModel.path.toLowerCase().endsWith('.basalt')),
   );
 
@@ -123,8 +132,15 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
   }, [isBasaltModel, basaltKv, chosenModel?.architecture]);
 
   const compatibleRuntimes = useMemo(
-    () => runtimes.filter((r) => isBasaltRuntime(r) === isBasaltModel),
-    [runtimes, isBasaltModel],
+    () =>
+      runtimes.filter((r) =>
+        isVllmModelSelected
+          ? isVllmRuntime(r)
+          : isBasaltModel
+            ? isBasaltRuntime(r)
+            : !isBasaltRuntime(r) && !isVllmRuntime(r),
+      ),
+    [runtimes, isBasaltModel, isVllmModelSelected],
   );
 
   useEffect(() => {
@@ -196,12 +212,38 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
     const parsedBatch = parseInt(batchSizeRaw.trim(), 10);
     const parsedSpec = parseInt(basaltSpecRaw.trim(), 10);
     const parsedMaxCtx = parseInt(basaltMaxCtxRaw.trim(), 10);
-    const useBasalt = isBasaltModel || isBasaltRuntime(chosenRuntime);
+    const useVllm = isVllmModelSelected || isVllmRuntime(chosenRuntime);
+    const useBasalt = !useVllm && (isBasaltModel || isBasaltRuntime(chosenRuntime));
+    const parsedReqRate = parseFloat(vllmRequestRateRaw.trim());
+    const parsedMaxConc = parseInt(vllmMaxConcurrencyRaw.trim(), 10);
 
     try {
       const result = await api.runLlamaBenchMatrix(
         chosenRuntime?.id ?? (selectedRuntimeId || null),
-        useBasalt
+        useVllm
+          ? {
+              model_path: chosenModel.path,
+              model_id: chosenModel.id,
+              runtime_tag: chosenRuntime?.tag ?? 'active',
+              prompt_sizes: [Math.max(16, vllmInputLen)],
+              gen_sizes: [Math.max(16, vllmOutputLen)],
+              n_gpu_layers: [],
+              flash_attn: [],
+              cache_types_k: [],
+              cache_types_v: [],
+              threads: null,
+              batch_size: null,
+              ubatch_size: null,
+              repetitions: 1,
+              ple_path: null,
+              extra_args: [],
+              vllm_num_prompts: Math.max(1, vllmNumPrompts),
+              vllm_request_rate:
+                Number.isFinite(parsedReqRate) && parsedReqRate > 0 ? parsedReqRate : null,
+              vllm_max_concurrency:
+                Number.isFinite(parsedMaxConc) && parsedMaxConc > 0 ? parsedMaxConc : null,
+            }
+          : useBasalt
           ? {
               model_path: chosenModel.path,
               model_id: chosenModel.id,
@@ -243,7 +285,7 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
               extra_args: [],
             },
       );
-      setLastRunWasBasalt(useBasalt);
+      setLastRunWasBasalt(useBasalt || useVllm);
       setRows(result);
     } catch (e) {
       setError(String(e));
@@ -260,6 +302,9 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
 
   const maxSpeed = Math.max(...rows.map((r) => r.avg_ts), 1);
   const showDraftCols = rows.some((r) => r.accept_pct != null || r.draft_len != null);
+  const showVllmCols = rows.some(
+    (r) => r.mean_ttft_ms != null || r.mean_tpot_ms != null || r.request_throughput != null,
+  );
 
   return (
     <div className="space-y-4">
@@ -268,10 +313,21 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
           <div>
             <div className="text-[13px] font-semibold text-[var(--label-primary)] flex items-center gap-1.5">
               <BarChart3 className="w-4 h-4 text-[var(--accent-text)]" />
-              <span>{isBasaltModel ? 'basalt-bench Suite' : 'llama-bench Sweep Matrix'}</span>
+              <span>
+                {isVllmModelSelected
+                  ? 'vllm bench serve Benchmark'
+                  : isBasaltModel
+                    ? 'basalt-bench Suite'
+                    : 'llama-bench Sweep Matrix'}
+              </span>
             </div>
             <div className="text-[11px] text-[var(--label-secondary)] mt-0.5">
-              {isBasaltModel ? (
+              {isVllmModelSelected ? (
+                <>
+                  Runs <code className="font-mono text-[var(--label-primary)]">vllm bench serve</code>{' '}
+                  against your active vLLM Docker container (requires model loaded).
+                </>
+              ) : isBasaltModel ? (
                 <>
                   Runs native <code className="font-mono text-[var(--label-primary)]">basalt-bench -o json</code>{' '}
                   across decode fixtures (<code className="font-mono">conv, struct, prose</code>) and
@@ -303,12 +359,16 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
             {running ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
             <span>
               {running
-                ? isBasaltModel
-                  ? 'Running basalt-bench…'
-                  : 'Running Matrix…'
-                : isBasaltModel
-                  ? 'Run basalt-bench'
-                  : 'Run llama-bench Sweep'}
+                ? isVllmModelSelected
+                  ? 'Running vllm bench…'
+                  : isBasaltModel
+                    ? 'Running basalt-bench…'
+                    : 'Running Matrix…'
+                : isVllmModelSelected
+                  ? 'Run vllm bench serve'
+                  : isBasaltModel
+                    ? 'Run basalt-bench'
+                    : 'Run llama-bench Sweep'}
             </span>
           </button>
         </div>
@@ -338,8 +398,13 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
               >
                 {localModels.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.display_name} ({m.format === 'basalt' ? 'BASALT' : 'GGUF'} ·{' '}
-                    {m.quantization ?? 'Auto'} · {formatBytes(m.size_bytes)})
+                    {m.display_name} (
+                    {m.format === 'basalt'
+                      ? 'BASALT'
+                      : isVllmModel(m)
+                        ? 'SAFETENSORS'
+                        : 'GGUF'}{' '}
+                    · {m.quantization ?? 'Auto'} · {formatBytes(m.size_bytes)})
                   </option>
                 ))}
               </select>
@@ -348,7 +413,13 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
 
           <div className="space-y-1">
             <label className="text-[11px] text-[var(--label-secondary)] font-medium flex items-center justify-between">
-              <span>{isBasaltModel ? 'Basalt Runtime' : 'llama.cpp Runtime'}</span>
+              <span>
+                {isVllmModelSelected
+                  ? 'vLLM Docker Runtime'
+                  : isBasaltModel
+                    ? 'Basalt Runtime'
+                    : 'llama.cpp Runtime'}
+              </span>
               {chosenRuntime && (
                 <span
                   className={`apple-badge font-mono text-[10px] py-0 px-1.5 ${
@@ -356,9 +427,11 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                   }`}
                 >
                   {chosenRuntime.bench_exe
-                    ? isBasaltModel
-                      ? 'basalt-bench ready'
-                      : 'llama-bench ready'
+                    ? isVllmModelSelected
+                      ? 'vllm bench ready'
+                      : isBasaltModel
+                        ? 'basalt-bench ready'
+                        : 'llama-bench ready'
                     : 'bench_exe missing'}
                 </span>
               )}
@@ -370,7 +443,11 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
             >
               {compatibleRuntimes.length === 0 && (
                 <option value="">
-                  {isBasaltModel ? 'No Basalt runtime installed' : 'No llama.cpp runtime installed'}
+                  {isVllmModelSelected
+                    ? 'No vLLM runtime registered'
+                    : isBasaltModel
+                      ? 'No Basalt runtime installed'
+                      : 'No llama.cpp runtime installed'}
                 </option>
               )}
               {compatibleRuntimes.map((r) => (
@@ -456,7 +533,58 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
           );
         })()}
 
-        {isBasaltModel ? (
+        {isVllmModelSelected ? (
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5 text-[12px]">
+            <div className="space-y-1">
+              <label className="text-[11px] text-[var(--label-secondary)]">Num Prompts</label>
+              <input
+                type="number"
+                min={1}
+                value={vllmNumPrompts}
+                onChange={(e) => setVllmNumPrompts(Math.max(1, parseInt(e.target.value || '32', 10)))}
+                className="w-full bibulm-input font-mono"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-[var(--label-secondary)]">Input Tokens</label>
+              <input
+                type="number"
+                min={16}
+                value={vllmInputLen}
+                onChange={(e) => setVllmInputLen(Math.max(16, parseInt(e.target.value || '1024', 10)))}
+                className="w-full bibulm-input font-mono"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-[var(--label-secondary)]">Output Tokens</label>
+              <input
+                type="number"
+                min={16}
+                value={vllmOutputLen}
+                onChange={(e) => setVllmOutputLen(Math.max(16, parseInt(e.target.value || '256', 10)))}
+                className="w-full bibulm-input font-mono"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-[var(--label-secondary)]">Max Concurrency</label>
+              <input
+                value={vllmMaxConcurrencyRaw}
+                onChange={(e) => setVllmMaxConcurrencyRaw(e.target.value)}
+                placeholder="4"
+                className="w-full bibulm-input font-mono"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-[var(--label-secondary)]">Request Rate (req/s)</label>
+              <input
+                value={vllmRequestRateRaw}
+                onChange={(e) => setVllmRequestRateRaw(e.target.value)}
+                placeholder="inf (burst)"
+                className="w-full bibulm-input font-mono"
+              />
+            </div>
+          </div>
+        ) : isBasaltModel ? (
           <div className="space-y-3">
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 text-[12px]">
               <div className="space-y-1">
@@ -698,6 +826,13 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                   {showDraftCols && (
                     <th className="px-3 py-2 font-semibold text-right">Draft / Acc</th>
                   )}
+                  {showVllmCols && (
+                    <>
+                      <th className="px-3 py-2 font-semibold text-right">TTFT (ms)</th>
+                      <th className="px-3 py-2 font-semibold text-right">TPOT (ms)</th>
+                      <th className="px-3 py-2 font-semibold text-right">Req/s</th>
+                    </>
+                  )}
                   <th className="px-3 py-2 font-semibold text-right">Throughput (tok/s)</th>
                   <th className="px-3 py-2 font-semibold w-40">Relative</th>
                 </tr>
@@ -737,6 +872,19 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                               }`
                             : '—'}
                         </td>
+                      )}
+                      {showVllmCols && (
+                        <>
+                          <td className="px-3 py-2 text-right font-mono text-[var(--label-secondary)] tabular-nums">
+                            {row.mean_ttft_ms != null ? row.mean_ttft_ms.toFixed(1) : '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono text-[var(--label-secondary)] tabular-nums">
+                            {row.mean_tpot_ms != null ? row.mean_tpot_ms.toFixed(1) : '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono text-[var(--label-secondary)] tabular-nums">
+                            {row.request_throughput != null ? row.request_throughput.toFixed(2) : '—'}
+                          </td>
+                        </>
                       )}
                       <td className="px-3 py-2 text-right font-mono font-bold text-[var(--label-primary)] tabular-nums">
                         {row.avg_ts.toFixed(2)}{' '}

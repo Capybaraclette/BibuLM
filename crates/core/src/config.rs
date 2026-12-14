@@ -211,6 +211,18 @@ pub fn canonical_file_within<'a>(
     (canon.is_file() && ext_ok && in_root).then_some(canon)
 }
 
+/// Canonical form of `path` when it is an existing file or directory inside one of `roots`.
+pub fn canonical_path_within<'a>(
+    path: &Path,
+    roots: impl IntoIterator<Item = &'a PathBuf>,
+) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    let in_root = roots
+        .into_iter()
+        .any(|root| std::fs::canonicalize(root).is_ok_and(|r| canon.starts_with(r)));
+    ((canon.is_file() || canon.is_dir()) && in_root).then_some(canon)
+}
+
 pub fn default_data_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("BIBULM_DATA_DIR") {
         let trimmed = override_dir.trim();

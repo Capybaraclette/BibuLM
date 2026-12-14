@@ -5,7 +5,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use bibulm_core::{apply_sampling_to_openai_body, sanitize_openai_body_for_basalt};
+use bibulm_core::{
+    apply_sampling_to_openai_body, sanitize_openai_body_for_basalt, sanitize_openai_body_for_vllm,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -105,6 +107,14 @@ pub async fn handle_anthropic_messages(
                         .unwrap_or(&loaded.model_id);
                     obj.insert("model".into(), json!(target_alias));
                     sanitize_openai_body_for_basalt(obj);
+                } else if loaded.engine == "vllm" {
+                    let target_alias = loaded
+                        .alias
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&loaded.model_id);
+                    obj.insert("model".into(), json!(target_alias));
+                    sanitize_openai_body_for_vllm(obj);
                 }
             }
 
@@ -117,15 +127,17 @@ pub async fn handle_anthropic_messages(
                     "INFO",
                     log_src,
                     format!(
-                        "POST /v1/messages -> '{}' (:{}){}",
+                        "POST /v1/messages -> '{}' ({}:{}){}",
                         loaded.model_id,
+                        loaded.upstream_host,
                         loaded.port,
                         if is_stream { " [stream]" } else { "" }
                     ),
                 )
                 .await;
 
-            let upstream_url = format!("http://127.0.0.1:{}/v1/chat/completions", loaded.port);
+            let upstream_url =
+                format!("http://{}:{}/v1/chat/completions", loaded.upstream_host, loaded.port);
             let upstream_resp = match ctx
                 .http_client
                 .post(&upstream_url)

@@ -8,13 +8,14 @@ use bibulm_core::{
 };
 use bibulm_models::{
     DownloadJobState, HfDownloadFile, HfModelDetail, HfModelFormat, HfModelSummary, HfSortOrder,
-    LocalModelEntry, delete_local_model, get_hf_model_detail, scan_local_models_with_external,
-    search_hf_models_by_format,
+    LocalModelEntry, delete_local_model, get_hf_model_detail, inspect_hf_repo_for_vllm,
+    scan_local_models_with_external, search_hf_models_by_format,
 };
 use bibulm_runtime::{
     build_basalt_serve_args, build_editable_basalt_args, build_editable_llama_args,
-    build_llama_server_args, format_cli_args, format_cli_preview, is_basalt_runtime,
-    select_runtime_for_model,
+    build_editable_vllm_args, build_llama_server_args, build_vllm_docker_run_plan,
+    detect_docker_execution_context, format_cli_args, format_cli_preview, is_basalt_runtime,
+    is_hf_repo_path, is_vllm_runtime, select_runtime_for_model, vllm_image_from_server_exe,
 };
 use std::path::PathBuf;
 use tauri::State;
@@ -157,6 +158,40 @@ pub async fn preview_llama_cli(
         &config.model_path,
     )
     .ok();
+    let is_vllm = config.engine.as_deref() == Some("vllm")
+        || is_hf_repo_path(&config.model_path)
+        || config.model_path.is_dir()
+        || matched_rt.is_some_and(|r| {
+            is_vllm_runtime(&r.backend, std::path::Path::new(&r.server_exe))
+        });
+
+    if is_vllm {
+        let image = matched_rt
+            .and_then(|r| vllm_image_from_server_exe(std::path::Path::new(&r.server_exe)))
+            .unwrap_or_else(|| "vllm/vllm-openai:latest".to_string());
+        let backend = matched_rt.map(|r| r.backend.as_str()).unwrap_or("vllm-cuda");
+        let docker_ctx = detect_docker_execution_context();
+        let hf_token = state
+            .settings
+            .try_read()
+            .ok()
+            .and_then(|s| s.hf_token.clone());
+        let plan = build_vllm_docker_run_plan(
+            &image,
+            backend,
+            &config,
+            "preview",
+            51000,
+            hf_token.as_deref(),
+            &docker_ctx,
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(format_cli_preview(
+            Some(std::path::Path::new("docker")),
+            &plan.redacted_docker_args,
+        ));
+    }
+
     let is_basalt = config
         .model_path
         .extension()
@@ -206,6 +241,15 @@ pub async fn format_llama_cli_args(
         &config.model_path,
     )
     .ok();
+    let is_vllm = config.engine.as_deref() == Some("vllm")
+        || is_hf_repo_path(&config.model_path)
+        || config.model_path.is_dir()
+        || matched_rt.is_some_and(|r| {
+            is_vllm_runtime(&r.backend, std::path::Path::new(&r.server_exe))
+        });
+    if is_vllm {
+        return Ok(format_cli_args(&build_editable_vllm_args(&config)));
+    }
     let is_basalt = config
         .model_path
         .extension()
@@ -369,10 +413,22 @@ pub async fn search_hf_models(
     let token = state.settings.read().await.hf_token.clone();
     let fmt = match model_format.as_deref() {
         Some("basalt") => HfModelFormat::Basalt,
+        Some("safetensors") | Some("vllm") => HfModelFormat::Safetensors,
         Some("all") => HfModelFormat::All,
         _ => HfModelFormat::Gguf,
     };
     search_hf_models_by_format(&query, sort, fmt, extra_filter.as_deref(), 30, token.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn inspect_hf_repo_for_vllm_cmd(
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> Result<LocalModelEntry, String> {
+    let token = state.settings.read().await.hf_token.clone();
+    inspect_hf_repo_for_vllm(&repo_id, token.as_deref())
         .await
         .map_err(|e| e.to_string())
 }

@@ -2,10 +2,13 @@ use crate::state::AppState;
 use bibulm_bench::{
     LlamaBenchRequest, LlamaBenchRow, PlaygroundTurnRequest, PlaygroundTurnResult,
     QuickTestRequest, QuickTestResult, run_basalt_bench, run_llama_bench, run_playground_turn,
-    run_quick_speed_test_against_url,
+    run_quick_speed_test_against_url, run_vllm_bench,
 };
 use bibulm_core::{BenchmarkRunRecord, LoadConfig, MemoryPlacementReport};
-use bibulm_runtime::{is_basalt_runtime, resolve_bench_exe, select_runtime_for_model};
+use bibulm_runtime::{
+    hf_repo_from_path, is_basalt_runtime, is_hf_repo_path, is_vllm_runtime, resolve_bench_exe,
+    select_runtime_for_model, vllm_image_from_server_exe,
+};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
@@ -187,14 +190,56 @@ pub async fn run_llama_bench_matrix(
         )
     })?;
 
-    let is_basalt = is_basalt_runtime(&runtime.backend, &bench_exe)
-        || request
-            .model_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
+    let is_vllm = is_vllm_runtime(&runtime.backend, &bench_exe)
+        || is_hf_repo_path(&request.model_path)
+        || request.model_path.is_dir();
 
-    let rows = if is_basalt {
+    let is_basalt = !is_vllm
+        && (is_basalt_runtime(&runtime.backend, &bench_exe)
+            || request
+                .model_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("basalt")));
+
+    let rows = if is_vllm {
+        let loaded = state
+            .supervisor
+            .resolve_loaded(&request.model_id)
+            .await
+            .ok_or_else(|| {
+                "Load this vLLM model in BibuLM before running a vLLM serve benchmark matrix."
+                    .to_string()
+            })?;
+        let image = vllm_image_from_server_exe(&bench_exe)
+            .or_else(|| vllm_image_from_server_exe(std::path::Path::new(&runtime.server_exe)))
+            .ok_or_else(|| "Selected runtime is not a vLLM Docker image.".to_string())?;
+        let served_model_name = query_vllm_served_model_id(&loaded.upstream_host, loaded.port)
+            .await
+            .or_else(|| {
+                loaded
+                    .load_config
+                    .cli_flags
+                    .get("--served-model-name")
+                    .and_then(|v| match v {
+                        bibulm_core::CliFlagValue::Value(s) => Some(s.clone()),
+                        bibulm_core::CliFlagValue::MultiArg(xs) => xs.first().cloned(),
+                        _ => None,
+                    })
+            })
+            .or_else(|| loaded.load_config.model_alias.clone())
+            .or_else(|| hf_repo_from_path(&loaded.load_config.model_path))
+            .unwrap_or_else(|| loaded.display_name.clone());
+        run_vllm_bench(
+            &image,
+            &loaded.upstream_host,
+            loaded.port,
+            &served_model_name,
+            &request,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else if is_basalt {
         run_basalt_bench(&bench_exe, &request)
             .await
             .map_err(|e| e.to_string())?
@@ -220,7 +265,13 @@ pub async fn run_llama_bench_matrix(
         cfg.ple_path = request.ple_path.clone();
         let summary_preset = format!(
             "{} ({} configs)",
-            if is_basalt { "basalt-bench" } else { "llama-bench matrix" },
+            if is_vllm {
+                "vllm bench serve"
+            } else if is_basalt {
+                "basalt-bench"
+            } else {
+                "llama-bench matrix"
+            },
             rows.len()
         );
         let rec = BenchmarkRunRecord {
@@ -228,7 +279,9 @@ pub async fn run_llama_bench_matrix(
             created_at: bibulm_core::utc_now_rfc3339(),
             model_id: request.model_id.clone(),
             runtime_tag: runtime.tag.clone(),
-            kind: if is_basalt {
+            kind: if is_vllm {
+                "vllm_bench".to_string()
+            } else if is_basalt {
                 "basalt_bench".to_string()
             } else {
                 "llama_bench".to_string()
@@ -254,6 +307,22 @@ pub async fn run_llama_bench_matrix(
     }
 
     Ok(rows)
+}
+
+async fn query_vllm_served_model_id(upstream_host: &str, port: u16) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let url = format!("http://{upstream_host}:{port}/v1/models");
+    let resp = client.get(&url).send().await.ok()?;
+    let json: serde_json::Value = resp.json().await.ok()?;
+    json.get("data")?
+        .as_array()?
+        .first()?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
 }
 
 #[tauri::command]

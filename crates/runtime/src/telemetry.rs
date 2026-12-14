@@ -47,8 +47,22 @@ pub async fn fetch_llama_server_metrics(
     client: &Client,
     port: u16,
 ) -> Result<LlamaServerMetrics, String> {
-    let slots_url = format!("http://127.0.0.1:{port}/slots");
-    let metrics_url = format!("http://127.0.0.1:{port}/metrics");
+    fetch_runtime_server_metrics(client, "127.0.0.1", port).await
+}
+
+/// Fetches `/slots` (llama.cpp) and `/metrics` (Prometheus: llama.cpp or vLLM) from `{host}:{port}`.
+pub async fn fetch_runtime_server_metrics(
+    client: &Client,
+    host: &str,
+    port: u16,
+) -> Result<LlamaServerMetrics, String> {
+    let clean_host = if host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        host.trim()
+    };
+    let slots_url = format!("http://{clean_host}:{port}/slots");
+    let metrics_url = format!("http://{clean_host}:{port}/metrics");
 
     let (slots_res, metrics_res) = tokio::join!(
         client.get(&slots_url).send(),
@@ -114,6 +128,12 @@ pub async fn fetch_llama_server_metrics(
         out.predicted_tok_s = parsed.predicted_tok_s;
         out.requests_processing = parsed.requests_processing;
         out.requests_deferred = parsed.requests_deferred;
+        if out.slots_total == 0
+            && let Some(running) = parsed.requests_processing
+        {
+            out.slots_processing = running as usize;
+            out.slots_total = running as usize + parsed.requests_deferred.unwrap_or(0) as usize;
+        }
     }
 
     if !got_any {
@@ -143,16 +163,28 @@ pub fn parse_prometheus_metrics(text: &str) -> ParsedPrometheusMetrics {
         };
         let key = raw_key.split('{').next().unwrap_or(raw_key);
         match key {
-            "llamacpp:kv_cache_usage_ratio" => m.kv_cache_usage_ratio = Some(val),
+            "llamacpp:kv_cache_usage_ratio"
+            | "vllm:kv_cache_usage_perc"
+            | "vllm:gpu_cache_usage_perc" => m.kv_cache_usage_ratio = Some(val),
             "llamacpp:kv_cache_tokens" => m.kv_cache_tokens = Some(val.max(0.0) as u64),
-            "llamacpp:prompt_tokens_total" => m.prompt_tokens_total = Some(val.max(0.0) as u64),
-            "llamacpp:tokens_predicted_total" => {
+            "llamacpp:prompt_tokens_total" | "vllm:prompt_tokens_total" => {
+                m.prompt_tokens_total = Some(val.max(0.0) as u64);
+            }
+            "llamacpp:tokens_predicted_total" | "vllm:generation_tokens_total" => {
                 m.predicted_tokens_total = Some(val.max(0.0) as u64);
             }
-            "llamacpp:prompt_tokens_seconds" => m.prompt_tok_s = Some(val),
-            "llamacpp:predicted_tokens_seconds" => m.predicted_tok_s = Some(val),
-            "llamacpp:requests_processing" => m.requests_processing = Some(val.max(0.0) as u64),
-            "llamacpp:requests_deferred" => m.requests_deferred = Some(val.max(0.0) as u64),
+            "llamacpp:prompt_tokens_seconds" | "vllm:avg_prompt_throughput_toks_per_s" => {
+                m.prompt_tok_s = Some(val);
+            }
+            "llamacpp:predicted_tokens_seconds" | "vllm:avg_generation_throughput_toks_per_s" => {
+                m.predicted_tok_s = Some(val);
+            }
+            "llamacpp:requests_processing" | "vllm:num_requests_running" => {
+                m.requests_processing = Some(val.max(0.0) as u64);
+            }
+            "llamacpp:requests_deferred" | "vllm:num_requests_waiting" => {
+                m.requests_deferred = Some(val.max(0.0) as u64);
+            }
             _ => {}
         }
     }
@@ -186,5 +218,26 @@ llamacpp:requests_deferred 0
         assert_eq!(parsed.predicted_tok_s, Some(78.2));
         assert_eq!(parsed.requests_processing, Some(1));
         assert_eq!(parsed.requests_deferred, Some(0));
+    }
+
+    #[test]
+    fn parses_vllm_prometheus_metrics() {
+        let sample = r#"
+vllm:kv_cache_usage_perc{engine="0",model_name="qwen4"} 0.312
+vllm:num_requests_running{engine="0",model_name="qwen4"} 3
+vllm:num_requests_waiting{engine="0",model_name="qwen4"} 1
+vllm:prompt_tokens_total{engine="0",model_name="qwen4"} 8192
+vllm:generation_tokens_total{engine="0",model_name="qwen4"} 2048
+vllm:avg_prompt_throughput_toks_per_s{engine="0"} 3400.5
+vllm:avg_generation_throughput_toks_per_s{engine="0"} 112.4
+"#;
+        let parsed = parse_prometheus_metrics(sample);
+        assert_eq!(parsed.kv_cache_usage_ratio, Some(0.312));
+        assert_eq!(parsed.requests_processing, Some(3));
+        assert_eq!(parsed.requests_deferred, Some(1));
+        assert_eq!(parsed.prompt_tokens_total, Some(8192));
+        assert_eq!(parsed.predicted_tokens_total, Some(2048));
+        assert_eq!(parsed.prompt_tok_s, Some(3400.5));
+        assert_eq!(parsed.predicted_tok_s, Some(112.4));
     }
 }

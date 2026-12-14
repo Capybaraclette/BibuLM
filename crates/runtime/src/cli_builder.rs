@@ -175,6 +175,131 @@ fn build_basalt_serve_args_inner(
     args
 }
 
+/// Deterministically builds arguments passed after `vllm/vllm-openai` (`ENTRYPOINT ["vllm", "serve"]`).
+pub fn build_vllm_serve_args(
+    config: &LoadConfig,
+    model_arg: &str,
+    endpoint: Option<(&str, u16)>,
+) -> Vec<String> {
+    build_vllm_serve_args_inner(config, model_arg, endpoint)
+}
+
+/// Builds editable `vllm serve` CLI arguments without managed `--host`/`--port`.
+pub fn build_editable_vllm_args(config: &LoadConfig) -> Vec<String> {
+    let model_arg = crate::vllm_docker::hf_repo_from_path(&config.model_path)
+        .unwrap_or_else(|| config.model_path.to_string_lossy().into_owned());
+    build_vllm_serve_args_inner(config, &model_arg, None)
+}
+
+pub fn build_vllm_custom_args(raw: &str, endpoint: Option<(&str, u16)>) -> Vec<String> {
+    let parsed = split_extra_args(raw);
+    let mut args = Vec::with_capacity(parsed.len() + 4);
+    let mut iter = parsed.into_iter().peekable();
+
+    if let Some(first) = iter.peek()
+        && !first.starts_with('-')
+        && first
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case("vllm"))
+    {
+        iter.next();
+    }
+    if iter.peek().is_some_and(|s| s.eq_ignore_ascii_case("serve")) {
+        iter.next();
+    }
+
+    while let Some(tok) = iter.next() {
+        if endpoint.is_some() && (tok == "--host" || tok == "--port") {
+            let _ = iter.next();
+            continue;
+        }
+        if endpoint.is_some() && (tok.starts_with("--host=") || tok.starts_with("--port=")) {
+            continue;
+        }
+        args.push(tok);
+    }
+
+    if let Some((host, port)) = endpoint {
+        args.push("--host".to_string());
+        args.push(host.to_string());
+        args.push("--port".to_string());
+        args.push(port.to_string());
+    }
+    args
+}
+
+fn build_vllm_serve_args_inner(
+    config: &LoadConfig,
+    model_arg: &str,
+    endpoint: Option<(&str, u16)>,
+) -> Vec<String> {
+    if let Some(raw) = &config.custom_cli_args {
+        return build_vllm_custom_args(raw, endpoint);
+    }
+
+    let mut args = vec!["--model".to_string(), model_arg.to_string()];
+
+    if let Some(alias) = &config.model_alias
+        && !alias.trim().is_empty()
+        && !config.cli_flags.contains_key("--served-model-name")
+    {
+        args.push("--served-model-name".to_string());
+        args.push(alias.trim().to_string());
+    }
+
+    if let Some((host, port)) = endpoint {
+        args.push("--host".to_string());
+        args.push(host.to_string());
+        args.push("--port".to_string());
+        args.push(port.to_string());
+    }
+
+    if config.ctx_size > 0 && !config.cli_flags.contains_key("--max-model-len") {
+        args.push("--max-model-len".to_string());
+        args.push(config.ctx_size.to_string());
+    }
+
+    if config.parallel_slots > 1 && !config.cli_flags.contains_key("--max-num-seqs") {
+        args.push("--max-num-seqs".to_string());
+        args.push(config.parallel_slots.to_string());
+    }
+
+    if config.devices.len() > 1
+        && !config.cli_flags.contains_key("--tensor-parallel-size")
+        && !config.cli_flags.contains_key("-tp")
+    {
+        args.push("--tensor-parallel-size".to_string());
+        args.push(config.devices.len().to_string());
+    }
+
+    if let Some(tpl) = &config.chat_template_file
+        && !tpl.as_os_str().is_empty()
+        && !config.cli_flags.contains_key("--chat-template")
+    {
+        args.push("--chat-template".to_string());
+        args.push(tpl.to_string_lossy().into_owned());
+    }
+
+    if config.mtp_enabled && !config.cli_flags.contains_key("--speculative-config") {
+        let num_spec = config.draft_max.unwrap_or(3).max(1);
+        args.push("--speculative-config".to_string());
+        args.push(format!(
+            "{{\"method\":\"mtp\",\"num_speculative_tokens\":{num_spec}}}"
+        ));
+    }
+
+    if let Some(seed) = config.seed
+        && !config.cli_flags.contains_key("--seed")
+    {
+        args.push("--seed".to_string());
+        args.push(seed.to_string());
+    }
+
+    append_cli_flags_and_extra(&mut args, config);
+    args
+}
+
 fn append_cli_flags_and_extra(args: &mut Vec<String>, config: &LoadConfig) {
     // Structured flag overrides (full catalog coverage).
     for (flag, value) in &config.cli_flags {
@@ -963,5 +1088,60 @@ mod tests {
                 "503",
             ]
         );
+    }
+
+    #[test]
+    fn builds_vllm_serve_args_and_docker_run_plan_for_qwen4() {
+        let mut cfg = LoadConfig::new("hf://Qwen/Qwen4-35B-A3B-FP8");
+        cfg.engine = Some("vllm".into());
+        cfg.model_alias = Some("qwen4-35b".into());
+        cfg.ctx_size = 65536;
+        cfg.parallel_slots = 4;
+        cfg.mtp_enabled = true;
+        cfg.draft_max = Some(3);
+        cfg.cli_flags
+            .insert("--kv-cache-dtype".into(), CliFlagValue::Value("nvfp4".into()));
+        cfg.cli_flags
+            .insert("--reasoning-parser".into(), CliFlagValue::Value("qwen4".into()));
+        cfg.cli_flags
+            .insert("--tool-call-parser".into(), CliFlagValue::Value("qwen4".into()));
+        cfg.cli_flags
+            .insert("--enable-auto-tool-choice".into(), CliFlagValue::Flag(true));
+
+        let editable = build_editable_vllm_args(&cfg);
+        assert!(editable.windows(2).any(|w| w == ["--model", "Qwen/Qwen4-35B-A3B-FP8"]));
+        assert!(editable.windows(2).any(|w| w == ["--served-model-name", "qwen4-35b"]));
+        assert!(editable.windows(2).any(|w| w == ["--max-model-len", "65536"]));
+        assert!(editable.windows(2).any(|w| w == ["--max-num-seqs", "4"]));
+        assert!(editable.windows(2).any(|w| w == ["--kv-cache-dtype", "nvfp4"]));
+        assert!(editable.windows(2).any(|w| w == ["--reasoning-parser", "qwen4"]));
+        assert!(editable.windows(2).any(|w| w == ["--tool-call-parser", "qwen4"]));
+        assert!(editable.iter().any(|a| a == "--enable-auto-tool-choice"));
+        assert!(editable.windows(2).any(|w| {
+            w[0] == "--speculative-config" && w[1].contains("\"method\":\"mtp\"")
+        }));
+
+        let ctx = crate::vllm_docker::DockerExecutionContext {
+            running_in_docker: false,
+            self_container_id: None,
+            self_network: None,
+            hf_cache_host_dir: Some(std::path::PathBuf::from(r"\\?\C:\Users\dev\.cache\huggingface")),
+        };
+        let plan = crate::vllm_docker::build_vllm_docker_run_plan(
+            "vllm/vllm-openai:qwen4",
+            "vllm-cuda",
+            &cfg,
+            "Qwen/Qwen4-35B-A3B-FP8",
+            53001,
+            Some("hf_secret_123"),
+            &ctx,
+        )
+        .unwrap();
+        assert!(plan.docker_args.iter().any(|a| a == "HF_TOKEN=hf_secret_123"));
+        assert!(!plan.redacted_docker_args.iter().any(|a| a.contains("hf_secret_123")));
+        assert!(plan.redacted_docker_args.iter().any(|a| a == "HF_TOKEN=***"));
+        // Verbatim \\?\ prefix must be stripped before passing -v to Docker
+        assert!(!plan.docker_args.iter().any(|a| a.contains(r"\\?\")));
+        assert!(plan.docker_args.iter().any(|a| a == "--ipc=host"));
     }
 }

@@ -105,6 +105,7 @@ export interface SamplingParams {
 export interface LoadConfig {
   model_path: string;
   model_alias: string | null;
+  engine?: string | null;
   runtime_id: string | null;
   enable_vision: boolean;
   mmproj_path: string | null;
@@ -584,13 +585,13 @@ export interface AppUpdateProgress {
   message: string;
 }
 
-export type RuntimeEngine = 'llama.cpp' | 'basalt';
-export type HfModelFormat = 'gguf' | 'basalt' | 'all';
+export type RuntimeEngine = 'llama.cpp' | 'basalt' | 'vllm';
+export type HfModelFormat = 'gguf' | 'basalt' | 'safetensors' | 'all';
 
 export interface LocalModelEntry {
   id: string;
   display_name: string;
-  format?: 'gguf' | 'basalt' | string;
+  format?: 'gguf' | 'basalt' | 'safetensors' | 'vllm_hf' | string;
   path: string;
   source: string | null;
   shard_count: number;
@@ -631,6 +632,7 @@ export interface LoadedModelInfo {
   engine?: RuntimeEngine | string;
   runtime_id: string;
   runtime_tag: string;
+  upstream_host?: string;
   port: number;
   pid: number | null;
   is_jit: boolean;
@@ -783,6 +785,21 @@ export interface BasaltPrerequisites {
   venv_ready: boolean;
 }
 
+export interface VllmPrerequisites {
+  os: string;
+  arch: string;
+  docker_found: boolean;
+  docker_version: string | null;
+  docker_running: boolean;
+  docker_os_type: string | null;
+  nvidia_gpu_ready: boolean;
+  rocm_gpu_ready: boolean;
+  running_in_docker: boolean;
+  self_container_id: string | null;
+  self_network: string | null;
+  detail: string | null;
+}
+
 export type HfSortOrder =
   | 'best_match'
   | 'most_downloads'
@@ -801,7 +818,7 @@ export interface HfModelSummary {
   repo_id: string;
   author: string;
   name: string;
-  format?: 'gguf' | 'basalt' | string;
+  format?: 'gguf' | 'basalt' | 'safetensors' | string;
   downloads: number;
   likes: number;
   last_modified: string;
@@ -824,7 +841,7 @@ export interface HfDownloadFile {
 export interface HfQuantOption {
   id: string;
   label: string;
-  format?: 'gguf' | 'basalt' | string;
+  format?: 'gguf' | 'basalt' | 'safetensors' | string;
   quantization: string;
   total_size_bytes: number;
   shard_count: number;
@@ -962,6 +979,9 @@ export interface LlamaBenchRequest {
   basalt_spec?: number | null;
   basalt_max_context?: number | null;
   basalt_gpu?: string | null;
+  vllm_num_prompts?: number | null;
+  vllm_request_rate?: number | null;
+  vllm_max_concurrency?: number | null;
 }
 
 export interface LlamaBenchRow {
@@ -979,4 +999,7 @@ export interface LlamaBenchRow {
   test_label: string;
   accept_pct?: number | null;
   draft_len?: number | null;
+  mean_ttft_ms?: number | null;
+  mean_tpot_ms?: number | null;
+  request_throughput?: number | null;
 }

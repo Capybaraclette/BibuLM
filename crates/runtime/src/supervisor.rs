@@ -1,6 +1,11 @@
 use crate::cli_builder::{build_basalt_serve_args, build_llama_server_args};
 use crate::github::{is_basalt_executable, is_basalt_runtime};
 use crate::placement_parser::parse_placement_line;
+use crate::vllm_docker::{
+    build_vllm_docker_run_plan, detect_docker_execution_context, force_remove_docker_container,
+    force_remove_docker_container_sync, is_hf_repo_path, is_vllm_runtime,
+    vllm_image_from_server_exe,
+};
 use bibulm_core::{
     LoadConfig, MemoryComponentBreakdown, MemoryPlacementReport, PlacementStatus,
 };
@@ -66,6 +71,10 @@ fn default_llama_engine() -> String {
     "llama.cpp".to_string()
 }
 
+fn default_loopback_host() -> String {
+    "127.0.0.1".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedModelInfo {
     pub model_id: String,
@@ -75,6 +84,8 @@ pub struct LoadedModelInfo {
     pub engine: String,
     pub runtime_id: String,
     pub runtime_tag: String,
+    #[serde(default = "default_loopback_host")]
+    pub upstream_host: String,
     pub port: u16,
     pub pid: Option<u32>,
     pub is_jit: bool,
@@ -96,6 +107,8 @@ struct ManagedInstance {
     engine: String,
     runtime_id: String,
     runtime_tag: String,
+    upstream_host: String,
+    container_name: Option<String>,
     port: u16,
     pid: Option<u32>,
     is_jit: bool,
@@ -175,7 +188,7 @@ impl ModelSupervisor {
         let _ = self.log_tx.send(entry);
     }
 
-    /// Spawns a new `llama-server` child process on an ephemeral loopback port and waits until `/health` returns 200 OK.
+    /// Spawns a new `llama-server`, `basalt`, or Docker `vllm` instance and waits until `/health` returns 200 OK.
     #[allow(clippy::too_many_arguments)]
     pub async fn load_model(
         &self,
@@ -188,6 +201,36 @@ impl ModelSupervisor {
         estimated_breakdown: Option<MemoryComponentBreakdown>,
         is_jit: bool,
         evict_existing_before_load: bool,
+    ) -> Result<LoadedModelInfo, SupervisorError> {
+        self.load_model_with_token(
+            model_id,
+            display_name,
+            runtime_id,
+            runtime_tag,
+            server_exe,
+            config,
+            estimated_breakdown,
+            is_jit,
+            evict_existing_before_load,
+            None,
+        )
+        .await
+    }
+
+    /// Variant of [`ModelSupervisor::load_model`] accepting an optional `HF_TOKEN` for gated vLLM models.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_model_with_token(
+        &self,
+        model_id: String,
+        display_name: String,
+        runtime_id: String,
+        runtime_tag: String,
+        server_exe: &Path,
+        config: LoadConfig,
+        estimated_breakdown: Option<MemoryComponentBreakdown>,
+        is_jit: bool,
+        evict_existing_before_load: bool,
+        hf_token: Option<String>,
     ) -> Result<LoadedModelInfo, SupervisorError> {
         let _guard = self.load_lock.lock().await;
 
@@ -202,7 +245,10 @@ impl ModelSupervisor {
             }
         }
 
-        if !server_exe.is_file() {
+        let is_vllm = is_vllm_runtime(&runtime_id, server_exe);
+        let is_basalt = !is_vllm && is_basalt_runtime(&runtime_id, server_exe);
+
+        if !is_vllm && !server_exe.is_file() {
             return Err(SupervisorError::RuntimeNotFound(
                 server_exe.to_string_lossy().into_owned(),
             ));
@@ -216,45 +262,92 @@ impl ModelSupervisor {
         }
 
         let port = allocate_ephemeral_port().ok_or(SupervisorError::NoFreePort)?;
-        let is_basalt = is_basalt_runtime(&runtime_id, server_exe);
-        let engine_bin = if is_basalt { "basalt" } else { "llama-server" };
-        let engine = if is_basalt {
+        let engine_bin = if is_vllm {
+            "docker"
+        } else if is_basalt {
+            "basalt"
+        } else {
+            "llama-server"
+        };
+        let engine = if is_vllm {
+            "vllm".to_string()
+        } else if is_basalt {
             "basalt".to_string()
         } else {
             "llama.cpp".to_string()
         };
-        let args = if is_basalt {
-            validate_basalt_launch_args(&config)?;
-            build_basalt_serve_args(&config, "127.0.0.1", port)
+
+        let (mut cmd, upstream_host, container_name, stored_cli_args, timeout_secs) = if is_vllm {
+            let image = vllm_image_from_server_exe(server_exe).ok_or_else(|| {
+                SupervisorError::RuntimeNotFound(server_exe.to_string_lossy().into_owned())
+            })?;
+            let docker_ctx = detect_docker_execution_context();
+            let plan = build_vllm_docker_run_plan(
+                &image,
+                &runtime_id,
+                &config,
+                &model_id,
+                port,
+                hf_token.as_deref(),
+                &docker_ctx,
+            )
+            .map_err(SupervisorError::InvalidConfig)?;
+
+            let mut c = Command::new("docker");
+            c.args(&plan.docker_args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(target_os = "windows")]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
+            let wait_secs = if is_hf_repo_path(&config.model_path) {
+                1800
+            } else {
+                600
+            };
+            (
+                c,
+                plan.upstream_host,
+                Some(plan.container_name),
+                plan.redacted_docker_args,
+                wait_secs,
+            )
         } else {
-            build_llama_server_args(&config, "127.0.0.1", port)
+            let args = if is_basalt {
+                validate_basalt_launch_args(&config)?;
+                build_basalt_serve_args(&config, "127.0.0.1", port)
+            } else {
+                build_llama_server_args(&config, "127.0.0.1", port)
+            };
+            let mut c = Command::new(server_exe);
+            c.args(&args)
+                .env("LLAMA_LOG_VERBOSITY", "4")
+                .env("LLAMA_LOG_COLORS", "0")
+                .env("NO_COLOR", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            configure_runtime_command(&mut c, server_exe);
+            (c, "127.0.0.1".to_string(), None, args, 180)
         };
 
         self.push_log(
             "INFO",
             "SUPERVISOR",
             format!(
-                "Loading '{}' via {} [{}] ({}) on 127.0.0.1:{}",
+                "Loading '{}' via {} [{}] ({}) on {}:{}",
                 display_name,
                 runtime_tag,
                 engine,
                 server_exe.display(),
+                upstream_host,
                 port
             ),
         )
         .await;
-
-        let mut cmd = Command::new(server_exe);
-        cmd.args(&args)
-            // Ensure llama.cpp emits load_tensors / memory breakdown lines without ANSI color escapes
-            // while remaining safely ignored by older/custom forks that don't read these env vars.
-            .env("LLAMA_LOG_VERBOSITY", "4")
-            .env("LLAMA_LOG_COLORS", "0")
-            .env("NO_COLOR", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        configure_runtime_command(&mut cmd, server_exe);
 
         let mut child = cmd.spawn().map_err(|source| SupervisorError::SpawnFailed {
             binary: engine_bin.to_string(),
@@ -265,7 +358,8 @@ impl ModelSupervisor {
         let pid = child.id();
 
         #[cfg(target_os = "windows")]
-        if let (Some(job), Some(p)) = (&self.job_object, pid)
+        if !is_vllm
+            && let (Some(job), Some(p)) = (&self.job_object, pid)
             && let Err(e) = job.assign_pid(p)
         {
             tracing::warn!("Could not assign {engine_bin} PID {p} to Windows Job Object: {e}");
@@ -283,7 +377,13 @@ impl ModelSupervisor {
 
         let startup_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(40)));
 
-        let stream_log_tag = if is_basalt { "BASALT" } else { "LLAMA" };
+        let stream_log_tag = if is_vllm {
+            "VLLM"
+        } else if is_basalt {
+            "BASALT"
+        } else {
+            "LLAMA"
+        };
         // Spawn stdout/stderr pump tasks
         let mut stdout_pump = child.stdout.take().map(|stdout| {
             spawn_stream_pump(
@@ -310,16 +410,19 @@ impl ModelSupervisor {
             )
         });
 
-        // Poll `/health` until ready or process exits or 180s timeout.
-        let health_url = format!("http://127.0.0.1:{port}/health");
+        // Poll `/health` until ready or process exits or timeout.
+        let health_url = format!("http://{upstream_host}:{port}/health");
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
             .build()
             .expect("reqwest client");
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         loop {
             if let Ok(Some(status)) = child.try_wait() {
+                if let Some(ref cname) = container_name {
+                    force_remove_docker_container(cname).await;
+                }
                 let mut tail = drain_pumps_and_tail(
                     stdout_pump.take(),
                     stderr_pump.take(),
@@ -365,6 +468,9 @@ impl ModelSupervisor {
             if tokio::time::Instant::now() >= deadline {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                if let Some(ref cname) = container_name {
+                    force_remove_docker_container(cname).await;
+                }
                 let tail = drain_pumps_and_tail(
                     stdout_pump.take(),
                     stderr_pump.take(),
@@ -388,6 +494,8 @@ impl ModelSupervisor {
             engine,
             runtime_id,
             runtime_tag,
+            upstream_host: upstream_host.clone(),
+            container_name,
             port,
             pid,
             is_jit,
@@ -396,7 +504,7 @@ impl ModelSupervisor {
             active_requests: 0,
             placement: placement.clone(),
             load_config: config,
-            cli_args: args,
+            cli_args: stored_cli_args,
             child,
         };
 
@@ -407,8 +515,9 @@ impl ModelSupervisor {
             "INFO",
             "SUPERVISOR",
             format!(
-                "Model '{}' ready on 127.0.0.1:{} — placement: {:?} (VRAM {:.0} MiB / RAM {:.0} MiB)",
+                "Model '{}' ready on {}:{} — placement: {:?} (VRAM {:.0} MiB / RAM {:.0} MiB)",
                 display_name,
+                upstream_host,
                 port,
                 info_snap.placement_status,
                 info_snap.placement.total_gpu_mib(),
@@ -416,7 +525,7 @@ impl ModelSupervisor {
             ),
         )
         .await;
-        info!("Loaded model {model_id} on port {port}");
+        info!("Loaded model {model_id} on {upstream_host}:{port}");
         Ok(info_snap)
     }
 
@@ -495,7 +604,13 @@ impl ModelSupervisor {
             }
         }
         for id in &crashed {
-            map.remove(id);
+            if let Some(inst) = map.remove(id)
+                && let Some(cname) = inst.container_name
+            {
+                tokio::spawn(async move {
+                    force_remove_docker_container(&cname).await;
+                });
+            }
         }
         if !crashed.is_empty() {
             self.bump_memory_epoch();
@@ -637,6 +752,18 @@ impl Default for ModelSupervisor {
     }
 }
 
+impl Drop for ModelSupervisor {
+    fn drop(&mut self) {
+        if let Ok(map) = self.instances.try_read() {
+            for inst in map.values() {
+                if let Some(ref cname) = inst.container_name {
+                    force_remove_docker_container_sync(cname);
+                }
+            }
+        }
+    }
+}
+
 async fn snapshot_instance(inst: &ManagedInstance) -> LoadedModelInfo {
     let placement = inst.placement.read().await.clone();
     let status = placement.status();
@@ -651,6 +778,7 @@ async fn snapshot_instance(inst: &ManagedInstance) -> LoadedModelInfo {
         engine: inst.engine.clone(),
         runtime_id: inst.runtime_id.clone(),
         runtime_tag: inst.runtime_tag.clone(),
+        upstream_host: inst.upstream_host.clone(),
         port: inst.port,
         pid: inst.pid,
         is_jit: inst.is_jit,
@@ -863,6 +991,9 @@ fn validate_basalt_launch_args(config: &LoadConfig) -> Result<(), SupervisorErro
 }
 
 async fn terminate_instance_process(inst: &mut ManagedInstance) {
+    if let Some(ref cname) = inst.container_name {
+        force_remove_docker_container(cname).await;
+    }
     #[cfg(target_os = "windows")]
     if inst.engine == "basalt"
         && let Some(pid) = inst.pid
@@ -1123,6 +1254,8 @@ mod tests {
                 engine: "llama.cpp".into(),
                 runtime_id: "rt-1".into(),
                 runtime_tag: "b5200".into(),
+                upstream_host: "127.0.0.1".into(),
+                container_name: None,
                 port: 43210,
                 pid: expected_pid,
                 is_jit: true,

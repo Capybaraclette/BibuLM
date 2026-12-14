@@ -42,10 +42,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 }) => {
   const [query, setQuery] = useState('');
   const [capFilter, setCapFilter] = useState<
-    'all' | 'basalt' | 'moe' | 'reasoning' | 'vision' | 'embedding'
+    'all' | 'safetensors' | 'basalt' | 'moe' | 'reasoning' | 'vision' | 'embedding'
   >('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<LocalModelEntry | null>(null);
+  const [hfRepoInput, setHfRepoInput] = useState('');
+  const [inspectingHfRepo, setInspectingHfRepo] = useState(false);
+  const [hfInspectError, setHfInspectError] = useState<string | null>(null);
+
+  const handleLoadHfRepo = async () => {
+    const clean = hfRepoInput.trim();
+    if (!clean || inspectingHfRepo) return;
+    setInspectingHfRepo(true);
+    setHfInspectError(null);
+    try {
+      const entry = await api.inspectHfRepoForVllm(clean);
+      onConfigureLoad(entry);
+    } catch (e) {
+      setHfInspectError(String(e));
+    } finally {
+      setInspectingHfRepo(false);
+    }
+  };
 
   const handleAddFolder = async () => {
     const selected = await open({ directory: true, multiple: false, title: 'Add Models Folder (GGUF / .basalt)' });
@@ -65,6 +83,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   };
 
   const filtered = models.filter((m) => {
+    if (
+      capFilter === 'safetensors' &&
+      m.format !== 'safetensors' &&
+      m.format !== 'vllm_hf'
+    )
+      return false;
     if (capFilter === 'basalt' && m.format !== 'basalt') return false;
     if (capFilter === 'moe' && !m.is_moe) return false;
     if (capFilter === 'reasoning' && !m.supports_reasoning) return false;
@@ -90,7 +114,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         title={`Local Model Library (${models.length})`}
         subtitle={
           <>
-            Native Rust GGUF &amp; .basalt inspection · {formatBytes(totalSize)} across{' '}
+            Native Rust GGUF, Safetensors &amp; .basalt inspection · {formatBytes(totalSize)} across{' '}
             {settings.models_dirs.length} director{settings.models_dirs.length === 1 ? 'y' : 'ies'}
           </>
         }
@@ -117,12 +141,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         }
       />
 
-      {/* Capability Filter Bar */}
-      <div className="px-6 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex items-center shrink-0">
+      {/* Capability Filter Bar & Direct HF Repo vLLM Launcher */}
+      <div className="px-6 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="apple-segmented">
           {(
             [
               { id: 'all', label: 'All Models' },
+              { id: 'safetensors', label: 'Safetensors (vLLM)' },
               { id: 'basalt', label: 'Basalt (.basalt)' },
               { id: 'moe', label: 'MoE' },
               { id: 'reasoning', label: 'Reasoning' },
@@ -142,7 +167,32 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </button>
           ))}
         </div>
+
+        <div className="flex items-center gap-1.5">
+          <input
+            value={hfRepoInput}
+            onChange={(e) => setHfRepoInput(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && handleLoadHfRepo()}
+            placeholder="HF repo for vLLM (e.g. Qwen/Qwen4-35B-A3B-FP8)"
+            className="bibulm-input h-7 w-72 font-mono text-[11px]"
+          />
+          <button
+            type="button"
+            onClick={handleLoadHfRepo}
+            disabled={!hfRepoInput.trim() || inspectingHfRepo}
+            className="bibulm-btn-secondary h-7 px-2.5 text-[11px]"
+            title="Fetch config.json from HuggingFace and open vLLM configuration"
+          >
+            {inspectingHfRepo ? 'Inspecting…' : 'Open with vLLM'}
+          </button>
+        </div>
       </div>
+
+      {hfInspectError && (
+        <div className="mx-6 mt-3 rounded-xl bg-[var(--signal-red-soft)] border border-[var(--signal-red-border)] px-3.5 py-2 text-[11px] text-[var(--signal-red)]">
+          Failed to inspect HF repo for vLLM: {hfInspectError}
+        </div>
+      )}
 
       {/* Model List */}
       <div className="flex-1 overflow-y-auto p-6 space-y-2.5">
@@ -176,6 +226,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     {m.format === 'basalt' && (
                       <span className="apple-badge apple-badge-accent font-mono text-[10px] font-semibold">
                         BASALT
+                      </span>
+                    )}
+                    {(m.format === 'safetensors' || m.format === 'vllm_hf') && (
+                      <span className="apple-badge apple-badge-purple font-mono text-[10px] font-semibold">
+                        SAFETENSORS · vLLM
                       </span>
                     )}
                     {m.source && (

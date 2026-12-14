@@ -107,6 +107,11 @@ export const MemorySourceBadge: React.FC<{ source?: string | null }> = ({ source
       cls: '',
       title: 'Estimated natively from .basalt v2 metadata and Basalt memory rules',
     },
+    estimated_vllm: {
+      label: 'Estimated (vLLM)',
+      cls: 'apple-badge-purple',
+      title: 'Estimated natively from HuggingFace config.json / Safetensors headers and vLLM memory rules',
+    },
   };
   const item = map[source];
   if (!item) return null;

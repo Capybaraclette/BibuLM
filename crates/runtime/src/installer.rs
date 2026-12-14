@@ -299,6 +299,10 @@ pub async fn install_runtime_variant<F>(
 where
     F: FnMut(InstallProgress) + Send,
 {
+    if crate::vllm_docker::is_vllm_backend(&variant.backend) {
+        return crate::vllm_docker::install_vllm_variant(db, variant, release_notes, on_progress)
+            .await;
+    }
     fs::create_dir_all(runtimes_dir)?;
     let install_dir = runtimes_dir.join(sanitize_folder_name(&variant.id));
     fs::create_dir_all(&install_dir)?;
@@ -542,6 +546,9 @@ pub fn register_custom_runtime(
 /// Resolves `llama-bench` / `basalt-bench` executable path for an installed runtime record, falling back to
 /// scanning `install_dir` / `server_exe` parent for runtimes installed before `bench_exe` discovery.
 pub fn resolve_bench_exe(rec: &InstalledRuntimeRecord) -> Option<PathBuf> {
+    if crate::vllm_docker::is_vllm_runtime(&rec.backend, Path::new(&rec.server_exe)) {
+        return Some(PathBuf::from(&rec.server_exe));
+    }
     if let Some(ref b) = rec.bench_exe {
         let p = PathBuf::from(b);
         if p.is_file() {
@@ -582,12 +589,21 @@ pub fn select_runtime_for_model<'a>(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
+    let model_is_vllm =
+        crate::vllm_docker::is_hf_repo_path(model_path) || model_path.is_dir();
 
     let matching: Vec<&InstalledRuntimeRecord> = runtimes
         .iter()
         .filter(|r| {
-            crate::github::is_basalt_runtime(&r.backend, Path::new(&r.server_exe))
-                == model_is_basalt
+            let is_b = crate::github::is_basalt_runtime(&r.backend, Path::new(&r.server_exe));
+            let is_v = crate::vllm_docker::is_vllm_runtime(&r.backend, Path::new(&r.server_exe));
+            if model_is_basalt {
+                is_b
+            } else if model_is_vllm {
+                is_v
+            } else {
+                !is_b && !is_v
+            }
         })
         .collect();
 
@@ -602,6 +618,8 @@ pub fn select_runtime_for_model<'a>(
 
     if model_is_basalt {
         Err("No Basalt runtime installed. Open the Runtime tab to install Basalt (recommended for NVIDIA Blackwell sm120/121 GPUs) or add a custom basalt binary.".to_string())
+    } else if model_is_vllm {
+        Err("No vLLM (Docker) runtime installed. Open the Runtime tab -> vLLM (Docker) and pull an official vllm/vllm-openai image.".to_string())
     } else {
         Err("No llama.cpp runtime installed. Open the Runtime tab to download an official ggml-org/llama.cpp build or add a custom llama-server binary.".to_string())
     }
@@ -613,6 +631,8 @@ pub fn runtime_family(backend: &str) -> &str {
     let b = backend.trim();
     if b.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("basalt")) {
         "basalt"
+    } else if crate::vllm_docker::is_vllm_backend(b) {
+        "vllm"
     } else if b.eq_ignore_ascii_case("cuda")
         || b.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("cuda-"))
     {
@@ -666,7 +686,9 @@ pub fn prune_old_runtimes(
 pub fn uninstall_runtime(db: &Database, id: &str) -> Result<(), InstallerError> {
     let runtimes = db.list_runtimes()?;
     if let Some(rt) = runtimes.into_iter().find(|r| r.id == id) {
-        if !rt.is_custom {
+        let is_vllm =
+            crate::vllm_docker::is_vllm_runtime(&rt.backend, Path::new(&rt.server_exe));
+        if !rt.is_custom && !is_vllm {
             let dir = PathBuf::from(&rt.install_dir);
             if dir.is_dir() {
                 let _ = fs::remove_dir_all(&dir);

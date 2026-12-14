@@ -29,7 +29,17 @@ import type {
   RopeScalingType,
   SplitMode,
 } from '../types';
-import { api, defaultLoadConfigForModel, formatBytes, formatMiB, getBasaltKvOptions, isBasaltRuntime } from '../api';
+import {
+  api,
+  defaultLoadConfigForModel,
+  formatBytes,
+  formatMiB,
+  getBasaltKvOptions,
+  getVllmKvOptions,
+  isBasaltRuntime,
+  isVllmModel,
+  isVllmRuntime,
+} from '../api';
 import { Toggle } from './Toggle';
 const LlamaFlagsCatalogPanel = lazy(() =>
   import('./LlamaFlagsCatalogPanel').then((m) => ({ default: m.LlamaFlagsCatalogPanel })),
@@ -149,12 +159,14 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
     };
   }, [model, settings, remoteTarget]);
 
-  // Discover supported flags from selected runtime when advanced panel is expanded
+  // Discover supported flags from selected runtime when advanced panel (or vLLM catalog) is open
   useEffect(() => {
-    if (!showAdvanced || remoteTarget) return;
+    if (!showAdvanced) return;
     let cancelled = false;
-    api
-      .discoverRuntimeFlags(config.runtime_id)
+    const req = remoteTarget
+      ? api.remoteDiscoverRuntimeFlags(remoteTarget.peer.node_id, config.runtime_id)
+      : api.discoverRuntimeFlags(config.runtime_id);
+    req
       .then((flags) => {
         if (!cancelled) setDiscoveredFlags(flags);
       })
@@ -238,13 +250,45 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
   const effectiveRuntimes = remoteInspect ? remoteInspect.runtimes : runtimes;
   const isBasaltModel =
     model.format === 'basalt' || model.path.toLowerCase().endsWith('.basalt');
+  const isVllmModelEntry = isVllmModel(model);
   const selectedRuntime =
     effectiveRuntimes.find((r) => r.id === config.runtime_id) ??
-    effectiveRuntimes.find((r) => isBasaltRuntime(r) === isBasaltModel) ??
+    effectiveRuntimes.find((r) =>
+      isVllmModelEntry
+        ? isVllmRuntime(r)
+        : isBasaltModel
+          ? isBasaltRuntime(r)
+          : !isBasaltRuntime(r) && !isVllmRuntime(r),
+    ) ??
     null;
-  const isBasaltEngine = isBasaltModel || isBasaltRuntime(selectedRuntime);
+  const isVllmEngine =
+    isVllmModelEntry || config.engine === 'vllm' || isVllmRuntime(selectedRuntime);
+  const isBasaltEngine = !isVllmEngine && (isBasaltModel || isBasaltRuntime(selectedRuntime));
+  const vllmRuntimeMissing =
+    isVllmModelEntry && !effectiveRuntimes.some((r) => isVllmRuntime(r));
   const basaltRuntimeMissing =
     isBasaltModel && !effectiveRuntimes.some((r) => isBasaltRuntime(r));
+  const vllmKvMeta = getVllmKvOptions(model.architecture);
+  const getVllmFlagVal = (flag: string): string => {
+    const entry = config.cli_flags?.[flag];
+    return entry?.kind === 'value' ? entry.value : '';
+  };
+  const getVllmFlagBool = (flag: string): boolean => {
+    const entry = config.cli_flags?.[flag];
+    return entry?.kind === 'flag' ? entry.value : false;
+  };
+  const setVllmFlag = (flag: string, value: string | boolean | null, clearOther?: string) => {
+    const nextFlags = { ...(config.cli_flags ?? {}) };
+    if (clearOther) delete nextFlags[clearOther];
+    if (value === null || value === '' || value === false) {
+      delete nextFlags[flag];
+    } else if (typeof value === 'boolean') {
+      nextFlags[flag] = { kind: 'flag', value: true };
+    } else {
+      nextFlags[flag] = { kind: 'value', value };
+    }
+    patch({ cli_flags: nextFlags, engine: 'vllm' });
+  };
   const basaltKvMeta = getBasaltKvOptions(model.architecture);
   const rawBasaltKv =
     config.cli_flags?.['--kv']?.kind === 'value' ? config.cli_flags['--kv'].value : '';
@@ -274,6 +318,15 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
   }, [isBasaltEngine, rawBasaltKv, model.architecture]);
 
   useEffect(() => {
+    if (isVllmModelEntry && !config.runtime_id) {
+      const match = effectiveRuntimes.find((r) => isVllmRuntime(r));
+      if (match) {
+        setConfig((prev) =>
+          prev.runtime_id ? prev : { ...prev, runtime_id: match.id, engine: 'vllm' },
+        );
+      }
+      return;
+    }
     if (!isBasaltModel || config.runtime_id) return;
     const match = effectiveRuntimes.find((r) => isBasaltRuntime(r));
     if (match) {
@@ -281,7 +334,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
         prev.runtime_id ? prev : { ...prev, runtime_id: match.id },
       );
     }
-  }, [isBasaltModel, config.runtime_id, effectiveRuntimes]);
+  }, [isVllmModelEntry, isBasaltModel, config.runtime_id, effectiveRuntimes]);
   const effectiveDraftModels = remoteInspect
     ? remoteInspect.draft_models
     : localModels
@@ -397,7 +450,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
               )}
             </div>
             <p className="text-[11px] text-[var(--label-secondary)] mt-0.5">
-              {model.architecture ?? (isBasaltModel ? 'BASALT' : 'GGUF')} • {model.quantization ?? 'Unknown Quant'}
+              {model.architecture ?? (isVllmModelEntry ? 'Safetensors' : isBasaltModel ? 'BASALT' : 'GGUF')} • {model.quantization ?? 'BF16 / Native'}
               {model.is_moe &&
                 ` • MoE (${model.expert_count ?? '?'}E / ${model.expert_used_count ?? '?'}A)`}
               {model.has_mtp && ` • MTP (${model.mtp_layer_count || 1}L)`}
@@ -414,6 +467,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
           estimate={estimate}
           config={config}
           isBasalt={isBasaltEngine}
+          isVllm={isVllmEngine}
           guardrailLevel={effectiveGuardrail}
           limitDedicatedVram={settings.limit_offload_to_dedicated_vram}
           forceOverride={forceOverride}
@@ -425,13 +479,567 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
 
         {/* Scrollable Config Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 text-[12px] bg-[var(--bg-surface)]">
+          {vllmRuntimeMissing && (
+            <div className="rounded-xl bg-[var(--signal-amber-soft)] border border-[var(--signal-amber-border)] px-3.5 py-2.5 text-[12px] text-[var(--signal-amber)]">
+              No vLLM Docker runtime is registered yet. Open the <strong>Runtime</strong> tab and select or register a <strong>vLLM (Docker)</strong> image (e.g. <code>vllm/vllm-openai:qwen4</code> or <code>latest</code>).
+            </div>
+          )}
           {basaltRuntimeMissing && (
             <div className="rounded-xl bg-[var(--signal-amber-soft)] border border-[var(--signal-amber-border)] px-3.5 py-2.5 text-[12px] text-[var(--signal-amber)]">
               No Basalt runtime is installed yet. Open the <strong>Runtime</strong> tab and install <strong>Basalt (.basalt · sm120/121)</strong> before loading this model.
             </div>
           )}
 
-          {isBasaltEngine ? (
+          {isVllmEngine ? (
+            <div className="space-y-4">
+              {/* vLLM Core & Quick Recipes */}
+              <div className="apple-card-inset p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--label-primary)]">
+                    vLLM (Docker) Configuration
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextFlags = { ...(config.cli_flags ?? {}) };
+                        nextFlags['--kv-cache-dtype'] = { kind: 'value', value: 'nvfp4' };
+                        nextFlags['--attention-config.indexer_kv_dtype'] = {
+                          kind: 'value',
+                          value: 'fp8',
+                        };
+                        nextFlags['--gpu-memory-utilization'] = { kind: 'value', value: '0.90' };
+                        nextFlags['--enable-prefix-caching'] = { kind: 'flag', value: true };
+                        nextFlags['--trust-remote-code'] = { kind: 'flag', value: true };
+                        nextFlags['--reasoning-parser'] = { kind: 'value', value: 'qwen4' };
+                        nextFlags['--enable-auto-tool-choice'] = { kind: 'flag', value: true };
+                        nextFlags['--tool-call-parser'] = { kind: 'value', value: 'qwen4' };
+                        if (model.has_mtp) {
+                          nextFlags['--speculative-config'] = {
+                            kind: 'value',
+                            value: JSON.stringify({
+                              method: 'mtp',
+                              num_speculative_tokens: 3,
+                              index_share_for_mtp_iteration: true,
+                            }),
+                          };
+                        }
+                        patch({
+                          engine: 'vllm',
+                          ctx_size: Math.min(65536, maxCtx),
+                          parallel_slots: 8,
+                          cli_flags: nextFlags,
+                        });
+                      }}
+                      className="bibulm-btn-secondary h-6 px-2 text-[10px]"
+                      title="Configure NVFP4 KV cache, QSA Indexer FP8, Qwen4 reasoning/tool parsers, and MTP speculative decoding"
+                    >
+                      Qwen4 Optimal (NVFP4 + MTP)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextFlags = { ...(config.cli_flags ?? {}) };
+                        nextFlags['--kv-cache-dtype'] = { kind: 'value', value: 'fp8' };
+                        nextFlags['--enable-prefix-caching'] = { kind: 'flag', value: true };
+                        nextFlags['--enable-chunked-prefill'] = { kind: 'flag', value: true };
+                        nextFlags['--gpu-memory-utilization'] = { kind: 'value', value: '0.92' };
+                        patch({
+                          engine: 'vllm',
+                          ctx_size: Math.min(262144, maxCtx),
+                          parallel_slots: 4,
+                          cli_flags: nextFlags,
+                        });
+                      }}
+                      className="bibulm-btn-secondary h-6 px-2 text-[10px]"
+                      title="Configure FP8 KV cache + chunked prefill for long context"
+                    >
+                      Long Context (FP8 KV)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextFlags = { ...(config.cli_flags ?? {}) };
+                        nextFlags['--kv-cache-dtype'] = { kind: 'value', value: 'fp8' };
+                        nextFlags['--enforce-eager'] = { kind: 'flag', value: true };
+                        nextFlags['--gpu-memory-utilization'] = { kind: 'value', value: '0.85' };
+                        delete nextFlags['--speculative-config'];
+                        patch({
+                          engine: 'vllm',
+                          ctx_size: Math.min(16384, maxCtx),
+                          parallel_slots: 2,
+                          cli_flags: nextFlags,
+                        });
+                      }}
+                      className="bibulm-btn-secondary h-6 px-2 text-[10px]"
+                      title="Save ~1.5 GiB CUDA graph VRAM and reduce concurrency headroom"
+                    >
+                      Tight VRAM (Eager)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">vLLM Docker Image</span>
+                    <select
+                      value={config.runtime_id ?? ''}
+                      onChange={(e) =>
+                        patch({ runtime_id: e.target.value || null, engine: 'vllm' })
+                      }
+                      className="w-48 apple-select h-7 font-mono text-[11px]"
+                    >
+                      <option value="">Default installed vLLM</option>
+                      {effectiveRuntimes
+                        .filter((r) => isVllmRuntime(r))
+                        .map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.tag} ({r.backend})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      Served Name (--served-model-name)
+                    </span>
+                    <input
+                      value={config.model_alias ?? ''}
+                      onChange={(e) => patch({ model_alias: e.target.value || null })}
+                      placeholder={model.id}
+                      className="w-44 bibulm-input h-7 font-mono"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">Weight Dtype (--dtype)</span>
+                    <select
+                      value={getVllmFlagVal('--dtype') || 'auto'}
+                      onChange={(e) =>
+                        setVllmFlag('--dtype', e.target.value === 'auto' ? null : e.target.value)
+                      }
+                      className="w-44 apple-select h-7 font-mono"
+                    >
+                      <option value="auto">auto (model config)</option>
+                      <option value="bfloat16">bfloat16</option>
+                      <option value="float16">float16</option>
+                      <option value="half">half</option>
+                      <option value="float32">float32</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      Quantization (--quantization)
+                    </span>
+                    <select
+                      value={getVllmFlagVal('--quantization')}
+                      onChange={(e) => setVllmFlag('--quantization', e.target.value || null)}
+                      className="w-44 apple-select h-7 font-mono"
+                    >
+                      <option value="">auto (from config.json)</option>
+                      <option value="fp8">fp8</option>
+                      <option value="modelopt_fp4">modelopt_fp4 (NVFP4)</option>
+                      <option value="modelopt">modelopt</option>
+                      <option value="compressed-tensors">compressed-tensors</option>
+                      <option value="awq_marlin">awq_marlin</option>
+                      <option value="gptq_marlin">gptq_marlin</option>
+                      <option value="mxfp4">mxfp4</option>
+                      <option value="bitsandbytes">bitsandbytes</option>
+                      <option value="experts_int8">experts_int8</option>
+                      <option value="torchao">torchao</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      GPU Memory Util (--gpu-memory-utilization)
+                    </span>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={0.99}
+                      step={0.02}
+                      value={getVllmFlagVal('--gpu-memory-utilization') || '0.90'}
+                      onChange={(e) =>
+                        setVllmFlag('--gpu-memory-utilization', e.target.value || null)
+                      }
+                      className="w-24 bibulm-input h-7 text-right font-mono tabular-nums"
+                    />
+                  </div>
+
+                  <NumberField
+                    label="Max Concurrent Seqs (--max-num-seqs)"
+                    value={config.parallel_slots}
+                    placeholder="8"
+                    onChange={(v) => patch({ parallel_slots: Math.max(1, v ?? 8) })}
+                  />
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      Tensor Parallel (-tp)
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={16}
+                      value={getVllmFlagVal('--tensor-parallel-size')}
+                      placeholder="1"
+                      onChange={(e) =>
+                        setVllmFlag(
+                          '--tensor-parallel-size',
+                          e.target.value && Number(e.target.value) > 1 ? e.target.value : null,
+                        )
+                      }
+                      className="w-24 bibulm-input h-7 text-right font-mono tabular-nums"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      CPU Offload GiB (--cpu-offload-gb)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={512}
+                      step={1}
+                      value={getVllmFlagVal('--cpu-offload-gb')}
+                      placeholder="0"
+                      onChange={(e) =>
+                        setVllmFlag(
+                          '--cpu-offload-gb',
+                          e.target.value && Number(e.target.value) > 0 ? e.target.value : null,
+                        )
+                      }
+                      className="w-24 bibulm-input h-7 text-right font-mono tabular-nums"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between">
+                    <span className="text-[var(--label-secondary)]">
+                      Enforce Eager (no CUDA Graphs)
+                    </span>
+                    <Toggle
+                      checked={getVllmFlagBool('--enforce-eager')}
+                      onChange={(v) => setVllmFlag('--enforce-eager', v ? true : null)}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between">
+                    <span className="text-[var(--label-secondary)]">
+                      Trust HF Remote Code
+                    </span>
+                    <Toggle
+                      checked={getVllmFlagBool('--trust-remote-code')}
+                      onChange={(v) => setVllmFlag('--trust-remote-code', v ? true : null)}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Context Length & KV Cache */}
+              <div className="apple-card-inset p-4 space-y-3">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="font-semibold text-[var(--label-primary)]">
+                        Max Context Length (--max-model-len)
+                      </span>
+                      <span className="ml-2 text-[11px] text-[var(--label-tertiary)]">
+                        Model supports up to{' '}
+                        <code className="text-[var(--label-secondary)]">{maxCtx}</code>
+                      </span>
+                    </div>
+                    <input
+                      type="number"
+                      min={512}
+                      max={maxCtx}
+                      step={512}
+                      value={config.ctx_size}
+                      onChange={(e) =>
+                        patch({ ctx_size: Math.max(512, parseInt(e.target.value || '8192', 10)) })
+                      }
+                      className="w-28 bibulm-input h-7 text-right font-mono tabular-nums"
+                    />
+                  </div>
+                  <input
+                    type="range"
+                    min={512}
+                    max={maxCtx}
+                    step={512}
+                    value={config.ctx_size}
+                    onChange={(e) => patch({ ctx_size: parseInt(e.target.value, 10) })}
+                    className="w-full"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {ctxPresets.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => patch({ ctx_size: c })}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums transition-colors cursor-pointer ${
+                          config.ctx_size === c
+                            ? 'bg-[var(--accent)] text-white font-medium'
+                            : 'bg-[var(--bg-control)] text-[var(--label-secondary)] hover:text-[var(--label-primary)]'
+                        }`}
+                      >
+                        {c >= 1024 ? `${c / 1024}K` : c}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--border-hairline)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      KV Cache Dtype (--kv-cache-dtype)
+                    </span>
+                    <select
+                      value={getVllmFlagVal('--kv-cache-dtype') || 'auto'}
+                      onChange={(e) =>
+                        setVllmFlag(
+                          '--kv-cache-dtype',
+                          e.target.value === 'auto' ? null : e.target.value,
+                        )
+                      }
+                      className="w-44 apple-select h-7 font-mono"
+                    >
+                      {vllmKvMeta.options.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      QSA Indexer KV (--attention-config)
+                    </span>
+                    <select
+                      value={getVllmFlagVal('--attention-config.indexer_kv_dtype')}
+                      onChange={(e) =>
+                        setVllmFlag(
+                          '--attention-config.indexer_kv_dtype',
+                          e.target.value || null,
+                        )
+                      }
+                      className="w-44 apple-select h-7 font-mono"
+                    >
+                      <option value="">auto</option>
+                      <option value="fp8">fp8 (Qwen4 QSA rec.)</option>
+                      <option value="bfloat16">bfloat16</option>
+                      <option value="float16">float16</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between">
+                    <span className="text-[var(--label-secondary)]">
+                      Automatic Prefix Caching
+                    </span>
+                    <Toggle
+                      checked={getVllmFlagBool('--enable-prefix-caching')}
+                      onChange={(v) =>
+                        setVllmFlag(
+                          '--enable-prefix-caching',
+                          v ? true : null,
+                          '--no-enable-prefix-caching',
+                        )
+                      }
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between">
+                    <span className="text-[var(--label-secondary)]">
+                      Chunked Prefill
+                    </span>
+                    <Toggle
+                      checked={getVllmFlagBool('--enable-chunked-prefill')}
+                      onChange={(v) =>
+                        setVllmFlag(
+                          '--enable-chunked-prefill',
+                          v ? true : null,
+                          '--no-enable-chunked-prefill',
+                        )
+                      }
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      KV CPU Offload (GiB)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={512}
+                      step={4}
+                      value={getVllmFlagVal('--kv-offloading-size')}
+                      placeholder="0 (off)"
+                      onChange={(e) =>
+                        setVllmFlag(
+                          '--kv-offloading-size',
+                          e.target.value && Number(e.target.value) > 0 ? e.target.value : null,
+                        )
+                      }
+                      className="w-28 bibulm-input h-7 text-right font-mono tabular-nums"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      KV Offload Backend
+                    </span>
+                    <select
+                      value={getVllmFlagVal('--kv-offloading-backend')}
+                      onChange={(e) =>
+                        setVllmFlag('--kv-offloading-backend', e.target.value || null)
+                      }
+                      className="w-36 apple-select h-7 font-mono"
+                    >
+                      <option value="">auto</option>
+                      <option value="native">native</option>
+                      <option value="lmcache">lmcache</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Reasoning, Tools & Speculative / MTP */}
+              <div className="apple-card-inset p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--label-primary)]">
+                    Reasoning, Tool Calling &amp; Speculative / MTP
+                  </span>
+                  {model.has_mtp && (
+                    <span className="apple-badge apple-badge-green font-mono text-[10px]">
+                      Native MTP ({model.mtp_layer_count || 1}L)
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      Reasoning Parser
+                    </span>
+                    <select
+                      value={getVllmFlagVal('--reasoning-parser')}
+                      onChange={(e) => setVllmFlag('--reasoning-parser', e.target.value || null)}
+                      className="w-44 apple-select h-7 font-mono"
+                    >
+                      <option value="">None (raw text)</option>
+                      <option value="qwen4">qwen4</option>
+                      <option value="qwen3">qwen3</option>
+                      <option value="deepseek_r1">deepseek_r1</option>
+                      <option value="gemma4">gemma4</option>
+                      <option value="glm45">glm45</option>
+                      <option value="granite">granite</option>
+                      <option value="mistral">mistral</option>
+                      <option value="openai_gptoss">openai_gptoss</option>
+                      <option value="step3">step3</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">
+                      Tool Call Parser
+                    </span>
+                    <select
+                      value={getVllmFlagVal('--tool-call-parser')}
+                      onChange={(e) => {
+                        const val = e.target.value || null;
+                        const nextFlags = { ...(config.cli_flags ?? {}) };
+                        if (val) {
+                          nextFlags['--tool-call-parser'] = { kind: 'value', value: val };
+                          nextFlags['--enable-auto-tool-choice'] = { kind: 'flag', value: true };
+                        } else {
+                          delete nextFlags['--tool-call-parser'];
+                          delete nextFlags['--enable-auto-tool-choice'];
+                        }
+                        patch({ cli_flags: nextFlags, engine: 'vllm' });
+                      }}
+                      className="w-44 apple-select h-7 font-mono"
+                    >
+                      <option value="">Disabled</option>
+                      <option value="qwen4">qwen4</option>
+                      <option value="qwen3_xml">qwen3_xml</option>
+                      <option value="qwen3_coder">qwen3_coder</option>
+                      <option value="hermes">hermes</option>
+                      <option value="deepseek_v3">deepseek_v3</option>
+                      <option value="deepseek_v31">deepseek_v31</option>
+                      <option value="gemma4">gemma4</option>
+                      <option value="llama3_json">llama3_json</option>
+                      <option value="llama4_json">llama4_json</option>
+                      <option value="mistral">mistral</option>
+                      <option value="openai">openai</option>
+                      <option value="pythonic">pythonic</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[var(--label-secondary)]">
+                      Speculative / MTP Config (<code className="font-mono">--speculative-config</code>)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setVllmFlag(
+                          '--speculative-config',
+                          JSON.stringify({
+                            method: 'mtp',
+                            num_speculative_tokens: 3,
+                            index_share_for_mtp_iteration: true,
+                          }),
+                        )
+                      }
+                      className="text-[10px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                    >
+                      Fill Qwen4 MTP (3 tok)
+                    </button>
+                  </div>
+                  <input
+                    value={getVllmFlagVal('--speculative-config')}
+                    onChange={(e) => setVllmFlag('--speculative-config', e.target.value || null)}
+                    placeholder='{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+                    className="w-full bibulm-input h-7 font-mono text-[11px]"
+                  />
+                </div>
+              </div>
+
+              {showAdvanced && (
+                <Suspense fallback={null}>
+                  <LlamaFlagsCatalogPanel
+                    engine="vllm"
+                    cliFlags={config.cli_flags ?? {}}
+                    discoveredFlags={discoveredFlags}
+                    onChange={(next) => patch({ cli_flags: next, engine: 'vllm' })}
+                  />
+                </Suspense>
+              )}
+
+              <div className="space-y-1">
+                <span className="text-[var(--label-secondary)]">
+                  Extra vLLM CLI Arguments (e.g. <code className="font-mono">--max-num-batched-tokens 16384 --async-scheduling</code>)
+                </span>
+                <input
+                  value={extraArgsText}
+                  onChange={(e) => {
+                    setExtraArgsText(e.target.value);
+                    patch({
+                      extra_args: e.target.value.trim() ? [e.target.value.trim()] : [],
+                    });
+                  }}
+                  placeholder="e.g. --disable-custom-all-reduce --enable-sleep-mode"
+                  className="w-full bibulm-input h-7 font-mono"
+                />
+              </div>
+            </div>
+          ) : isBasaltEngine ? (
             <div className="space-y-4">
               <div className="apple-card-inset p-4 space-y-3">
                 <div className="flex items-center justify-between">
@@ -1326,8 +1934,8 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                 <Terminal className="w-3.5 h-3.5 text-[#409cff]" />
                 <span>
                   {config.custom_cli_args != null
-                    ? `Manual ${isBasaltEngine ? 'basalt serve' : 'llama-server'} Launch Arguments`
-                    : `Generated ${isBasaltEngine ? 'basalt serve' : 'llama-server'} Command Preview`}
+                    ? `Manual ${isVllmEngine ? 'vllm serve (Docker)' : isBasaltEngine ? 'basalt serve' : 'llama-server'} Launch Arguments`
+                    : `Generated ${isVllmEngine ? 'docker run vLLM' : isBasaltEngine ? 'basalt serve' : 'llama-server'} Command Preview`}
                 </span>
                 {config.custom_cli_args != null && (
                   <span className="apple-badge apple-badge-amber text-[10px] py-0 px-1.5">
@@ -1428,7 +2036,9 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
             </label>
             <div className="flex items-center gap-2 text-[12px] text-[var(--label-secondary)]">
               <Toggle size="sm" checked={showAdvanced} onChange={setShowAdvanced} />
-              <span>Show advanced settings &amp; all llama.cpp flags</span>
+              <span>
+                Show advanced settings &amp; all {isVllmEngine ? 'vLLM' : 'llama.cpp'} flags
+              </span>
               {Object.keys(config.cli_flags ?? {}).length > 0 && (
                 <span className="apple-badge apple-badge-accent font-mono text-[10px]">
                   {Object.keys(config.cli_flags ?? {}).length} flag overrides

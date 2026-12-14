@@ -4,8 +4,10 @@ use bibulm_link::{
     LinkStatus, RemoteActionResponse, RemoteInstallRuntimeResponse, RemoteLoadResponse,
     RemoteModelInspectResponse, RemotePeer, RemoteRuntimesResponse, normalize_direct_url,
 };
-use bibulm_models::{DownloadJobState, HfDownloadFile};
-use bibulm_runtime::{LlamaRelease, RuntimeBackendVariant, ServerLogEntry};
+use bibulm_models::{DownloadJobState, HfDownloadFile, LocalModelEntry};
+use bibulm_runtime::{
+    DiscoveredCliFlag, LlamaRelease, RuntimeBackendVariant, ServerLogEntry, VllmPrerequisites,
+};
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
@@ -245,6 +247,38 @@ pub async fn remote_check_basalt_prerequisites(
     peer_id: String,
 ) -> Result<bibulm_runtime::BasaltPrerequisites, String> {
     state.link.remote_check_basalt_prerequisites(&peer_id).await
+}
+
+#[tauri::command]
+pub async fn remote_check_vllm_prerequisites(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<VllmPrerequisites, String> {
+    state.link.remote_check_vllm_prerequisites(&peer_id).await
+}
+
+#[tauri::command]
+pub async fn remote_discover_runtime_flags(
+    state: State<'_, AppState>,
+    peer_id: String,
+    runtime_id: Option<String>,
+) -> Result<Vec<DiscoveredCliFlag>, String> {
+    state
+        .link
+        .remote_discover_runtime_flags(&peer_id, runtime_id.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn remote_inspect_hf_repo_for_vllm(
+    state: State<'_, AppState>,
+    peer_id: String,
+    repo_id: String,
+) -> Result<LocalModelEntry, String> {
+    state
+        .link
+        .remote_inspect_hf_repo_for_vllm(&peer_id, &repo_id)
+        .await
 }
 
 #[tauri::command]

@@ -8,10 +8,12 @@ pub mod installer;
 pub mod placement_parser;
 pub mod supervisor;
 pub mod telemetry;
+pub mod vllm_docker;
 
 pub use cli_builder::{
     build_basalt_serve_args, build_editable_basalt_args, build_editable_llama_args,
-    build_llama_server_args, format_cli_args, format_cli_preview, split_extra_args,
+    build_editable_vllm_args, build_llama_server_args, build_vllm_custom_args,
+    build_vllm_serve_args, format_cli_args, format_cli_preview, split_extra_args,
 };
 pub use github::{
     BASALT_GITHUB_RELEASES_URL, GitHubError, HardwareMatchContext, LlamaRelease, ReleaseAssetInfo,
@@ -19,7 +21,10 @@ pub use github::{
     categorize_win_x64_assets, fetch_basalt_releases, fetch_llama_cpp_releases, is_basalt_backend,
     is_basalt_executable, is_basalt_runtime,
 };
-pub use help_parser::{DiscoveredCliFlag, discover_runtime_cli_flags, parse_llama_help_output};
+pub use help_parser::{
+    DiscoveredCliFlag, discover_runtime_cli_flags, parse_llama_help_output,
+    parse_vllm_help_output,
+};
 pub use installer::{
     BasaltPrerequisites, InstallProgress, InstallerError, check_basalt_prerequisites,
     install_runtime_variant, prune_old_runtimes, register_custom_runtime, resolve_bench_exe,
@@ -31,5 +36,13 @@ pub use supervisor::{
 };
 pub use telemetry::{
     LlamaServerMetrics, LlamaSlotInfo, ParsedPrometheusMetrics, fetch_llama_server_metrics,
-    parse_prometheus_metrics,
+    fetch_runtime_server_metrics, parse_prometheus_metrics,
+};
+pub use vllm_docker::{
+    DockerExecutionContext, DockerLaunchPlan, VLLM_DOCKER_PREFIX, VLLM_GITHUB_RELEASES_URL,
+    VllmPrerequisites, build_vllm_docker_run_plan, check_vllm_prerequisites,
+    detect_docker_execution_context, fetch_vllm_releases, force_remove_docker_container,
+    hf_repo_from_path, install_vllm_variant, is_hf_repo_path, is_valid_docker_image_ref,
+    is_vllm_backend, is_vllm_executable, is_vllm_runtime, register_custom_vllm_image,
+    strip_windows_verbatim_prefix, vllm_image_from_server_exe,
 };
