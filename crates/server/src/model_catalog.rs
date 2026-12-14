@@ -22,6 +22,7 @@ pub(crate) struct ModelCapabilitySummary {
     pub supports_vision: bool,
     pub supports_reasoning: bool,
     pub supports_reasoning_effort: bool,
+    pub reasoning_effort_levels: Vec<String>,
     pub supports_enable_thinking: bool,
     pub reasoning_field: Option<String>,
 }
@@ -90,6 +91,18 @@ pub(crate) fn summarize_local_capabilities(
 
     let supports_reasoning_effort =
         supports_reasoning && local.is_some_and(|l| l.supports_reasoning_effort);
+    let reasoning_effort_levels = if supports_reasoning_effort {
+        let levels = local
+            .map(|l| l.reasoning_effort_levels.clone())
+            .unwrap_or_default();
+        if levels.is_empty() {
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+        } else {
+            levels
+        }
+    } else {
+        Vec::new()
+    };
     let supports_enable_thinking =
         supports_reasoning && local.is_some_and(|l| l.supports_enable_thinking);
 
@@ -110,6 +123,7 @@ pub(crate) fn summarize_local_capabilities(
         supports_vision,
         supports_reasoning,
         supports_reasoning_effort,
+        reasoning_effort_levels,
         supports_enable_thinking,
         reasoning_field,
     }
@@ -229,6 +243,17 @@ impl BibulmModelSpec {
                 None
             }
         });
+        let supports_reasoning_effort =
+            rm.supports_reasoning_effort && rm.supports_reasoning && !rm.is_embedding;
+        let reasoning_effort_levels = if supports_reasoning_effort {
+            if rm.reasoning_effort_levels.is_empty() {
+                vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+            } else {
+                rm.reasoning_effort_levels.clone()
+            }
+        } else {
+            Vec::new()
+        };
         Self {
             id: qualified,
             name: format!("{} ({peer_name})", rm.display_name),
@@ -250,9 +275,8 @@ impl BibulmModelSpec {
                 supports_tools: rm.supports_tools && !rm.is_embedding,
                 supports_vision: rm.supports_vision && !rm.is_embedding,
                 supports_reasoning: rm.supports_reasoning && !rm.is_embedding,
-                supports_reasoning_effort: rm.supports_reasoning_effort
-                    && rm.supports_reasoning
-                    && !rm.is_embedding,
+                supports_reasoning_effort,
+                reasoning_effort_levels,
                 supports_enable_thinking: rm.supports_enable_thinking
                     && rm.supports_reasoning
                     && !rm.is_embedding,
@@ -337,6 +361,12 @@ impl BibulmModelSpec {
         item.insert("max_output_tokens".into(), json!(self.caps.max_output_tokens));
         if let Some(ref rf) = self.caps.reasoning_field {
             item.insert("reasoning_field".into(), json!(rf));
+        }
+        if !self.caps.reasoning_effort_levels.is_empty() {
+            item.insert(
+                "reasoning_effort_levels".into(),
+                json!(self.caps.reasoning_effort_levels),
+            );
         }
         item.insert(
             "modalities".into(),
@@ -474,6 +504,14 @@ mod tests {
             max_context_length: Some(262_144),
             supports_reasoning: true,
             supports_reasoning_effort: true,
+            reasoning_effort_levels: vec![
+                "minimal".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string(),
+            ],
             supports_enable_thinking: true,
             supports_tools: true,
             supports_vision: true,
@@ -539,6 +577,7 @@ mod tests {
         local.supports_tools = false;
         local.supports_reasoning = false;
         local.supports_reasoning_effort = false;
+        local.reasoning_effort_levels.clear();
         local.supports_enable_thinking = false;
         local.supports_vision = false;
         local.mmproj_path = None;
@@ -553,6 +592,7 @@ mod tests {
         assert_eq!(v["capabilities"]["temperature"], false);
         assert_eq!(v["capabilities"]["structured_output"], false);
         assert_eq!(v["supported_parameters"], json!([]));
+        assert!(v.get("reasoning_effort_levels").is_none());
         assert_eq!(v["modalities"]["input"], json!(["text"]));
     }
 
@@ -570,6 +610,11 @@ mod tests {
             supports_reasoning: true,
             supports_tools: true,
             supports_reasoning_effort: true,
+            reasoning_effort_levels: vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+            ],
             supports_enable_thinking: true,
             is_embedding: false,
             configured_context_length: Some(65_536),
@@ -592,6 +637,10 @@ mod tests {
         assert_eq!(v["native_context_length"], 131_072);
         assert_eq!(v["max_output_tokens"], 32_768);
         assert_eq!(v["reasoning_field"], "reasoning_content");
+        assert_eq!(
+            v["reasoning_effort_levels"],
+            json!(["low", "medium", "high"])
+        );
         assert_eq!(v["modalities"]["input"], json!(["text", "image"]));
         assert_eq!(v["capabilities"]["tools"], true);
         assert_eq!(v["capabilities"]["vision"], true);
@@ -678,6 +727,10 @@ mod tests {
         assert_eq!(m["native_context_length"], 262_144);
         assert_eq!(m["max_output_tokens"], 32_768);
         assert_eq!(m["capabilities"]["tools"], true);
+        assert_eq!(
+            m["reasoning_effort_levels"],
+            json!(["minimal", "low", "medium", "high", "xhigh", "max"])
+        );
         assert_eq!(m["modalities"]["input"], json!(["text", "image"]));
     }
 }

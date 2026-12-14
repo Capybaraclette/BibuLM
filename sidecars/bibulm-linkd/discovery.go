@@ -24,8 +24,9 @@ type RemoteModelSummary struct {
 	SupportsReasoning  bool    `json:"supports_reasoning"`
 	SupportsTools      bool    `json:"supports_tools"`
 	// SupportsReasoningEffort indicates the peer model accepts an OpenAI-style reasoning_effort parameter.
-	SupportsReasoningEffort  bool    `json:"supports_reasoning_effort"`
-	SupportsEnableThinking   bool    `json:"supports_enable_thinking"`
+	SupportsReasoningEffort  bool     `json:"supports_reasoning_effort"`
+	ReasoningEffortLevels    []string `json:"reasoning_effort_levels,omitempty"`
+	SupportsEnableThinking   bool     `json:"supports_enable_thinking"`
 	IsEmbedding              bool    `json:"is_embedding"`
 	ConfiguredContextLength  *uint32 `json:"configured_context_length,omitempty"`
 	// ConfiguredMaxOutputTokens is the effective output limit applied when loading the model on the peer.
