@@ -323,7 +323,9 @@ pub async fn get_hf_model_detail(
         readme_req = readme_req.bearer_auth(t);
     }
     let readme_markdown = match readme_req.send().await {
-        Ok(r) if r.status().is_success() => strip_yaml_frontmatter(&r.text().await.unwrap_or_default()),
+        Ok(r) if r.status().is_success() => {
+            strip_yaml_frontmatter(&r.text().await.unwrap_or_default())
+        }
         _ => String::new(),
     };
 
@@ -411,9 +413,9 @@ pub async fn inspect_hf_repo_for_vllm(
         _ => Vec::new(),
     };
 
-    let has_jinja = tree_entries.iter().any(|e| {
-        e.entry_type == "file" && e.path.eq_ignore_ascii_case("chat_template.jinja")
-    });
+    let has_jinja = tree_entries
+        .iter()
+        .any(|e| e.entry_type == "file" && e.path.eq_ignore_ascii_case("chat_template.jinja"));
     let mut chat_template = if has_jinja {
         let jinja_url = format!("{HF_WEB_BASE}/{clean_repo}/resolve/main/chat_template.jinja");
         let mut jinja_req = client.get(&jinja_url);
@@ -552,15 +554,14 @@ fn raw_to_summary(raw: RawHfModel) -> HfModelSummary {
         .tags
         .iter()
         .any(|t| t.eq_ignore_ascii_case("safetensors"));
-    let format = if has_basalt_tag
-        || (!has_gguf_tag && raw.id.to_ascii_lowercase().ends_with("-basalt"))
-    {
-        "basalt".to_string()
-    } else if has_safetensors_tag && !has_gguf_tag {
-        "safetensors".to_string()
-    } else {
-        "gguf".to_string()
-    };
+    let format =
+        if has_basalt_tag || (!has_gguf_tag && raw.id.to_ascii_lowercase().ends_with("-basalt")) {
+            "basalt".to_string()
+        } else if has_safetensors_tag && !has_gguf_tag {
+            "safetensors".to_string()
+        } else {
+            "gguf".to_string()
+        };
 
     HfModelSummary {
         repo_id: raw.id,
@@ -678,21 +679,20 @@ fn group_gguf_tree(
         }
 
         // Group split shards (`foo-00001-of-00003.gguf`) under their shared key
-        let group_key = if !is_basalt
-            && let Some((prefix, total)) = parse_split_shard_pattern(&file_name)
-        {
-            let parent = Path::new(&entry.path)
-                .parent()
-                .and_then(|p| p.to_str())
-                .unwrap_or("");
-            if parent.is_empty() {
-                format!("{prefix} ({total} parts)")
+        let group_key =
+            if !is_basalt && let Some((prefix, total)) = parse_split_shard_pattern(&file_name) {
+                let parent = Path::new(&entry.path)
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or("");
+                if parent.is_empty() {
+                    format!("{prefix} ({total} parts)")
+                } else {
+                    format!("{parent}/{prefix} ({total} parts)")
+                }
             } else {
-                format!("{parent}/{prefix} ({total} parts)")
-            }
-        } else {
-            entry.path.clone()
-        };
+                entry.path.clone()
+            };
 
         grouped.entry(group_key).or_default().push(dl_file);
     }
@@ -704,13 +704,14 @@ fn group_gguf_tree(
         let shard_count = files.len();
         let primary_name = &files[0].file_name;
         let is_basalt = primary_name.to_ascii_lowercase().ends_with(".basalt");
-        let quantization = infer_quant_from_filename(Path::new(primary_name)).unwrap_or_else(|| {
-            if is_basalt {
-                "BASALT".to_string()
-            } else {
-                "GGUF".to_string()
-            }
-        });
+        let quantization =
+            infer_quant_from_filename(Path::new(primary_name)).unwrap_or_else(|| {
+                if is_basalt {
+                    "BASALT".to_string()
+                } else {
+                    "GGUF".to_string()
+                }
+            });
         let fit_verdict =
             estimate_hf_file_fit(total_size_bytes, is_moe, avail_vram_bytes, avail_ram_bytes);
 

@@ -41,7 +41,13 @@ fn print_login_box(url: &str) {
     println!("{line}\n");
 }
 
-fn print_connected(status: &LinkStatus, gateway_url: &str, runtimes: usize, models: usize, manage: bool) {
+fn print_connected(
+    status: &LinkStatus,
+    gateway_url: &str,
+    runtimes: usize,
+    models: usize,
+    manage: bool,
+) {
     println!("\n[link] connected");
     println!("  device     : {}", status.hostname);
     if let Some(ip) = &status.tailscale_ip {
@@ -69,7 +75,14 @@ async fn save_settings(node: &HeadlessNode, s: &AppSettings) -> anyhow::Result<(
 // ---------------------------------------------------------------- serve
 
 pub async fn cmd_serve(node: &HeadlessNode, a: ServeArgs) -> anyhow::Result<()> {
-    let (link_cfg, require_auth_created, used_env_key, has_existing_token, serve_on_lan, require_auth) = {
+    let (
+        link_cfg,
+        require_auth_created,
+        used_env_key,
+        has_existing_token,
+        serve_on_lan,
+        require_auth,
+    ) = {
         let mut s = node.settings.write().await;
         if let Some(p) = a.port {
             s.server.port = p;
@@ -138,7 +151,14 @@ pub async fn cmd_serve(node: &HeadlessNode, a: ServeArgs) -> anyhow::Result<()> 
         }
         std::fs::create_dir_all(s.primary_models_dir())?;
         save_settings(node, &s).await?;
-        (s.link.clone(), created, used_env_key, has_existing_token, s.server.serve_on_lan, s.server.require_auth)
+        (
+            s.link.clone(),
+            created,
+            used_env_key,
+            has_existing_token,
+            s.server.serve_on_lan,
+            s.server.require_auth,
+        )
     };
 
     node.spawn_background_tasks(true);
@@ -149,7 +169,10 @@ pub async fn cmd_serve(node: &HeadlessNode, a: ServeArgs) -> anyhow::Result<()> 
         .map_err(|e| anyhow!("failed to start gateway: {e}"))?;
     println!("bibulm {} - BibuLM-server", env!("CARGO_PKG_VERSION"));
     println!("  data dir : {}", node.data_dir.display());
-    println!("  gateway  : {} (bind {})", status.reachable_url, status.bind_address);
+    println!(
+        "  gateway  : {} (bind {})",
+        status.reachable_url, status.bind_address
+    );
     if serve_on_lan && !require_auth {
         println!("  api auth : disabled (--no-auth / BIBULM_NO_AUTH)");
     } else if let Some(tok) = require_auth_created {
@@ -224,7 +247,10 @@ pub async fn cmd_serve(node: &HeadlessNode, a: ServeArgs) -> anyhow::Result<()> 
         let port = node.gateway.active_port().await;
         let authkey = a.authkey.clone();
         tokio::spawn(async move {
-            if let Err(e) = link.connect_with_auth_key(&cfg, port, authkey.as_deref()).await {
+            if let Err(e) = link
+                .connect_with_auth_key(&cfg, port, authkey.as_deref())
+                .await
+            {
                 eprintln!("[link] could not start BibuLM Link: {e}");
                 eprintln!("[link] the local OpenAI API stays available.");
             }
@@ -307,9 +333,15 @@ pub async fn cmd_login(node: &HeadlessNode, a: LoginArgs) -> anyhow::Result<()> 
             return Err(e);
         }
     };
-    println!("Signed in as {}.", status.account_login.as_deref().unwrap_or("unknown"));
+    println!(
+        "Signed in as {}.",
+        status.account_login.as_deref().unwrap_or("unknown")
+    );
     if let Some(ip) = &status.tailscale_ip {
-        println!("This server is reachable on your tailnet at {ip} as '{}'.", status.hostname);
+        println!(
+            "This server is reachable on your tailnet at {ip} as '{}'.",
+            status.hostname
+        );
     }
     node.link.disconnect(&cfg).await;
     println!("Identity saved. Start the server with `bibulm serve`.");
@@ -319,10 +351,17 @@ pub async fn cmd_login(node: &HeadlessNode, a: LoginArgs) -> anyhow::Result<()> 
 pub async fn cmd_logout(node: &HeadlessNode) -> anyhow::Result<()> {
     let port = node.settings.read().await.server.port;
     let health_url = format!("http://127.0.0.1:{port}/health");
-    if let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(1)).build()
-        && c.get(&health_url).send().await.is_ok_and(|r| r.status().is_success())
+    if let Ok(c) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        && c.get(&health_url)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
     {
-        bail!("a `bibulm serve` instance is currently running on port {port}; stop it before logging out");
+        bail!(
+            "a `bibulm serve` instance is currently running on port {port}; stop it before logging out"
+        );
     }
 
     let (cfg, port) = {
@@ -336,7 +375,9 @@ pub async fn cmd_logout(node: &HeadlessNode) -> anyhow::Result<()> {
         let _ = wait_for_link(node, Duration::from_secs(20), true).await;
     }
     node.link.logout(&cfg).await.map_err(|e| anyhow!(e))?;
-    println!("Logged out. This device was removed from your tailnet and local identity was deleted.");
+    println!(
+        "Logged out. This device was removed from your tailnet and local identity was deleted."
+    );
     Ok(())
 }
 
@@ -349,9 +390,10 @@ pub async fn cmd_status(node: &HeadlessNode, json_out: bool) -> anyhow::Result<(
     let downloads = node.downloads.list_jobs().await;
     let dirs = settings.models_dirs.clone();
     let auto_discover = settings.auto_discover_external_models;
-    let models = tokio::task::spawn_blocking(move || scan_local_models_with_external(&dirs, auto_discover))
-        .await
-        .unwrap_or_default();
+    let models =
+        tokio::task::spawn_blocking(move || scan_local_models_with_external(&dirs, auto_discover))
+            .await
+            .unwrap_or_default();
     let sidecar = bibulm_link::manager::locate_sidecar_binary();
     let hw_summary = node
         .hardware
@@ -398,12 +440,24 @@ pub async fn cmd_status(node: &HeadlessNode, json_out: bool) -> anyhow::Result<(
     println!(
         "server   : port {} ({}) - {}",
         settings.server.port,
-        if settings.server.serve_on_lan { "LAN" } else { "localhost" },
-        if health.is_some() { "RUNNING" } else { "not running" }
+        if settings.server.serve_on_lan {
+            "LAN"
+        } else {
+            "localhost"
+        },
+        if health.is_some() {
+            "RUNNING"
+        } else {
+            "not running"
+        }
     );
     println!(
         "link     : {} | sidecar: {} | remote load: {} | remote manage: {}",
-        if settings.link.enabled { "enabled" } else { "disabled" },
+        if settings.link.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
         sidecar
             .as_ref()
             .map(|p| p.display().to_string())
@@ -415,11 +469,22 @@ pub async fn cmd_status(node: &HeadlessNode, json_out: bool) -> anyhow::Result<(
     println!("runtimes ({}):", runtimes.len());
     for r in &runtimes {
         let active = settings.active_runtime_id.as_deref() == Some(r.id.as_str());
-        println!("  {} {}  [{}]  {}", if active { "*" } else { " " }, r.id, r.backend, format_bytes(r.size_bytes));
+        println!(
+            "  {} {}  [{}]  {}",
+            if active { "*" } else { " " },
+            r.id,
+            r.backend,
+            format_bytes(r.size_bytes)
+        );
     }
     println!("models ({}):", models.len());
     for m in &models {
-        println!("    {}  {}  {}", m.id, m.quantization.as_deref().unwrap_or("-"), format_bytes(m.size_bytes));
+        println!(
+            "    {}  {}  {}",
+            m.id,
+            m.quantization.as_deref().unwrap_or("-"),
+            format_bytes(m.size_bytes)
+        );
     }
     let active: Vec<_> = downloads
         .iter()
@@ -428,7 +493,12 @@ pub async fn cmd_status(node: &HeadlessNode, json_out: bool) -> anyhow::Result<(
     println!("downloads in progress: {}", active.len());
     println!("api tokens: {}", tokens.len());
     for t in &tokens {
-        println!("    {} {}{}", t.name, t.token, if t.enabled { "" } else { " (disabled)" });
+        println!(
+            "    {} {}{}",
+            t.name,
+            t.token,
+            if t.enabled { "" } else { " (disabled)" }
+        );
     }
     Ok(())
 }
@@ -448,11 +518,18 @@ pub fn cmd_hardware(node: &HeadlessNode, json_out: bool) -> anyhow::Result<()> {
 
 // ---------------------------------------------------------------- runtime
 
-pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -> anyhow::Result<()> {
+pub async fn cmd_runtime(
+    node: &HeadlessNode,
+    cmd: RuntimeCmd,
+    json_out: bool,
+) -> anyhow::Result<()> {
     let settings = node.settings.read().await.clone();
     match cmd {
         RuntimeCmd::List => {
-            let list = node.db.list_runtimes().map_err(|e| anyhow!(e.to_string()))?;
+            let list = node
+                .db
+                .list_runtimes()
+                .map_err(|e| anyhow!(e.to_string()))?;
             if json_out {
                 print_json(&list);
             } else if list.is_empty() {
@@ -515,13 +592,14 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
             if json_out {
                 print_json(&prereqs);
             } else {
-                println!(
-                    "Basalt prerequisites ({}/{}):",
-                    prereqs.os, prereqs.arch
-                );
+                println!("Basalt prerequisites ({}/{}):", prereqs.os, prereqs.arch);
                 println!(
                     "  OS supported   : {}",
-                    if prereqs.os_supported { "OK" } else { "NO (Windows/Linux only)" }
+                    if prereqs.os_supported {
+                        "OK"
+                    } else {
+                        "NO (Windows/Linux only)"
+                    }
                 );
                 println!(
                     "  GPU sm_120/121 : {} ({})",
@@ -530,13 +608,24 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
                 );
                 println!(
                     "  CUDA 13 driver : {} ({})",
-                    if prereqs.cuda_driver_ok { "OK" } else { "MISSING" },
+                    if prereqs.cuda_driver_ok {
+                        "OK"
+                    } else {
+                        "MISSING"
+                    },
                     prereqs.cuda_driver_version.as_deref().unwrap_or("none")
                 );
                 println!(
                     "  CUDA 13 libs   : {} ({})",
-                    if prereqs.cuda13_runtime_found { "OK" } else { "MISSING" },
-                    prereqs.cuda13_runtime_source.as_deref().unwrap_or("not found")
+                    if prereqs.cuda13_runtime_found {
+                        "OK"
+                    } else {
+                        "MISSING"
+                    },
+                    prereqs
+                        .cuda13_runtime_source
+                        .as_deref()
+                        .unwrap_or("not found")
                 );
                 println!(
                     "  Python 3.12+   : {} ({})",
@@ -545,37 +634,59 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
                 );
                 println!(
                     "  Basalt .venv   : {}",
-                    if prereqs.venv_ready { "ready" } else { "not initialized" }
+                    if prereqs.venv_ready {
+                        "ready"
+                    } else {
+                        "not initialized"
+                    }
                 );
             }
         }
         RuntimeCmd::CheckVllm => {
             let hw = node.hardware_match_context().await;
-            let prereqs = tokio::task::spawn_blocking(move || {
-                bibulm_runtime::check_vllm_prerequisites(&hw)
-            })
-            .await
-            .context("vLLM prerequisite check failed")?;
+            let prereqs =
+                tokio::task::spawn_blocking(move || bibulm_runtime::check_vllm_prerequisites(&hw))
+                    .await
+                    .context("vLLM prerequisite check failed")?;
             if json_out {
                 print_json(&prereqs);
             } else {
-                println!("vLLM (Docker) prerequisites ({}/{}):", prereqs.os, prereqs.arch);
+                println!(
+                    "vLLM (Docker) prerequisites ({}/{}):",
+                    prereqs.os, prereqs.arch
+                );
                 println!(
                     "  Docker CLI     : {} ({})",
-                    if prereqs.docker_found { "OK" } else { "MISSING" },
+                    if prereqs.docker_found {
+                        "OK"
+                    } else {
+                        "MISSING"
+                    },
                     prereqs.docker_version.as_deref().unwrap_or("not found")
                 );
                 println!(
                     "  Docker daemon  : {}",
-                    if prereqs.docker_running { "running" } else { "NOT RUNNING" }
+                    if prereqs.docker_running {
+                        "running"
+                    } else {
+                        "NOT RUNNING"
+                    }
                 );
                 println!(
                     "  NVIDIA GPU     : {}",
-                    if prereqs.nvidia_gpu_ready { "ready" } else { "not ready" }
+                    if prereqs.nvidia_gpu_ready {
+                        "ready"
+                    } else {
+                        "not ready"
+                    }
                 );
                 println!(
                     "  AMD ROCm       : {}",
-                    if prereqs.rocm_gpu_ready { "ready" } else { "not ready" }
+                    if prereqs.rocm_gpu_ready {
+                        "ready"
+                    } else {
+                        "not ready"
+                    }
                 );
                 if prereqs.running_in_docker {
                     println!(
@@ -615,9 +726,9 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
                     .iter()
                     .find(|r| r.tag_name == t)
                     .ok_or_else(|| anyhow!("release tag '{t}' not found in the latest releases"))?,
-                None => releases
-                    .first()
-                    .ok_or_else(|| anyhow!("no compatible {engine} release found for this platform"))?,
+                None => releases.first().ok_or_else(|| {
+                    anyhow!("no compatible {engine} release found for this platform")
+                })?,
             };
             let variant = match backend.as_deref() {
                 Some(b) => release
@@ -625,16 +736,22 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
                     .iter()
                     .find(|v| v.backend.eq_ignore_ascii_case(b))
                     .or_else(|| {
-                        release
-                            .variants
-                            .iter()
-                            .find(|v| v.backend.to_ascii_lowercase().starts_with(&b.to_ascii_lowercase()))
+                        release.variants.iter().find(|v| {
+                            v.backend
+                                .to_ascii_lowercase()
+                                .starts_with(&b.to_ascii_lowercase())
+                        })
                     })
                     .ok_or_else(|| {
                         anyhow!(
                             "backend '{b}' not available in {}. Options: {}",
                             release.tag_name,
-                            release.variants.iter().map(|v| v.backend.as_str()).collect::<Vec<_>>().join(", ")
+                            release
+                                .variants
+                                .iter()
+                                .map(|v| v.backend.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         )
                     })?,
                 None => release
@@ -703,7 +820,10 @@ pub async fn cmd_runtime(node: &HeadlessNode, cmd: RuntimeCmd, json_out: bool) -
             );
         }
         RuntimeCmd::Use(id) => {
-            let list = node.db.list_runtimes().map_err(|e| anyhow!(e.to_string()))?;
+            let list = node
+                .db
+                .list_runtimes()
+                .map_err(|e| anyhow!(e.to_string()))?;
             if !list.iter().any(|r| r.id == id) {
                 bail!("runtime '{id}' is not installed (see `bibulm runtime list`)");
             }
@@ -737,9 +857,11 @@ pub async fn cmd_models(node: &HeadlessNode, cmd: ModelsCmd, json_out: bool) -> 
         ModelsCmd::List => {
             let dirs = settings.models_dirs.clone();
             let auto_discover = settings.auto_discover_external_models;
-            let models = tokio::task::spawn_blocking(move || scan_local_models_with_external(&dirs, auto_discover))
-                .await
-                .context("model scan failed")?;
+            let models = tokio::task::spawn_blocking(move || {
+                scan_local_models_with_external(&dirs, auto_discover)
+            })
+            .await
+            .context("model scan failed")?;
             if json_out {
                 print_json(&models);
             } else if models.is_empty() {
@@ -787,11 +909,16 @@ pub async fn cmd_models(node: &HeadlessNode, cmd: ModelsCmd, json_out: bool) -> 
                 }
             }
         }
-        ModelsCmd::Pull { repo, quant, mmproj } => {
+        ModelsCmd::Pull {
+            repo,
+            quant,
+            mmproj,
+        } => {
             let (vram, ram) = node.total_memory_bytes(&settings.disabled_gpu_ids);
-            let detail = bibulm_models::get_hf_model_detail(&repo, settings.hf_token.as_deref(), vram, ram)
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?;
+            let detail =
+                bibulm_models::get_hf_model_detail(&repo, settings.hf_token.as_deref(), vram, ram)
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?;
             if detail.quant_options.is_empty() {
                 bail!("repository '{repo}' has no GGUF, Basalt, or Safetensors files");
             }
@@ -888,13 +1015,17 @@ pub async fn cmd_models(node: &HeadlessNode, cmd: ModelsCmd, json_out: bool) -> 
         ModelsCmd::Remove(id) => {
             let dirs = settings.models_dirs.clone();
             let auto_discover = settings.auto_discover_external_models;
-            let models = tokio::task::spawn_blocking(move || scan_local_models_with_external(&dirs, auto_discover))
-                .await
-                .context("model scan failed")?;
+            let models = tokio::task::spawn_blocking(move || {
+                scan_local_models_with_external(&dirs, auto_discover)
+            })
+            .await
+            .context("model scan failed")?;
             let q = id.to_ascii_lowercase();
             let model = models
                 .iter()
-                .find(|m| m.id.to_ascii_lowercase() == q || m.display_name.to_ascii_lowercase() == q)
+                .find(|m| {
+                    m.id.to_ascii_lowercase() == q || m.display_name.to_ascii_lowercase() == q
+                })
                 .ok_or_else(|| anyhow!("model '{id}' not found"))?;
             let n = bibulm_models::delete_local_model(&model.path)?;
             println!("Deleted {n} file(s) for '{}'.", model.id);
@@ -914,7 +1045,10 @@ pub struct UnitParams {
 }
 
 fn quote_arg(a: &str) -> String {
-    if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
+    if a.is_empty()
+        || a.chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
         format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
         a.to_string()
@@ -931,9 +1065,14 @@ pub fn render_systemd_unit(p: &UnitParams) -> String {
     };
     let mut out = String::new();
     out.push_str("[Unit]\nDescription=BibuLM-server inference server\n");
-    out.push_str("After=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n");
+    out.push_str(
+        "After=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n",
+    );
     out.push_str(&format!("ExecStart={}\n", exec.join(" ")));
-    out.push_str(&format!("Environment=BIBULM_DATA_DIR={}\n", quote_arg(&p.data_dir)));
+    out.push_str(&format!(
+        "Environment=BIBULM_DATA_DIR={}\n",
+        quote_arg(&p.data_dir)
+    ));
     out.push_str(&format!("EnvironmentFile=-{env_file}\n"));
     if let Some(u) = &p.user
         && !p.user_unit
@@ -987,10 +1126,18 @@ pub fn cmd_service_systemd(node_data_dir: &Path, a: SystemdArgs) -> anyhow::Resu
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {} (try sudo?)", parent.display()))?;
     }
-    std::fs::write(&path, unit).with_context(|| format!("cannot write {} (try sudo?)", path.display()))?;
+    std::fs::write(&path, unit)
+        .with_context(|| format!("cannot write {} (try sudo?)", path.display()))?;
     println!("Wrote {}", path.display());
-    let ctl = if a.user_unit { "systemctl --user" } else { "sudo systemctl" };
-    println!("Next:\n  {ctl} daemon-reload\n  {ctl} enable --now bibulm\n  journalctl {} -u bibulm -f", if a.user_unit { "--user" } else { "" });
+    let ctl = if a.user_unit {
+        "systemctl --user"
+    } else {
+        "sudo systemctl"
+    };
+    println!(
+        "Next:\n  {ctl} daemon-reload\n  {ctl} enable --now bibulm\n  journalctl {} -u bibulm -f",
+        if a.user_unit { "--user" } else { "" }
+    );
     println!("Put secrets such as TS_AUTHKEY or HF_TOKEN in the EnvironmentFile (mode 600).");
     Ok(())
 }

@@ -74,9 +74,7 @@ pub fn detect_gpus(nvml: Option<&Nvml>) -> Vec<GpuDeviceInfo> {
         if let Ok(count) = nvml.device_count() {
             for idx in 0..count {
                 if let Ok(dev) = nvml.device_by_index(idx) {
-                    let name = dev
-                        .name()
-                        .unwrap_or_else(|_| format!("NVIDIA GPU #{idx}"));
+                    let name = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU #{idx}"));
                     let mem = dev.memory_info().ok();
                     let vram_total = mem.map(|m| m.total).unwrap_or(0);
 
@@ -187,8 +185,8 @@ pub fn sample_gpu_dynamic(nvml: Option<&Nvml>, disabled_ids: &[u32]) -> GpuDynam
                     util_sum += util.gpu as f32;
                     util_cnt += 1;
                 }
-                if let Ok(temp) = dev
-                    .temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
+                if let Ok(temp) =
+                    dev.temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
                 {
                     max_temp = Some(max_temp.map_or(temp, |m| m.max(temp)));
                 }
@@ -229,11 +227,7 @@ pub fn sample_gpu_dynamic(nvml: Option<&Nvml>, disabled_ids: &[u32]) -> GpuDynam
 /// Queries NVML for dedicated VRAM usage (in MiB) attributed to a specific OS process ID
 /// across all enabled NVIDIA GPUs.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub fn sample_process_vram_mib(
-    nvml: Option<&Nvml>,
-    pid: u32,
-    disabled_ids: &[u32],
-) -> Option<f64> {
+pub fn sample_process_vram_mib(nvml: Option<&Nvml>, pid: u32, disabled_ids: &[u32]) -> Option<f64> {
     use nvml_wrapper::enums::device::UsedGpuMemory;
 
     let nvml = nvml?;
@@ -317,13 +311,16 @@ fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterSummary> {
     };
 
     let mut out = Vec::new();
+    // SAFETY: `CreateDXGIFactory1` initializes COM/DXGI factory state with no preconditions.
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return out;
     };
 
     let mut idx = 0u32;
+    // SAFETY: `factory` is a valid `IDXGIFactory1` interface and `idx` is bounded by enumeration.
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
         idx += 1;
+        // SAFETY: `adapter` is a valid `IDXGIAdapter1` returned by `EnumAdapters1`.
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
                 continue;
@@ -362,13 +359,16 @@ fn query_dxgi_video_memory() -> DxgiMemoryUsage {
     use windows::core::Interface;
 
     let mut usage = DxgiMemoryUsage::default();
+    // SAFETY: `CreateDXGIFactory1` initializes a DXGI factory with no caller pointers.
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return usage;
     };
 
     let mut idx = 0u32;
+    // SAFETY: `factory` is a valid `IDXGIFactory1` interface and `idx` enumerates adapters sequentially.
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
         idx += 1;
+        // SAFETY: `adapter` is a valid `IDXGIAdapter1` returned by `EnumAdapters1`.
         let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
             continue;
         };
@@ -380,6 +380,7 @@ fn query_dxgi_video_memory() -> DxgiMemoryUsage {
         }
         if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
             let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: `adapter3` is a valid `IDXGIAdapter3` and `&mut local` is a valid output struct.
             if unsafe {
                 adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
             }
@@ -391,12 +392,18 @@ fn query_dxgi_video_memory() -> DxgiMemoryUsage {
                     .saturating_add(desc.DedicatedVideoMemory as u64);
             }
             let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: `adapter3` is a valid `IDXGIAdapter3` and `&mut non_local` is a valid output struct.
             if unsafe {
-                adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local)
+                adapter3.QueryVideoMemoryInfo(
+                    0,
+                    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                    &mut non_local,
+                )
             }
             .is_ok()
             {
-                usage.non_local_usage = usage.non_local_usage.saturating_add(non_local.CurrentUsage);
+                usage.non_local_usage =
+                    usage.non_local_usage.saturating_add(non_local.CurrentUsage);
             }
         }
     }

@@ -1,8 +1,8 @@
 use crate::github::{HardwareMatchContext, RuntimeBackendVariant};
+use bibulm_core::{Database, DbError, InstalledRuntimeRecord};
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use bibulm_core::{Database, DbError, InstalledRuntimeRecord};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -62,8 +62,8 @@ pub fn check_basalt_prerequisites(
 ) -> BasaltPrerequisites {
     let os = std::env::consts::OS.to_string();
     let arch = std::env::consts::ARCH.to_string();
-    let os_supported = matches!(os.as_str(), "windows" | "linux")
-        && matches!(arch.as_str(), "x86_64" | "aarch64");
+    let os_supported =
+        matches!(os.as_str(), "windows" | "linux") && matches!(arch.as_str(), "x86_64" | "aarch64");
 
     let gpu_supported = hw.has_blackwell_sm12x();
     let gpu_sm_label = match (hw.nvidia_sm_major, hw.nvidia_sm_minor) {
@@ -141,8 +141,8 @@ fn detect_cuda13_runtime_source(runtimes_dir: &Path) -> Option<String> {
                 }
             }
         }
-        let prog_files = std::env::var("ProgramFiles")
-            .unwrap_or_else(|_| r"C:\Program Files".to_string());
+        let prog_files =
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
         let toolkit_root = PathBuf::from(prog_files)
             .join("NVIDIA GPU Computing Toolkit")
             .join("CUDA");
@@ -555,11 +555,12 @@ pub fn resolve_bench_exe(rec: &InstalledRuntimeRecord) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let candidates: &[&str] = if crate::github::is_basalt_runtime(&rec.backend, Path::new(&rec.server_exe)) {
-        &["basalt-bench.exe", "basalt-bench"]
-    } else {
-        &["llama-bench.exe", "llama-bench"]
-    };
+    let candidates: &[&str] =
+        if crate::github::is_basalt_runtime(&rec.backend, Path::new(&rec.server_exe)) {
+            &["basalt-bench.exe", "basalt-bench"]
+        } else {
+            &["llama-bench.exe", "llama-bench"]
+        };
     if let Some(parent) = Path::new(&rec.server_exe).parent()
         && let Some(found) = find_executable(parent, candidates)
     {
@@ -589,8 +590,7 @@ pub fn select_runtime_for_model<'a>(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
-    let model_is_vllm =
-        crate::vllm_docker::is_hf_repo_path(model_path) || model_path.is_dir();
+    let model_is_vllm = crate::vllm_docker::is_hf_repo_path(model_path) || model_path.is_dir();
 
     let matching: Vec<&InstalledRuntimeRecord> = runtimes
         .iter()
@@ -686,8 +686,7 @@ pub fn prune_old_runtimes(
 pub fn uninstall_runtime(db: &Database, id: &str) -> Result<(), InstallerError> {
     let runtimes = db.list_runtimes()?;
     if let Some(rt) = runtimes.into_iter().find(|r| r.id == id) {
-        let is_vllm =
-            crate::vllm_docker::is_vllm_runtime(&rt.backend, Path::new(&rt.server_exe));
+        let is_vllm = crate::vllm_docker::is_vllm_runtime(&rt.backend, Path::new(&rt.server_exe));
         if !rt.is_custom && !is_vllm {
             let dir = PathBuf::from(&rt.install_dir);
             if dir.is_dir() {
@@ -726,9 +725,12 @@ fn extract_archive_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), In
 
 fn is_safe_relative_path(path: &Path) -> bool {
     !path.as_os_str().is_empty()
-        && !path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        && !path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
 }
 
 fn extract_targz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), InstallerError> {
@@ -995,7 +997,10 @@ fn setup_basalt_python_venv(archive_root: &Path) {
     };
 
     let mut mk_venv = std::process::Command::new(&py_bin);
-    mk_venv.args(&prefix_args).args(["-m", "venv"]).arg(&venv_dir);
+    mk_venv
+        .args(&prefix_args)
+        .args(["-m", "venv"])
+        .arg(&venv_dir);
     hide_console_window(&mut mk_venv);
     match mk_venv.status() {
         Ok(st) if st.success() => {}
@@ -1007,7 +1012,9 @@ fn setup_basalt_python_venv(archive_root: &Path) {
 
     if venv_pip.is_file() {
         let mut pip_cmd = std::process::Command::new(&venv_pip);
-        pip_cmd.args(["install", "--disable-pip-version-check", "-r"]).arg(&req_txt);
+        pip_cmd
+            .args(["install", "--disable-pip-version-check", "-r"])
+            .arg(&req_txt);
         hide_console_window(&mut pip_cmd);
         if let Ok(st) = pip_cmd.status()
             && !st.success()
@@ -1017,7 +1024,9 @@ fn setup_basalt_python_venv(archive_root: &Path) {
     }
 }
 
-fn probe_highest_python() -> Option<(String, Vec<&'static str>, (u32, u32, u32))> {
+type PythonCandidate = (String, Vec<&'static str>, (u32, u32, u32));
+
+fn probe_highest_python() -> Option<PythonCandidate> {
     let candidates: &[(&str, &[&str])] = if cfg!(windows) {
         &[
             ("py", &["-3.13"]),
@@ -1035,7 +1044,7 @@ fn probe_highest_python() -> Option<(String, Vec<&'static str>, (u32, u32, u32))
             ("python", &[]),
         ]
     };
-    let mut best: Option<(String, Vec<&'static str>, (u32, u32, u32))> = None;
+    let mut best: Option<PythonCandidate> = None;
     for (bin, prefix) in candidates {
         let mut cmd = std::process::Command::new(bin);
         cmd.args(*prefix).args([
@@ -1212,7 +1221,11 @@ mod tests {
             hs.set_mode(0o777);
             hs.set_cksum();
             builder
-                .append_link(&mut hs, "llama-b12777/libllama.so.0", "libllama.so.0.0.12777")
+                .append_link(
+                    &mut hs,
+                    "llama-b12777/libllama.so.0",
+                    "libllama.so.0.0.12777",
+                )
                 .unwrap();
 
             // Traversal symlink must be ignored
@@ -1231,7 +1244,11 @@ mod tests {
             hlib.set_mode(0o755);
             hlib.set_cksum();
             builder
-                .append_data(&mut hlib, "llama-b12777/libllama.so.0.0.12777", &lib_bytes[..])
+                .append_data(
+                    &mut hlib,
+                    "llama-b12777/libllama.so.0.0.12777",
+                    &lib_bytes[..],
+                )
                 .unwrap();
 
             builder.finish().unwrap();
@@ -1239,11 +1256,16 @@ mod tests {
         let sym_dest = tmp.join("sym_out");
         fs::create_dir_all(&sym_dest).unwrap();
         extract_archive_safely(&sym_tgz, &sym_dest).unwrap();
-        assert!(sym_dest.join("llama-b12777/libllama.so.0.0.12777").is_file());
+        assert!(
+            sym_dest
+                .join("llama-b12777/libllama.so.0.0.12777")
+                .is_file()
+        );
         assert!(!sym_dest.join("llama-b12777/evil").exists());
         #[cfg(unix)]
         {
-            let link_meta = fs::symlink_metadata(sym_dest.join("llama-b12777/libllama.so.0")).unwrap();
+            let link_meta =
+                fs::symlink_metadata(sym_dest.join("llama-b12777/libllama.so.0")).unwrap();
             assert!(link_meta.file_type().is_symlink());
             assert_eq!(
                 fs::read(sym_dest.join("llama-b12777/libllama.so.0")).unwrap(),
@@ -1269,7 +1291,13 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    fn make_record(id: &str, backend: &str, dir: &Path, installed_at: &str, is_custom: bool) -> InstalledRuntimeRecord {
+    fn make_record(
+        id: &str,
+        backend: &str,
+        dir: &Path,
+        installed_at: &str,
+        is_custom: bool,
+    ) -> InstalledRuntimeRecord {
         if !is_custom {
             fs::create_dir_all(dir).unwrap();
             fs::write(dir.join("llama-server.exe"), b"stub").unwrap();
@@ -1306,14 +1334,23 @@ mod tests {
     #[test]
     fn select_runtime_for_model_matches_basalt_and_gguf_separately() {
         let tmp = std::env::temp_dir().join(format!("bibulm_select_rt_{}", Uuid::new_v4()));
-        let llama_rt = make_record("b5300-cuda-13.1", "cuda-13.1", &tmp.join("llama"), "2026-01-01T00:00:00Z", false);
+        let llama_rt = make_record(
+            "b5300-cuda-13.1",
+            "cuda-13.1",
+            &tmp.join("llama"),
+            "2026-01-01T00:00:00Z",
+            false,
+        );
         let basalt_rt = InstalledRuntimeRecord {
             id: "basalt-v0.7.3-sm120".into(),
             tag: "v0.7.3".into(),
             backend: "basalt-cuda13-sm120".into(),
             display_name: "Basalt sm120".into(),
             install_dir: tmp.join("basalt").to_string_lossy().into_owned(),
-            server_exe: tmp.join("basalt/bin/basalt.exe").to_string_lossy().into_owned(),
+            server_exe: tmp
+                .join("basalt/bin/basalt.exe")
+                .to_string_lossy()
+                .into_owned(),
             bench_exe: None,
             is_custom: false,
             installed_at: "2026-01-02T00:00:00Z".into(),
@@ -1340,13 +1377,9 @@ mod tests {
         .unwrap();
         assert_eq!(picked_gguf.id, llama_rt.id);
 
-        let err = select_runtime_for_model(
-            &[llama_rt],
-            None,
-            None,
-            Path::new("C:/models/Qwen4.basalt"),
-        )
-        .unwrap_err();
+        let err =
+            select_runtime_for_model(&[llama_rt], None, None, Path::new("C:/models/Qwen4.basalt"))
+                .unwrap_err();
         assert!(err.contains("No Basalt runtime installed"));
 
         let _ = fs::remove_dir_all(&tmp);
@@ -1358,11 +1391,41 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let db = Database::open_in_memory().unwrap();
 
-        let cuda_1 = make_record("b5100-cuda-12.4", "cuda-12.4", &tmp.join("b5100-cuda-12.4"), "2026-01-01T00:00:00Z", false);
-        let cuda_2 = make_record("b5200-cuda-12.4", "cuda-12.4", &tmp.join("b5200-cuda-12.4"), "2026-01-02T00:00:00Z", false);
-        let cuda_3 = make_record("b5300-cuda-13.1", "cuda-13.1", &tmp.join("b5300-cuda-13.1"), "2026-01-03T00:00:00Z", false);
-        let vulkan = make_record("b5100-vulkan", "vulkan", &tmp.join("b5100-vulkan"), "2026-01-01T00:00:00Z", false);
-        let custom = make_record("custom-1", "custom", &tmp.join("custom-1"), "2026-01-01T00:00:00Z", true);
+        let cuda_1 = make_record(
+            "b5100-cuda-12.4",
+            "cuda-12.4",
+            &tmp.join("b5100-cuda-12.4"),
+            "2026-01-01T00:00:00Z",
+            false,
+        );
+        let cuda_2 = make_record(
+            "b5200-cuda-12.4",
+            "cuda-12.4",
+            &tmp.join("b5200-cuda-12.4"),
+            "2026-01-02T00:00:00Z",
+            false,
+        );
+        let cuda_3 = make_record(
+            "b5300-cuda-13.1",
+            "cuda-13.1",
+            &tmp.join("b5300-cuda-13.1"),
+            "2026-01-03T00:00:00Z",
+            false,
+        );
+        let vulkan = make_record(
+            "b5100-vulkan",
+            "vulkan",
+            &tmp.join("b5100-vulkan"),
+            "2026-01-01T00:00:00Z",
+            false,
+        );
+        let custom = make_record(
+            "custom-1",
+            "custom",
+            &tmp.join("custom-1"),
+            "2026-01-01T00:00:00Z",
+            true,
+        );
 
         for r in [&cuda_1, &cuda_2, &cuda_3, &vulkan, &custom] {
             db.upsert_runtime(r).unwrap();
@@ -1377,7 +1440,8 @@ mod tests {
         assert!(tmp.join("b5100-vulkan").exists());
 
         // keep_old = 0 skips in-use build, then removes it once no longer in use.
-        let removed_protected = prune_old_runtimes(&db, &cuda_3, 0, &["b5200-cuda-12.4".to_string()]).unwrap();
+        let removed_protected =
+            prune_old_runtimes(&db, &cuda_3, 0, &["b5200-cuda-12.4".to_string()]).unwrap();
         assert!(removed_protected.is_empty());
         assert!(tmp.join("b5200-cuda-12.4").exists());
 
@@ -1385,7 +1449,12 @@ mod tests {
         assert_eq!(removed_all_old, vec!["b5200-cuda-12.4"]);
         assert!(!tmp.join("b5200-cuda-12.4").exists());
 
-        let remaining: Vec<String> = db.list_runtimes().unwrap().into_iter().map(|r| r.id).collect();
+        let remaining: Vec<String> = db
+            .list_runtimes()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
         assert!(remaining.contains(&"b5300-cuda-13.1".to_string()));
         assert!(remaining.contains(&"b5100-vulkan".to_string()));
         assert!(remaining.contains(&"custom-1".to_string()));
@@ -1409,7 +1478,11 @@ mod tests {
                 .join("bin")
         };
         fs::create_dir_all(&basalt_venv_scripts).unwrap();
-        let py_stub = basalt_venv_scripts.join(if cfg!(windows) { "python.exe" } else { "python" });
+        let py_stub = basalt_venv_scripts.join(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        });
         fs::write(&py_stub, b"stub").unwrap();
 
         let cuda13_dir = tmp.join("b13171-cuda-13.5");

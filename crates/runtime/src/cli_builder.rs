@@ -20,10 +20,9 @@ fn build_basalt_custom_args(raw: &str, endpoint: Option<(&str, u16)>) -> Vec<Str
 
     if let Some(first) = iter.peek()
         && !first.starts_with('-')
-        && first
-            .rsplit(['/', '\\'])
-            .next()
-            .is_some_and(|n| n.eq_ignore_ascii_case("basalt") || n.eq_ignore_ascii_case("basalt.exe"))
+        && first.rsplit(['/', '\\']).next().is_some_and(|n| {
+            n.eq_ignore_ascii_case("basalt") || n.eq_ignore_ascii_case("basalt.exe")
+        })
     {
         iter.next();
     }
@@ -499,12 +498,9 @@ fn build_custom_args(raw: &str, endpoint: Option<(&str, u16)>) -> Vec<String> {
     // If the user pasted a full command preview starting with `llama-server(.exe)`, drop the exe token.
     if let Some(first) = iter.peek()
         && !first.starts_with('-')
-        && first
-            .rsplit(['/', '\\'])
-            .next()
-            .is_some_and(|n| {
-                n.eq_ignore_ascii_case("llama-server") || n.eq_ignore_ascii_case("llama-server.exe")
-            })
+        && first.rsplit(['/', '\\']).next().is_some_and(|n| {
+            n.eq_ignore_ascii_case("llama-server") || n.eq_ignore_ascii_case("llama-server.exe")
+        })
     {
         iter.next();
     }
@@ -529,7 +525,10 @@ fn build_custom_args(raw: &str, endpoint: Option<(&str, u16)>) -> Vec<String> {
     args
 }
 
-fn build_llama_server_args_inner(config: &LoadConfig, endpoint: Option<(&str, u16)>) -> Vec<String> {
+fn build_llama_server_args_inner(
+    config: &LoadConfig,
+    endpoint: Option<(&str, u16)>,
+) -> Vec<String> {
     if let Some(raw) = &config.custom_cli_args {
         return build_custom_args(raw, endpoint);
     }
@@ -803,9 +802,7 @@ fn build_llama_server_args_inner(config: &LoadConfig, endpoint: Option<(&str, u1
         args.push("--spec-type".to_string());
         args.push(spec_type.to_string());
     }
-    if emit_external_draft
-        && let Some(draft) = &config.draft_model_path
-    {
+    if emit_external_draft && let Some(draft) = &config.draft_model_path {
         args.push("-md".to_string());
         args.push(draft.to_string_lossy().into_owned());
         if let Some(ngld) = config.draft_gpu_layers {
@@ -1028,8 +1025,10 @@ mod tests {
         cfg.cache_type_k = Some(KvQuantType::F8E4m3);
         cfg.split_mode = Some(bibulm_core::SplitMode::Tensor);
         cfg.use_mmap = false;
-        cfg.cli_flags
-            .insert("--load-mode".to_string(), CliFlagValue::Value("dio".to_string()));
+        cfg.cli_flags.insert(
+            "--load-mode".to_string(),
+            CliFlagValue::Value("dio".to_string()),
+        );
         cfg.cli_flags
             .insert("--swa-full".to_string(), CliFlagValue::Flag(true));
         cfg.cli_flags
@@ -1049,7 +1048,11 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--spec-draft-n-max", "8"]));
         assert!(args.windows(2).any(|w| w == ["--spec-draft-n-min", "2"]));
         assert!(args.windows(2).any(|w| w == ["--spec-draft-p-min", "0.5"]));
-        assert!(!args.iter().any(|a| a == "--draft-max" || a == "--draft-min"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "--draft-max" || a == "--draft-min")
+        );
         assert!(args.windows(2).any(|w| w == ["-ctk", "f8_e4m3"]));
         assert!(args.windows(2).any(|w| w == ["--split-mode", "tensor"]));
         assert!(args.windows(2).any(|w| w == ["--load-mode", "dio"]));
@@ -1102,7 +1105,16 @@ mod tests {
         cfg.custom_cli_args = Some("/usr/local/bin/llama-server -m /models/m.gguf -c 2048".into());
         assert_eq!(
             build_llama_server_args(&cfg, "127.0.0.1", 51006),
-            vec!["-m", "/models/m.gguf", "-c", "2048", "--host", "127.0.0.1", "--port", "51006"]
+            vec![
+                "-m",
+                "/models/m.gguf",
+                "-c",
+                "2048",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "51006"
+            ]
         );
     }
 
@@ -1116,8 +1128,14 @@ mod tests {
         cfg.draft_gpu_layers = Some(99);
         cfg.draft_max = Some(4);
         let args = build_llama_server_args(&cfg, "127.0.0.1", 51007);
-        assert!(args.windows(2).any(|w| w == ["--spec-type", "draft-dspark"]));
-        assert!(args.windows(2).any(|w| w == ["-md", "C:/models/dspark.gguf"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--spec-type", "draft-dspark"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-md", "C:/models/dspark.gguf"])
+        );
         assert!(args.windows(2).any(|w| w == ["-ngld", "99"]));
         assert!(args.windows(2).any(|w| w == ["--spec-draft-n-max", "4"]));
 
@@ -1127,8 +1145,16 @@ mod tests {
         cfg2.mtp_spec_type = Some("draft-dflash".into());
         cfg2.draft_model_path = Some("C:/models/dflash.gguf".into());
         let args2 = build_llama_server_args(&cfg2, "127.0.0.1", 51008);
-        assert!(args2.windows(2).any(|w| w == ["--spec-type", "draft-dflash"]));
-        assert!(args2.windows(2).any(|w| w == ["-md", "C:/models/dflash.gguf"]));
+        assert!(
+            args2
+                .windows(2)
+                .any(|w| w == ["--spec-type", "draft-dflash"])
+        );
+        assert!(
+            args2
+                .windows(2)
+                .any(|w| w == ["-md", "C:/models/dflash.gguf"])
+        );
 
         // Case 3: mtp_enabled=false with stale draft-mtp and draft_model_path -> only -md emitted
         let mut cfg3 = LoadConfig::new("C:/models/main.gguf");
@@ -1137,7 +1163,11 @@ mod tests {
         cfg3.draft_model_path = Some("C:/models/draft.gguf".into());
         let args3 = build_llama_server_args(&cfg3, "127.0.0.1", 51009);
         assert!(!args3.iter().any(|a| a == "--spec-type"));
-        assert!(args3.windows(2).any(|w| w == ["-md", "C:/models/draft.gguf"]));
+        assert!(
+            args3
+                .windows(2)
+                .any(|w| w == ["-md", "C:/models/draft.gguf"])
+        );
 
         // Case 4: mtp_enabled=true with draft-mtp and stale draft_model_path -> only --spec-type emitted
         let mut cfg4 = LoadConfig::new("C:/models/main.gguf");
@@ -1188,7 +1218,10 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--kv"));
         assert!(args.windows(2).any(|w| w == ["--vision", "dynamic"]));
         assert!(args.windows(2).any(|w| w == ["--reasoning-effort", "high"]));
-        assert!(args.windows(2).any(|w| w == ["--reasoning-budget-tokens", "4096"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--reasoning-budget-tokens", "4096"])
+        );
 
         cfg.cli_flags
             .insert("--kv".into(), CliFlagValue::Value("fp8".into()));
@@ -1198,7 +1231,8 @@ mod tests {
         let editable = build_editable_basalt_args(&cfg);
         assert!(!editable.iter().any(|a| a == "--host" || a == "--port"));
 
-        cfg.custom_cli_args = Some(r#""C:\basalt\bin\basalt.exe" serve C:\m.basalt --kv fp8 --port 9999"#.into());
+        cfg.custom_cli_args =
+            Some(r#""C:\basalt\bin\basalt.exe" serve C:\m.basalt --kv fp8 --port 9999"#.into());
         let custom = build_basalt_serve_args(&cfg, "127.0.0.1", 52002);
         assert_eq!(
             custom,
@@ -1226,24 +1260,53 @@ mod tests {
         cfg.parallel_slots = 4;
         cfg.mtp_enabled = true;
         cfg.draft_max = Some(3);
-        cfg.cli_flags
-            .insert("--kv-cache-dtype".into(), CliFlagValue::Value("nvfp4".into()));
-        cfg.cli_flags
-            .insert("--reasoning-parser".into(), CliFlagValue::Value("qwen4".into()));
-        cfg.cli_flags
-            .insert("--tool-call-parser".into(), CliFlagValue::Value("qwen4".into()));
+        cfg.cli_flags.insert(
+            "--kv-cache-dtype".into(),
+            CliFlagValue::Value("nvfp4".into()),
+        );
+        cfg.cli_flags.insert(
+            "--reasoning-parser".into(),
+            CliFlagValue::Value("qwen4".into()),
+        );
+        cfg.cli_flags.insert(
+            "--tool-call-parser".into(),
+            CliFlagValue::Value("qwen4".into()),
+        );
         cfg.cli_flags
             .insert("--enable-auto-tool-choice".into(), CliFlagValue::Flag(true));
 
         let editable = build_editable_vllm_args(&cfg);
-        assert_eq!(editable.first().map(String::as_str), Some("Qwen/Qwen4-35B-A3B-FP8"));
+        assert_eq!(
+            editable.first().map(String::as_str),
+            Some("Qwen/Qwen4-35B-A3B-FP8")
+        );
         assert!(!editable.iter().any(|a| a == "--model"));
-        assert!(editable.windows(2).any(|w| w == ["--served-model-name", "qwen4-35b"]));
-        assert!(editable.windows(2).any(|w| w == ["--max-model-len", "65536"]));
+        assert!(
+            editable
+                .windows(2)
+                .any(|w| w == ["--served-model-name", "qwen4-35b"])
+        );
+        assert!(
+            editable
+                .windows(2)
+                .any(|w| w == ["--max-model-len", "65536"])
+        );
         assert!(editable.windows(2).any(|w| w == ["--max-num-seqs", "4"]));
-        assert!(editable.windows(2).any(|w| w == ["--kv-cache-dtype", "nvfp4"]));
-        assert!(editable.windows(2).any(|w| w == ["--reasoning-parser", "qwen4"]));
-        assert!(editable.windows(2).any(|w| w == ["--tool-call-parser", "qwen4"]));
+        assert!(
+            editable
+                .windows(2)
+                .any(|w| w == ["--kv-cache-dtype", "nvfp4"])
+        );
+        assert!(
+            editable
+                .windows(2)
+                .any(|w| w == ["--reasoning-parser", "qwen4"])
+        );
+        assert!(
+            editable
+                .windows(2)
+                .any(|w| w == ["--tool-call-parser", "qwen4"])
+        );
         assert!(editable.iter().any(|a| a == "--enable-auto-tool-choice"));
         assert!(editable.windows(2).any(|w| {
             w[0] == "--speculative-config"
@@ -1255,7 +1318,9 @@ mod tests {
             running_in_docker: false,
             self_container_id: None,
             self_network: None,
-            hf_cache_host_dir: Some(std::path::PathBuf::from(r"\\?\C:\Users\dev\.cache\huggingface")),
+            hf_cache_host_dir: Some(std::path::PathBuf::from(
+                r"\\?\C:\Users\dev\.cache\huggingface",
+            )),
             self_mounts: Vec::new(),
             models_host_volume: None,
         };
@@ -1276,14 +1341,35 @@ mod tests {
             plan.env_vars,
             vec![("HF_TOKEN".to_string(), "hf_secret_123".to_string())]
         );
-        assert!(!plan.redacted_docker_args.iter().any(|a| a.contains("hf_secret_123")));
-        assert!(plan.redacted_docker_args.iter().any(|a| a == "HF_TOKEN=***"));
+        assert!(
+            !plan
+                .redacted_docker_args
+                .iter()
+                .any(|a| a.contains("hf_secret_123"))
+        );
+        assert!(
+            plan.redacted_docker_args
+                .iter()
+                .any(|a| a == "HF_TOKEN=***")
+        );
         // Verbatim \\?\ prefix must be stripped before passing -v to Docker
         assert!(!plan.docker_args.iter().any(|a| a.contains(r"\\?\")));
         assert!(plan.docker_args.iter().any(|a| a == "--ipc=host"));
-        assert!(plan.docker_args.windows(2).any(|w| w == ["--entrypoint", "vllm"]));
-        assert!(plan.docker_args.windows(2).any(|w| w == ["serve", "Qwen/Qwen4-35B-A3B-FP8"]));
-        assert!(plan.docker_args.iter().any(|a| a == "VLLM_USE_RUST_FRONTEND=1"));
+        assert!(
+            plan.docker_args
+                .windows(2)
+                .any(|w| w == ["--entrypoint", "vllm"])
+        );
+        assert!(
+            plan.docker_args
+                .windows(2)
+                .any(|w| w == ["serve", "Qwen/Qwen4-35B-A3B-FP8"])
+        );
+        assert!(
+            plan.docker_args
+                .iter()
+                .any(|a| a == "VLLM_USE_RUST_FRONTEND=1")
+        );
     }
 
     #[test]
@@ -1308,8 +1394,10 @@ mod tests {
         // TP=2 with main_gpu=Some(0) must pass --gpus all instead of pinning 1 GPU
         cfg.devices.clear();
         cfg.main_gpu = Some(0);
-        cfg.cli_flags
-            .insert("--tensor-parallel-size".into(), CliFlagValue::Value("2".into()));
+        cfg.cli_flags.insert(
+            "--tensor-parallel-size".into(),
+            CliFlagValue::Value("2".into()),
+        );
         let tp_plan = crate::vllm_docker::build_vllm_docker_run_plan(
             "vllm/vllm-openai:qwen4",
             "vllm-cuda",
@@ -1320,7 +1408,12 @@ mod tests {
             &ctx,
         )
         .unwrap();
-        assert!(tp_plan.docker_args.windows(2).any(|w| w == ["--gpus", "all"]));
+        assert!(
+            tp_plan
+                .docker_args
+                .windows(2)
+                .any(|w| w == ["--gpus", "all"])
+        );
 
         // DinD without safe mount for local dir must error instead of emitting --volumes-from
         let tmp = std::env::temp_dir().join(format!("bibulm_dind_test_{}", uuid::Uuid::new_v4()));
@@ -1363,7 +1456,10 @@ mod tests {
         )
         .unwrap();
         assert!(!host_plan.docker_args.iter().any(|a| a == "--volumes-from"));
-        assert_eq!(host_plan.vllm_args.first().map(String::as_str), Some("/models/active"));
+        assert_eq!(
+            host_plan.vllm_args.first().map(String::as_str),
+            Some("/models/active")
+        );
         assert!(!host_plan.vllm_args.iter().any(|a| a == "--model"));
         assert!(!host_plan.vllm_args.iter().any(|a| a == "9000"));
         let _ = std::fs::remove_dir_all(&tmp);

@@ -192,7 +192,10 @@ pub fn parse_llama_bench_json(stdout: &str) -> Result<Vec<LlamaBenchRow>, BenchE
             model_size: item.get("model_size").and_then(Value::as_u64).unwrap_or(0),
             n_prompt,
             n_gen,
-            n_gpu_layers: item.get("n_gpu_layers").and_then(Value::as_u64).unwrap_or(0) as u32,
+            n_gpu_layers: item
+                .get("n_gpu_layers")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
             flash_attn,
             type_k: item
                 .get("type_k")
@@ -352,15 +355,27 @@ pub fn parse_basalt_bench_json(
     let model_type = root
         .get("model")
         .and_then(Value::as_str)
-        .or_else(|| root.get("engine_info").and_then(|e| e.get("model")).and_then(Value::as_str))
+        .or_else(|| {
+            root.get("engine_info")
+                .and_then(|e| e.get("model"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("basalt")
         .to_string();
     let kv_label = root
         .get("kv")
         .and_then(Value::as_str)
-        .or_else(|| root.get("engine_info").and_then(|e| e.get("kv")).and_then(Value::as_str))
+        .or_else(|| {
+            root.get("engine_info")
+                .and_then(|e| e.get("kv"))
+                .and_then(Value::as_str)
+        })
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| if kv_fallback.is_empty() { "auto" } else { kv_fallback })
+        .unwrap_or(if kv_fallback.is_empty() {
+            "auto"
+        } else {
+            kv_fallback
+        })
         .to_string();
 
     let summary_map = root.get("summary").and_then(Value::as_object);
@@ -382,16 +397,16 @@ pub fn parse_basalt_bench_json(
 
     if let Some(results) = root.get("results").and_then(Value::as_array) {
         for item in results {
-            let kind = item
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
             let name = item
                 .get("name")
                 .or_else(|| item.get("fixture"))
                 .and_then(Value::as_str)
                 .unwrap_or(kind);
-            let depth_tokens = item.get("depth_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let depth_tokens = item
+                .get("depth_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
             let prompt_tokens = item
                 .get("prompt_tokens")
                 .and_then(Value::as_u64)
@@ -420,7 +435,11 @@ pub fn parse_basalt_bench_json(
                     GroupAgg {
                         test_label: label,
                         is_prefill,
-                        n_prompt: if is_prefill { depth_tokens.max(prompt_tokens) } else { prompt_tokens },
+                        n_prompt: if is_prefill {
+                            depth_tokens.max(prompt_tokens)
+                        } else {
+                            prompt_tokens
+                        },
                         n_gen: if is_prefill { 0 } else { gen_tokens },
                         ..Default::default()
                     },
@@ -480,7 +499,9 @@ pub fn parse_basalt_bench_json(
         let draft_len = sum_entry
             .and_then(|s| s.get("draft_len_mean"))
             .and_then(Value::as_f64)
-            .or_else(|| (!agg.draft_len_vals.is_empty()).then(|| mean_and_stddev(&agg.draft_len_vals).0));
+            .or_else(|| {
+                (!agg.draft_len_vals.is_empty()).then(|| mean_and_stddev(&agg.draft_len_vals).0)
+            });
         let avg_ns = mean_and_stddev(&agg.dur_ns_vals).0;
 
         rows.push(LlamaBenchRow {
@@ -512,7 +533,10 @@ pub fn parse_basalt_bench_json(
             let Some(avg_ts) = val.get("tok_s_mean").and_then(Value::as_f64) else {
                 continue;
             };
-            let stddev_ts = val.get("tok_s_stddev").and_then(Value::as_f64).unwrap_or(0.0);
+            let stddev_ts = val
+                .get("tok_s_stddev")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
             let accept_pct = val.get("accept_pct_mean").and_then(Value::as_f64);
             let draft_len = val.get("draft_len_mean").and_then(Value::as_f64);
             let is_prefill = name.starts_with("pp") || name.starts_with("prefill");
@@ -847,11 +871,7 @@ pub fn parse_vllm_bench_json(
         .and_then(Value::as_str)
         .unwrap_or("vllm")
         .to_string();
-    let duration_ns = val
-        .get("duration")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0)
-        * 1e9;
+    let duration_ns = val.get("duration").and_then(Value::as_f64).unwrap_or(0.0) * 1e9;
     let input_ts = val
         .get("input_throughput")
         .and_then(Value::as_f64)
@@ -1303,15 +1323,30 @@ ggml_cuda_init: found 1 CUDA devices
         };
 
         let args = build_basalt_bench_args(&req);
-        assert!(args.windows(2).any(|w| w == ["--model", "C:/models/Gemma-4-12B-it-F8.basalt"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--model", "C:/models/Gemma-4-12B-it-F8.basalt"])
+        );
         assert!(args.windows(2).any(|w| w == ["-o", "json"]));
         assert!(args.windows(2).any(|w| w == ["-p", "4096,16384"]));
         assert!(args.windows(2).any(|w| w == ["-t", "conv,struct"]));
         assert!(args.windows(2).any(|w| w == ["--spec", "7"]));
         let dash_pos = args.iter().position(|a| a == "--").unwrap();
-        assert!(args[dash_pos + 1..].windows(2).any(|w| w == ["--kv", "int8"]));
-        assert!(args[dash_pos + 1..].windows(2).any(|w| w == ["--max-context", "16384"]));
-        assert!(args[dash_pos + 1..].windows(2).any(|w| w == ["--vram-reserve-mib", "512"]));
+        assert!(
+            args[dash_pos + 1..]
+                .windows(2)
+                .any(|w| w == ["--kv", "int8"])
+        );
+        assert!(
+            args[dash_pos + 1..]
+                .windows(2)
+                .any(|w| w == ["--max-context", "16384"])
+        );
+        assert!(
+            args[dash_pos + 1..]
+                .windows(2)
+                .any(|w| w == ["--vram-reserve-mib", "512"])
+        );
 
         let sample_json = r#"
 [bench] loading Gemma-4-12B-it-F8.basalt
@@ -1400,9 +1435,15 @@ ggml_cuda_init: found 1 CUDA devices
             true,
         );
         assert_eq!(&args[0..2], ["bench", "serve"]);
-        assert!(args.windows(2).any(|w| w == ["--base-url", "http://host.docker.internal:53000"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--base-url", "http://host.docker.internal:53000"])
+        );
         assert!(args.windows(2).any(|w| w == ["--model", "qwen4"]));
-        assert!(args.windows(2).any(|w| w == ["--tokenizer", "Qwen/Qwen4-35B-A3B-FP8"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--tokenizer", "Qwen/Qwen4-35B-A3B-FP8"])
+        );
         assert!(args.iter().any(|a| a == "--trust-remote-code"));
         assert!(args.windows(2).any(|w| w == ["--num-prompts", "20"]));
         assert!(args.windows(2).any(|w| w == ["--max-concurrency", "4"]));

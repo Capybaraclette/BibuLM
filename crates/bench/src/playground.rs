@@ -1,8 +1,8 @@
 use crate::quick_test::{
     BenchError, StreamUsage, drain_complete_sse_lines, post_chat_stream, sse_data_json,
 };
-use futures_util::StreamExt;
 use bibulm_core::{SamplingParams, apply_sampling_to_openai_body, sanitize_openai_body_for_basalt};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -121,11 +121,18 @@ where
         if let Some(s) = &req.sampling {
             apply_sampling_to_openai_body(obj, s, true);
         }
-        if let Some(tools_raw) = req.tools_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(tools_raw) = req
+            .tools_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let parsed: Value = serde_json::from_str(tools_raw)
                 .map_err(|e| BenchError::Process(format!("Invalid tools JSON: {e}")))?;
             if !parsed.is_array() {
-                return Err(BenchError::Process("Tools JSON must be an array of OpenAI tool definitions.".into()));
+                return Err(BenchError::Process(
+                    "Tools JSON must be an array of OpenAI tool definitions.".into(),
+                ));
             }
             obj.insert("tools".into(), parsed);
         }

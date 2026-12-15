@@ -21,7 +21,9 @@ use std::path::PathBuf;
 use tauri::State;
 
 #[tauri::command]
-pub async fn scan_local_library(state: State<'_, AppState>) -> Result<Vec<LocalModelEntry>, String> {
+pub async fn scan_local_library(
+    state: State<'_, AppState>,
+) -> Result<Vec<LocalModelEntry>, String> {
     state.gateway.invalidate_models_cache().await;
     let (dirs, auto_discover) = {
         let s = state.settings.read().await;
@@ -161,15 +163,16 @@ pub async fn preview_llama_cli(
     let is_vllm = config.engine.as_deref() == Some("vllm")
         || is_hf_repo_path(&config.model_path)
         || config.model_path.is_dir()
-        || matched_rt.is_some_and(|r| {
-            is_vllm_runtime(&r.backend, std::path::Path::new(&r.server_exe))
-        });
+        || matched_rt
+            .is_some_and(|r| is_vllm_runtime(&r.backend, std::path::Path::new(&r.server_exe)));
 
     if is_vllm {
         let image = matched_rt
             .and_then(|r| vllm_image_from_server_exe(std::path::Path::new(&r.server_exe)))
             .unwrap_or_else(|| "vllm/vllm-openai:latest".to_string());
-        let backend = matched_rt.map(|r| r.backend.as_str()).unwrap_or("vllm-cuda");
+        let backend = matched_rt
+            .map(|r| r.backend.as_str())
+            .unwrap_or("vllm-cuda");
         let docker_ctx = detect_docker_execution_context().await;
         let hf_token = state
             .settings
@@ -197,9 +200,8 @@ pub async fn preview_llama_cli(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
-        || matched_rt.is_some_and(|r| {
-            is_basalt_runtime(&r.backend, std::path::Path::new(&r.server_exe))
-        });
+        || matched_rt
+            .is_some_and(|r| is_basalt_runtime(&r.backend, std::path::Path::new(&r.server_exe)));
 
     let server_exe = matched_rt
         .map(|r| PathBuf::from(&r.server_exe))
@@ -244,9 +246,8 @@ pub async fn format_llama_cli_args(
     let is_vllm = config.engine.as_deref() == Some("vllm")
         || is_hf_repo_path(&config.model_path)
         || config.model_path.is_dir()
-        || matched_rt.is_some_and(|r| {
-            is_vllm_runtime(&r.backend, std::path::Path::new(&r.server_exe))
-        });
+        || matched_rt
+            .is_some_and(|r| is_vllm_runtime(&r.backend, std::path::Path::new(&r.server_exe)));
     if is_vllm {
         return Ok(format_cli_args(&build_editable_vllm_args(&config)));
     }
@@ -255,9 +256,8 @@ pub async fn format_llama_cli_args(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
-        || matched_rt.is_some_and(|r| {
-            is_basalt_runtime(&r.backend, std::path::Path::new(&r.server_exe))
-        });
+        || matched_rt
+            .is_some_and(|r| is_basalt_runtime(&r.backend, std::path::Path::new(&r.server_exe)));
 
     let args = if is_basalt {
         build_editable_basalt_args(&config)
@@ -417,9 +417,16 @@ pub async fn search_hf_models(
         Some("all") => HfModelFormat::All,
         _ => HfModelFormat::Gguf,
     };
-    search_hf_models_by_format(&query, sort, fmt, extra_filter.as_deref(), 30, token.as_deref())
-        .await
-        .map_err(|e| e.to_string())
+    search_hf_models_by_format(
+        &query,
+        sort,
+        fmt,
+        extra_filter.as_deref(),
+        30,
+        token.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -445,7 +452,10 @@ pub async fn get_hf_model_detail_cmd(
     {
         (v, r)
     } else {
-        let hw = state.hardware.lock().map_err(|_| "Hardware mutex poisoned")?;
+        let hw = state
+            .hardware
+            .lock()
+            .map_err(|_| "Hardware mutex poisoned")?;
         let prof = hw.profile();
         let vram: u64 = prof
             .gpus
@@ -455,9 +465,14 @@ pub async fn get_hf_model_detail_cmd(
             .sum();
         (vram, prof.ram_total_bytes)
     };
-    get_hf_model_detail(&repo_id, settings.hf_token.as_deref(), avail_vram, avail_ram)
-        .await
-        .map_err(|e| e.to_string())
+    get_hf_model_detail(
+        &repo_id,
+        settings.hf_token.as_deref(),
+        avail_vram,
+        avail_ram,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -13,6 +13,7 @@ uuid.workspace = true
 directories.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 base64.workspace = true

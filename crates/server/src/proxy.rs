@@ -2,13 +2,13 @@ use crate::jit::{GatewayContext, ResolvedTarget};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
-use futures_util::StreamExt;
 use bibulm_core::{
     SamplingParams, apply_sampling_to_openai_body, sanitize_openai_body_for_basalt,
     sanitize_openai_body_for_vllm,
 };
 use bibulm_runtime::ModelSupervisor;
+use bytes::Bytes;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Instant;
@@ -198,10 +198,7 @@ pub async fn proxy_openai_post(
                 )
                 .await;
 
-            let upstream_resp = match link
-                .proxy_post_json_peer(&peer, path, &payload)
-                .await
-            {
+            let upstream_resp = match link.proxy_post_json_peer(&peer, path, &payload).await {
                 Ok(r) => r,
                 Err(e) => {
                     let link_c = link.clone();
@@ -214,10 +211,7 @@ pub async fn proxy_openai_post(
                 }
             };
 
-            if matches!(
-                upstream_resp.status().as_u16(),
-                403 | 404 | 502
-            ) {
+            if matches!(upstream_resp.status().as_u16(), 403 | 404 | 502) {
                 let link_c = link.clone();
                 tokio::spawn(async move {
                     let _ = link_c.refresh_peers().await;
@@ -250,8 +244,8 @@ async fn forward_upstream_response(
     model_label: String,
     started: Instant,
 ) -> Response {
-    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = upstream_resp
         .headers()
         .get(header::CONTENT_TYPE)

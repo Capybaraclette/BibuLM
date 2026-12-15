@@ -1,6 +1,7 @@
 #[cfg(target_os = "windows")]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 const DPAPI_PREFIX: &str = "dpapi:v1:";
 
@@ -15,10 +16,15 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
+}
+
+/// Overwrites a sensitive `String`'s buffer with zeroes before clearing it.
+pub fn zeroize_secret(secret: &mut String) {
+    secret.zeroize();
 }
 
 /// Masks a secret API token for safe storage/display (e.g. `rs-1234••••••abcd`).
@@ -37,32 +43,46 @@ pub fn mask_api_token(raw: &str) -> String {
 }
 
 /// Encrypts a secret string at rest using Windows DPAPI (`CryptProtectData`), scoped to
-/// the current Windows user account. On non-Windows platforms returns the value untouched
-/// (database file permissions are restricted to `0600`).
-pub fn encrypt_secret(plain: &str) -> String {
+/// the current Windows user account, failing closed if DPAPI fails. On non-Windows platforms
+/// returns the value untouched (database file permissions are restricted to `0600`).
+pub fn try_encrypt_secret(plain: &str) -> Result<String, String> {
     if plain.is_empty() || plain.starts_with(DPAPI_PREFIX) {
-        return plain.to_string();
+        return Ok(plain.to_string());
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(cipher) = dpapi_protect(plain.as_bytes()) {
-            return format!("{DPAPI_PREFIX}{}", BASE64.encode(cipher));
-        }
+        let cipher = dpapi_protect(plain.as_bytes())
+            .map_err(|()| "Windows DPAPI CryptProtectData failed".to_string())?;
+        Ok(format!("{DPAPI_PREFIX}{}", BASE64.encode(cipher)))
     }
-    plain.to_string()
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(plain.to_string())
+    }
 }
 
-/// Decrypts a secret stored by [`encrypt_secret`], transparently passing through legacy
-/// plaintext values for backward compatibility.
+/// Encrypts a secret string at rest using [`try_encrypt_secret`], returning an empty string
+/// on Windows DPAPI failure instead of leaking plaintext.
+pub fn encrypt_secret(plain: &str) -> String {
+    try_encrypt_secret(plain).unwrap_or_default()
+}
+
+/// Decrypts a secret stored by [`encrypt_secret`] / [`try_encrypt_secret`], transparently
+/// passing through legacy plaintext values for backward compatibility.
 pub fn decrypt_secret(stored: &str) -> String {
     if let Some(b64) = stored.strip_prefix(DPAPI_PREFIX) {
         #[cfg(target_os = "windows")]
         {
             if let Ok(cipher) = BASE64.decode(b64)
                 && let Ok(plain) = dpapi_unprotect(&cipher)
-                && let Ok(s) = String::from_utf8(plain)
             {
-                return s;
+                match String::from_utf8(plain) {
+                    Ok(s) => return s,
+                    Err(e) => {
+                        let mut bytes = e.into_bytes();
+                        bytes.zeroize();
+                    }
+                }
             }
         }
         let _ = b64;
@@ -72,9 +92,33 @@ pub fn decrypt_secret(stored: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
+struct LocalFreeGuard {
+    ptr: *mut u8,
+    len: usize,
+    zeroize_on_drop: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+
+        if !self.ptr.is_null() {
+            if self.zeroize_on_drop && self.len > 0 {
+                // SAFETY: `self.ptr` and `self.len` were returned by a successful
+                // `CryptUnprotectData` call and remain valid writable bytes until `LocalFree`.
+                let buf = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) };
+                buf.zeroize();
+            }
+            // SAFETY: `self.ptr` was allocated by DPAPI (`LocalAlloc`) and is freed once here.
+            let _ = unsafe { LocalFree(HLOCAL(self.ptr as *mut c_void)) };
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, ()> {
-    use std::ffi::c_void;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
     };
@@ -84,6 +128,8 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, ()> {
         pbData: plain.as_ptr() as *mut u8,
     };
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `in_blob` points to `plain` (`plain.len() <= u32::MAX`) for the synchronous call,
+    // and `out_blob` is a stack-allocated output struct populated by `CryptProtectData`.
     unsafe {
         CryptProtectData(
             &in_blob,
@@ -94,18 +140,24 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, ()> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out_blob,
         )
-        .map_err(|_| ())?;
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let vec = slice.to_vec();
-        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut c_void));
-        Ok(vec)
     }
+    .map_err(|_| ())?;
+    let _guard = LocalFreeGuard {
+        ptr: out_blob.pbData,
+        len: out_blob.cbData as usize,
+        zeroize_on_drop: false,
+    };
+    if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `CryptProtectData` succeeded and `out_blob.pbData` points to `out_blob.cbData`
+    // readable bytes that stay allocated until `_guard` drops.
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    Ok(slice.to_vec())
 }
 
 #[cfg(target_os = "windows")]
 fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, ()> {
-    use std::ffi::c_void;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
     };
@@ -115,6 +167,8 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, ()> {
         pbData: cipher.as_ptr() as *mut u8,
     };
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `in_blob` points to `cipher` (`cipher.len() <= u32::MAX`) for the synchronous call,
+    // and `out_blob` is a stack-allocated output struct populated by `CryptUnprotectData`.
     unsafe {
         CryptUnprotectData(
             &in_blob,
@@ -125,12 +179,20 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, ()> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out_blob,
         )
-        .map_err(|_| ())?;
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let vec = slice.to_vec();
-        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut c_void));
-        Ok(vec)
     }
+    .map_err(|_| ())?;
+    let _guard = LocalFreeGuard {
+        ptr: out_blob.pbData,
+        len: out_blob.cbData as usize,
+        zeroize_on_drop: true,
+    };
+    if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `CryptUnprotectData` succeeded and `out_blob.pbData` points to `out_blob.cbData`
+    // readable bytes that stay allocated until `_guard` drops.
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    Ok(slice.to_vec())
 }
 
 #[cfg(test)]
@@ -150,7 +212,7 @@ mod tests {
     #[test]
     fn secret_encryption_roundtrips_and_handles_legacy_plaintext() {
         let raw = "hf_super_secret_token_12345";
-        let enc = encrypt_secret(raw);
+        let enc = try_encrypt_secret(raw).expect("encrypt secret");
         #[cfg(target_os = "windows")]
         {
             assert!(enc.starts_with(DPAPI_PREFIX));
@@ -158,5 +220,9 @@ mod tests {
         }
         assert_eq!(decrypt_secret(&enc), raw);
         assert_eq!(decrypt_secret("legacy_plain_token"), "legacy_plain_token");
+
+        let mut mutable = raw.to_string();
+        zeroize_secret(&mut mutable);
+        assert!(mutable.is_empty());
     }
 }

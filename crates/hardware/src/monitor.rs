@@ -1,7 +1,5 @@
 use crate::cpu::{CpuInfo, detect_cpu};
-use crate::gpu::{
-    GpuDeviceInfo, Nvml, detect_gpus, sample_gpu_dynamic, sample_process_vram_mib,
-};
+use crate::gpu::{GpuDeviceInfo, Nvml, detect_gpus, sample_gpu_dynamic, sample_process_vram_mib};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use sysinfo::{
@@ -106,7 +104,10 @@ impl SystemHardwareProfile {
                 ));
             }
         }
-        lines.push(format!("Recommended engine/backend: {}", self.recommended_backend));
+        lines.push(format!(
+            "Recommended engine/backend: {}",
+            self.recommended_backend
+        ));
         lines.join("\n")
     }
 }
@@ -395,7 +396,10 @@ fn recommend_backend(gpus: &[GpuDeviceInfo]) -> String {
         }
         return "cuda".to_string();
     }
-    if gpus.iter().any(|g| g.vram_total_bytes >= 1024 * 1024 * 1024) {
+    if gpus
+        .iter()
+        .any(|g| g.vram_total_bytes >= 1024 * 1024 * 1024)
+    {
         return "vulkan".to_string();
     }
     "cpu".to_string()
@@ -408,8 +412,16 @@ mod tests {
     #[test]
     fn spillover_detector_triggers_only_when_vram_saturated_and_shared_elevated() {
         let gib = 1024 * 1024 * 1024u64;
-        assert!(!detect_wddm_spillover(10 * gib, 16 * gib, 600 * 1024 * 1024));
-        assert!(!detect_wddm_spillover(15 * gib, 16 * gib, 200 * 1024 * 1024));
+        assert!(!detect_wddm_spillover(
+            10 * gib,
+            16 * gib,
+            600 * 1024 * 1024
+        ));
+        assert!(!detect_wddm_spillover(
+            15 * gib,
+            16 * gib,
+            200 * 1024 * 1024
+        ));
         assert!(detect_wddm_spillover(15 * gib, 16 * gib, 800 * 1024 * 1024));
     }
 

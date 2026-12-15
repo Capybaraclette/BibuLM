@@ -186,8 +186,7 @@ pub struct TensorMemorySummary {
 
 impl TensorMemorySummary {
     pub fn total_hot_bytes(&self) -> u64 {
-        self.non_layer_hot_bytes
-            + self.per_layer_hot_bytes.values().copied().sum::<u64>()
+        self.non_layer_hot_bytes + self.per_layer_hot_bytes.values().copied().sum::<u64>()
     }
 
     pub fn total_routed_expert_bytes(&self) -> u64 {
@@ -199,8 +198,7 @@ impl TensorMemorySummary {
     }
 
     pub fn total_mtp_bytes(&self) -> u64 {
-        self.non_layer_mtp_bytes
-            + self.per_layer_mtp_bytes.values().copied().sum::<u64>()
+        self.non_layer_mtp_bytes + self.per_layer_mtp_bytes.values().copied().sum::<u64>()
     }
 
     pub fn mtp_layer_count(&self) -> u32 {
@@ -408,7 +406,8 @@ pub fn parse_gguf_file(path: &Path) -> Result<GgufMetadata, GgufError> {
 
     // If split GGUF has multiple shards, parse remaining shards' tensor tables for exact byte accounting.
     for shard in shard_paths.iter().skip(1) {
-        total_size_bytes = total_size_bytes.saturating_add(fs::metadata(shard).map(|m| m.len()).unwrap_or(0));
+        total_size_bytes =
+            total_size_bytes.saturating_add(fs::metadata(shard).map(|m| m.len()).unwrap_or(0));
         if let Ok((_, _, scount, ssum)) = parse_single_shard(shard, false) {
             tensor_count = tensor_count.saturating_add(scount);
             merge_tensor_summary(&mut summary, ssum);
@@ -518,9 +517,9 @@ pub fn parse_gguf_file(path: &Path) -> Result<GgufMetadata, GgufError> {
 
     let is_moe = expert_count.is_some_and(|n| n > 1)
         || !summary.per_layer_routed_expert_bytes.is_empty()
-        || architecture
-            .as_deref()
-            .is_some_and(|a| a.to_ascii_lowercase().contains("moe") || a == "mixtral" || a == "deepseek2");
+        || architecture.as_deref().is_some_and(|a| {
+            a.to_ascii_lowercase().contains("moe") || a == "mixtral" || a == "deepseek2"
+        });
 
     let chat_template = kv
         .get("tokenizer.chat_template")
@@ -672,7 +671,9 @@ fn parse_single_shard(
             let elem_type = read_u32(&mut reader)?;
             let count = read_u64(&mut reader)?;
             if count > MAX_ARRAY_SKIP {
-                return Err(GgufError::Malformed(format!("array count {count} too large")));
+                return Err(GgufError::Malformed(format!(
+                    "array count {count} too large"
+                )));
             }
             kv.insert(
                 "tokenizer.ggml.tokens.__len".to_string(),
@@ -700,7 +701,9 @@ fn parse_single_shard(
         let tname = read_gguf_string(&mut reader)?;
         let n_dims = read_u32(&mut reader)?;
         if n_dims > 16 {
-            return Err(GgufError::Malformed(format!("tensor {tname} n_dims={n_dims}")));
+            return Err(GgufError::Malformed(format!(
+                "tensor {tname} n_dims={n_dims}"
+            )));
         }
         let mut elems: u64 = 1;
         for _ in 0..n_dims {
@@ -743,10 +746,7 @@ fn classify_tensor(name: &str, nbytes: u64, summary: &mut TensorMemorySummary) {
                 .entry(layer_idx)
                 .or_insert(0) += nbytes;
         } else {
-            *summary
-                .per_layer_hot_bytes
-                .entry(layer_idx)
-                .or_insert(0) += nbytes;
+            *summary.per_layer_hot_bytes.entry(layer_idx).or_insert(0) += nbytes;
         }
     } else if is_mtp_tensor_name(name) {
         summary.non_layer_mtp_bytes = summary.non_layer_mtp_bytes.saturating_add(nbytes);
@@ -851,10 +851,18 @@ pub fn is_routed_moe_expert_tensor(tensor_part: &str) -> bool {
 }
 
 fn merge_tensor_summary(dst: &mut TensorMemorySummary, src: TensorMemorySummary) {
-    dst.non_layer_hot_bytes = dst.non_layer_hot_bytes.saturating_add(src.non_layer_hot_bytes);
-    dst.non_layer_mtp_bytes = dst.non_layer_mtp_bytes.saturating_add(src.non_layer_mtp_bytes);
-    dst.per_layer_embd_bytes = dst.per_layer_embd_bytes.saturating_add(src.per_layer_embd_bytes);
-    dst.total_tensor_bytes = dst.total_tensor_bytes.saturating_add(src.total_tensor_bytes);
+    dst.non_layer_hot_bytes = dst
+        .non_layer_hot_bytes
+        .saturating_add(src.non_layer_hot_bytes);
+    dst.non_layer_mtp_bytes = dst
+        .non_layer_mtp_bytes
+        .saturating_add(src.non_layer_mtp_bytes);
+    dst.per_layer_embd_bytes = dst
+        .per_layer_embd_bytes
+        .saturating_add(src.per_layer_embd_bytes);
+    dst.total_tensor_bytes = dst
+        .total_tensor_bytes
+        .saturating_add(src.total_tensor_bytes);
     dst.total_parameters = dst.total_parameters.saturating_add(src.total_parameters);
     for (k, v) in src.per_layer_hot_bytes {
         *dst.per_layer_hot_bytes.entry(k).or_insert(0) += v;
@@ -991,7 +999,8 @@ pub fn check_draft_compatibility(
         }
         (None, _) | (_, None) => {
             has_warning = true;
-            reasons.push("Tokenizer family metadata missing in one or both GGUF headers.".to_string());
+            reasons
+                .push("Tokenizer family metadata missing in one or both GGUF headers.".to_string());
         }
         _ => {}
     }
@@ -1044,7 +1053,10 @@ pub fn check_draft_compatibility(
         ));
     }
 
-    if draft.total_size_bytes > 0 && main.total_size_bytes > 0 && draft.total_size_bytes >= main.total_size_bytes {
+    if draft.total_size_bytes > 0
+        && main.total_size_bytes > 0
+        && draft.total_size_bytes >= main.total_size_bytes
+    {
         has_warning = true;
         reasons.push("Draft model file is not smaller than the main model; speculative decoding may slow generation.".to_string());
     }
@@ -1134,9 +1146,7 @@ pub fn is_secondary_split_shard(file_name: &str) -> bool {
     let Some((_, index_str)) = before_of.rsplit_once('-') else {
         return false;
     };
-    index_str.len() == 5
-        && index_str.chars().all(|c| c.is_ascii_digit())
-        && index_str != "00001"
+    index_str.len() == 5 && index_str.chars().all(|c| c.is_ascii_digit()) && index_str != "00001"
 }
 
 /// Returns `true` if `path` refers to a standalone companion N-gram / Engram / PLE GGUF table
@@ -1158,15 +1168,14 @@ pub fn is_ple_companion_path(path: &str) -> bool {
         .filter(|t| !t.is_empty())
         .collect();
     if tokens.contains(&"nople")
-        || tokens.windows(2).any(|w| {
-            matches!(w[0], "no" | "without") && matches!(w[1], "ple" | "ngram" | "engram")
-        })
+        || tokens
+            .windows(2)
+            .any(|w| matches!(w[0], "no" | "without") && matches!(w[1], "ple" | "ngram" | "engram"))
     {
         return false;
     }
-    let in_ple_dir = parts.any(|seg| {
-        matches!(seg, "ngram" | "engram" | "ple" | "ngrams" | "engrams")
-    });
+    let in_ple_dir =
+        parts.any(|seg| matches!(seg, "ngram" | "engram" | "ple" | "ngrams" | "engrams"));
     in_ple_dir
         || tokens
             .iter()
@@ -1218,8 +1227,8 @@ pub fn infer_quant_from_filename(path: &Path) -> Option<String> {
         "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S",
         "IQ3_M", "IQ4_NL", "IQ4_XS", "Q1_0", "Q2_K_XL", "Q2_K_S", "Q2_K", "Q2_0", "Q3_K_XL",
         "Q3_K_L", "Q3_K_M", "Q3_K_S", "Q4_K_XL", "Q4_K_M", "Q4_K_S", "Q4_0", "Q4_1", "Q5_K_XL",
-        "Q5_K_M", "Q5_K_S", "Q5_0", "Q5_1", "Q6_K_XL", "Q6_K", "Q8_K_XL", "Q8_0", "NVFP4",
-        "MXFP4", "MXFP8", "F8_E4M3", "STQ", "EXL3", "FP8", "FP4", "INT8", "BF16", "F16", "F32",
+        "Q5_K_M", "Q5_K_S", "Q5_0", "Q5_1", "Q6_K_XL", "Q6_K", "Q8_K_XL", "Q8_0", "NVFP4", "MXFP4",
+        "MXFP8", "F8_E4M3", "STQ", "EXL3", "FP8", "FP4", "INT8", "BF16", "F16", "F32",
     ];
     for q in KNOWN {
         if upper.contains(q) {
@@ -1292,7 +1301,9 @@ fn read_f64<R: Read>(r: &mut R) -> Result<f64, GgufError> {
 fn read_gguf_string<R: Read>(r: &mut R) -> Result<String, GgufError> {
     let len = read_u64(r)? as usize;
     if len > MAX_STRING_LEN {
-        return Err(GgufError::Malformed(format!("string length {len} exceeds cap")));
+        return Err(GgufError::Malformed(format!(
+            "string length {len} exceeds cap"
+        )));
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
@@ -1364,7 +1375,9 @@ fn read_or_skip_value<R: Read>(
                 Ok(None)
             } else {
                 if len as usize > MAX_STRING_LEN {
-                    return Err(GgufError::Malformed(format!("string length {len} exceeds cap")));
+                    return Err(GgufError::Malformed(format!(
+                        "string length {len} exceeds cap"
+                    )));
                 }
                 let mut buf = vec![0u8; len as usize];
                 r.read_exact(&mut buf)?;
@@ -1378,7 +1391,9 @@ fn read_or_skip_value<R: Read>(
             let elem_type = read_u32(r)?;
             let count = read_u64(r)?;
             if count > MAX_ARRAY_SKIP {
-                return Err(GgufError::Malformed(format!("array count {count} too large")));
+                return Err(GgufError::Malformed(format!(
+                    "array count {count} too large"
+                )));
             }
             // Retain small per-layer numeric/bool metadata arrays (e.g. head_count_kv, sliding_window_pattern).
             const MAX_KEEP_ARRAY_LEN: u64 = 1024;
@@ -1495,7 +1510,12 @@ mod tests {
         write_tensor(&mut data, "token_embd.weight", &[2048, 151936], 12); // Q4_K
         write_tensor(&mut data, "blk.0.attn_q.weight", &[2048, 4096], 12);
         write_tensor(&mut data, "blk.0.ffn_up_shexp.weight", &[2048, 2048], 12);
-        write_tensor(&mut data, "blk.0.ffn_gate_exps.weight", &[2048, 768, 128], 12);
+        write_tensor(
+            &mut data,
+            "blk.0.ffn_gate_exps.weight",
+            &[2048, 768, 128],
+            12,
+        );
 
         let tmp = std::env::temp_dir().join(format!("test_moe_{}.gguf", uuid::Uuid::new_v4()));
         {
@@ -1517,7 +1537,11 @@ mod tests {
         assert!(meta.supports_tools);
         assert!(meta.tensor_summary.non_layer_hot_bytes > 0);
         assert!(meta.tensor_summary.per_layer_hot_bytes.contains_key(&0));
-        assert!(meta.tensor_summary.per_layer_routed_expert_bytes.contains_key(&0));
+        assert!(
+            meta.tensor_summary
+                .per_layer_routed_expert_bytes
+                .contains_key(&0)
+        );
         assert!(
             meta.tensor_summary.total_routed_expert_bytes()
                 > meta.tensor_summary.per_layer_hot_bytes[&0] * 10
@@ -1530,8 +1554,12 @@ mod tests {
             parse_split_shard_pattern("DeepSeek-R1-Q4_K_M-00001-of-00005.gguf"),
             Some(("DeepSeek-R1-Q4_K_M".to_string(), 5))
         );
-        assert!(!is_secondary_split_shard("DeepSeek-R1-Q4_K_M-00001-of-00005.gguf"));
-        assert!(is_secondary_split_shard("DeepSeek-R1-Q4_K_M-00002-of-00005.gguf"));
+        assert!(!is_secondary_split_shard(
+            "DeepSeek-R1-Q4_K_M-00001-of-00005.gguf"
+        ));
+        assert!(is_secondary_split_shard(
+            "DeepSeek-R1-Q4_K_M-00002-of-00005.gguf"
+        ));
     }
 
     #[test]
@@ -1559,7 +1587,8 @@ mod tests {
         write_tensor(&mut data, "blk.64.attn_q.weight", &[5120, 5120], 12);
         write_tensor(&mut data, "blk.64.ffn_gate.weight", &[5120, 17408], 12);
 
-        let tmp = std::env::temp_dir().join(format!("test_qwen35_mtp_{}.gguf", uuid::Uuid::new_v4()));
+        let tmp =
+            std::env::temp_dir().join(format!("test_qwen35_mtp_{}.gguf", uuid::Uuid::new_v4()));
         {
             let mut f = File::create(&tmp).unwrap();
             f.write_all(&data).unwrap();
@@ -1576,7 +1605,9 @@ mod tests {
         assert_eq!(meta.tensor_summary.mtp_layer_count(), 1);
         assert!(!meta.tensor_summary.per_layer_hot_bytes.contains_key(&64));
         assert!(meta.tensor_summary.per_layer_hot_bytes.contains_key(&0));
-        assert!(meta.tensor_summary.total_mtp_bytes() > meta.tensor_summary.per_layer_hot_bytes[&0]);
+        assert!(
+            meta.tensor_summary.total_mtp_bytes() > meta.tensor_summary.per_layer_hot_bytes[&0]
+        );
     }
 
     #[test]
@@ -1666,7 +1697,8 @@ mod tests {
 
         // Dedicated speculative draft architectures (e.g. dflash paired with inkling2_loop)
         // must be marked Compatible when tokenizer family, vocab size, and size match.
-        let inkling_main = write_tok_model("gpt2", "inkling2", 151936, "inkling2_loop", 10_000_000_000);
+        let inkling_main =
+            write_tok_model("gpt2", "inkling2", 151936, "inkling2_loop", 10_000_000_000);
         let dflash_draft = write_tok_model("gpt2", "inkling2", 151936, "dflash", 480_000_000);
         let rep_dflash = check_draft_compatibility(&inkling_main, &dflash_draft);
         assert_eq!(rep_dflash.level, DraftCompatibilityLevel::Compatible);
@@ -1765,7 +1797,8 @@ mod tests {
         write_kv_u32(&mut data, "gemma4.attention.value_length_swa", 256);
         write_kv_u32(&mut data, "gemma4.attention.shared_kv_layers", 2);
 
-        let tmp = std::env::temp_dir().join(format!("test_gemma4_arr_{}.gguf", uuid::Uuid::new_v4()));
+        let tmp =
+            std::env::temp_dir().join(format!("test_gemma4_arr_{}.gguf", uuid::Uuid::new_v4()));
         File::create(&tmp).unwrap().write_all(&data).unwrap();
         let parsed = parse_gguf_file(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);
@@ -1932,7 +1965,10 @@ mod tests {
         bb.extend_from_slice(&0u64.to_le_bytes());
         write_tensor(&mut bb, "token_embd.weight", &[256, 1024], 12);
         write_tensor(&mut bb, "per_layer_token_embd.weight", &[256, 1024], 20);
-        File::create(&backbone_file).unwrap().write_all(&bb).unwrap();
+        File::create(&backbone_file)
+            .unwrap()
+            .write_all(&bb)
+            .unwrap();
 
         let bb_meta = parse_gguf_file(&backbone_file).unwrap();
         assert!(!bb_meta.is_ple_only());

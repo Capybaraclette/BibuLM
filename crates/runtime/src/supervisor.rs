@@ -6,9 +6,7 @@ use crate::vllm_docker::{
     force_remove_docker_container_sync, is_hf_repo_path, is_vllm_runtime,
     vllm_image_from_server_exe,
 };
-use bibulm_core::{
-    LoadConfig, MemoryComponentBreakdown, MemoryPlacementReport, PlacementStatus,
-};
+use bibulm_core::{LoadConfig, MemoryComponentBreakdown, MemoryPlacementReport, PlacementStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
@@ -17,9 +15,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use time::{
-    OffsetDateTime, format_description::well_known::Rfc3339, macros::format_description,
-};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339, macros::format_description};
 
 const LOG_TS_FORMAT: &[time::format_description::FormatItem<'_>] =
     format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
@@ -173,7 +169,9 @@ impl ModelSupervisor {
 
     pub async fn push_log(&self, level: &str, source: &str, message: impl Into<String>) {
         let entry = ServerLogEntry {
-            timestamp: OffsetDateTime::now_utc().format(LOG_TS_FORMAT).unwrap_or_default(),
+            timestamp: OffsetDateTime::now_utc()
+                .format(LOG_TS_FORMAT)
+                .unwrap_or_default(),
             level: level.to_string(),
             source: source.to_string(),
             message: message.into(),
@@ -280,74 +278,80 @@ impl ModelSupervisor {
             "llama.cpp".to_string()
         };
 
-        let (mut cmd, upstream_host, container_name, stored_cli_args, timeout_secs, mut resolved_alias) =
-            if is_vllm {
-                let image = vllm_image_from_server_exe(server_exe).ok_or_else(|| {
-                    SupervisorError::RuntimeNotFound(server_exe.to_string_lossy().into_owned())
-                })?;
-                let docker_ctx = detect_docker_execution_context().await;
-                let plan = build_vllm_docker_run_plan(
-                    &image,
-                    &runtime_backend,
-                    &config,
-                    &model_id,
-                    port,
-                    hf_token.as_deref(),
-                    &docker_ctx,
-                )
-                .map_err(SupervisorError::InvalidConfig)?;
+        let (
+            mut cmd,
+            upstream_host,
+            container_name,
+            stored_cli_args,
+            timeout_secs,
+            mut resolved_alias,
+        ) = if is_vllm {
+            let image = vllm_image_from_server_exe(server_exe).ok_or_else(|| {
+                SupervisorError::RuntimeNotFound(server_exe.to_string_lossy().into_owned())
+            })?;
+            let docker_ctx = detect_docker_execution_context().await;
+            let plan = build_vllm_docker_run_plan(
+                &image,
+                &runtime_backend,
+                &config,
+                &model_id,
+                port,
+                hf_token.as_deref(),
+                &docker_ctx,
+            )
+            .map_err(SupervisorError::InvalidConfig)?;
 
-                let mut c = Command::new("docker");
-                c.args(&plan.docker_args)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true);
-                for (k, v) in &plan.env_vars {
-                    c.env(k, v);
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    const CREATE_NO_WINDOW: u32 = 0x08000000;
-                    c.creation_flags(CREATE_NO_WINDOW);
-                }
-                let wait_secs = if is_hf_repo_path(&config.model_path) {
-                    1800
-                } else {
-                    600
-                };
-                (
-                    c,
-                    plan.upstream_host,
-                    Some(plan.container_name),
-                    plan.redacted_docker_args,
-                    wait_secs,
-                    Some(plan.served_model_name),
-                )
+            let mut c = Command::new("docker");
+            c.args(&plan.docker_args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            for (k, v) in &plan.env_vars {
+                c.env(k, v);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
+            let wait_secs = if is_hf_repo_path(&config.model_path) {
+                1800
             } else {
-                let args = if is_basalt {
-                    validate_basalt_launch_args(&config)?;
-                    build_basalt_serve_args(&config, "127.0.0.1", port)
-                } else {
-                    build_llama_server_args(&config, "127.0.0.1", port)
-                };
-                let mut c = Command::new(server_exe);
-                c.args(&args)
-                    .env("LLAMA_LOG_VERBOSITY", "4")
-                    .env("LLAMA_LOG_COLORS", "0")
-                    .env("NO_COLOR", "1")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true);
-                configure_runtime_command(&mut c, server_exe);
-                (
-                    c,
-                    "127.0.0.1".to_string(),
-                    None,
-                    args,
-                    180,
-                    config.model_alias.clone(),
-                )
+                600
             };
+            (
+                c,
+                plan.upstream_host,
+                Some(plan.container_name),
+                plan.redacted_docker_args,
+                wait_secs,
+                Some(plan.served_model_name),
+            )
+        } else {
+            let args = if is_basalt {
+                validate_basalt_launch_args(&config)?;
+                build_basalt_serve_args(&config, "127.0.0.1", port)
+            } else {
+                build_llama_server_args(&config, "127.0.0.1", port)
+            };
+            let mut c = Command::new(server_exe);
+            c.args(&args)
+                .env("LLAMA_LOG_VERBOSITY", "4")
+                .env("LLAMA_LOG_COLORS", "0")
+                .env("NO_COLOR", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            configure_runtime_command(&mut c, server_exe);
+            (
+                c,
+                "127.0.0.1".to_string(),
+                None,
+                args,
+                180,
+                config.model_alias.clone(),
+            )
+        };
 
         self.push_log(
             "INFO",
@@ -403,25 +407,29 @@ impl ModelSupervisor {
         let mut stdout_pump = child.stdout.take().map(|stdout| {
             spawn_stream_pump(
                 stdout,
-                model_id.clone(),
-                stream_log_tag,
-                placement.clone(),
-                self.placement_dirty.clone(),
-                startup_tail.clone(),
-                self.log_tx.clone(),
-                self.log_ring.clone(),
+                StreamPumpConfig {
+                    source_label: model_id.clone(),
+                    engine_level_tag: stream_log_tag,
+                    placement: placement.clone(),
+                    placement_dirty: self.placement_dirty.clone(),
+                    tail: startup_tail.clone(),
+                    log_tx: self.log_tx.clone(),
+                    log_ring: self.log_ring.clone(),
+                },
             )
         });
         let mut stderr_pump = child.stderr.take().map(|stderr| {
             spawn_stream_pump(
                 stderr,
-                model_id.clone(),
-                stream_log_tag,
-                placement.clone(),
-                self.placement_dirty.clone(),
-                startup_tail.clone(),
-                self.log_tx.clone(),
-                self.log_ring.clone(),
+                StreamPumpConfig {
+                    source_label: model_id.clone(),
+                    engine_level_tag: stream_log_tag,
+                    placement: placement.clone(),
+                    placement_dirty: self.placement_dirty.clone(),
+                    tail: startup_tail.clone(),
+                    log_tx: self.log_tx.clone(),
+                    log_ring: self.log_ring.clone(),
+                },
             )
         });
 
@@ -438,12 +446,9 @@ impl ModelSupervisor {
                 if let Some(ref cname) = container_name {
                     force_remove_docker_container(cname).await;
                 }
-                let mut tail = drain_pumps_and_tail(
-                    stdout_pump.take(),
-                    stderr_pump.take(),
-                    &startup_tail,
-                )
-                .await;
+                let mut tail =
+                    drain_pumps_and_tail(stdout_pump.take(), stderr_pump.take(), &startup_tail)
+                        .await;
                 if is_basalt {
                     if status.code() == Some(-1073741515) {
                         tail.push_str("\nHint: CUDA 13 runtime DLLs (cudart/cublas) were not found on PATH. Install NVIDIA CUDA 13 Toolkit or a llama.cpp CUDA 13 runtime in the Runtime tab.");
@@ -486,12 +491,9 @@ impl ModelSupervisor {
                 if let Some(ref cname) = container_name {
                     force_remove_docker_container(cname).await;
                 }
-                let tail = drain_pumps_and_tail(
-                    stdout_pump.take(),
-                    stderr_pump.take(),
-                    &startup_tail,
-                )
-                .await;
+                let tail =
+                    drain_pumps_and_tail(stdout_pump.take(), stderr_pump.take(), &startup_tail)
+                        .await;
                 return Err(SupervisorError::StartupTimeout {
                     binary: engine_bin.to_string(),
                     tail,
@@ -594,7 +596,10 @@ impl ModelSupervisor {
             self.push_log(
                 "INFO",
                 "SUPERVISOR",
-                format!("Unloaded model '{}' (port {})", inst.display_name, inst.port),
+                format!(
+                    "Unloaded model '{}' (port {})",
+                    inst.display_name, inst.port
+                ),
             )
             .await;
             true
@@ -618,7 +623,10 @@ impl ModelSupervisor {
             self.push_log(
                 "INFO",
                 "SUPERVISOR",
-                format!("Unloaded model '{}' (port {})", inst.display_name, inst.port),
+                format!(
+                    "Unloaded model '{}' (port {})",
+                    inst.display_name, inst.port
+                ),
             )
             .await;
         }
@@ -732,13 +740,15 @@ impl ModelSupervisor {
                 && let Some(&(vram_opt, ram_opt)) = pid_memory.get(&pid)
             {
                 if let Some(vram) = vram_opt
-                    && p.process_vram_mib.is_none_or(|prev| (prev - vram).abs() >= 4.0)
+                    && p.process_vram_mib
+                        .is_none_or(|prev| (prev - vram).abs() >= 4.0)
                 {
                     p.process_vram_mib = Some(vram);
                     changed = true;
                 }
                 if let Some(ram) = ram_opt
-                    && p.process_ram_mib.is_none_or(|prev| (prev - ram).abs() >= 4.0)
+                    && p.process_ram_mib
+                        .is_none_or(|prev| (prev - ram).abs() >= 4.0)
                 {
                     p.process_ram_mib = Some(ram);
                     changed = true;
@@ -833,7 +843,10 @@ pub fn configure_runtime_command(cmd: &mut Command, exe_path: &Path) {
     let is_basalt = is_basalt_executable(exe_path);
     if let Some(dir) = exe_path.parent() {
         let cwd = if is_basalt
-            && dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
             && let Some(parent) = dir.parent()
             && parent.join("serve").is_dir()
         {
@@ -888,6 +901,7 @@ pub fn configure_runtime_command(cmd: &mut Command, exe_path: &Path) {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    // SAFETY: `libc::prctl(PR_SET_PDEATHSIG, SIGTERM)` is async-signal-safe and requires no allocations.
     #[cfg(target_os = "linux")]
     unsafe {
         cmd.pre_exec(|| {
@@ -902,7 +916,11 @@ pub fn configure_runtime_command(cmd: &mut Command, exe_path: &Path) {
 #[cfg(target_os = "windows")]
 fn prepend_windows_cuda13_path(cmd: &mut Command, archive_root: &Path) {
     let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
-    let arch_sub = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let arch_sub = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
 
     if let Some(cuda_path) = std::env::var_os("CUDA_PATH") {
         let base = std::path::PathBuf::from(cuda_path);
@@ -1074,8 +1092,7 @@ async fn drain_pumps_and_tail(
         .join("\n")
 }
 
-fn spawn_stream_pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
-    stream: R,
+struct StreamPumpConfig {
     source_label: String,
     engine_level_tag: &'static str,
     placement: Arc<RwLock<MemoryPlacementReport>>,
@@ -1083,8 +1100,22 @@ fn spawn_stream_pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     tail: Arc<Mutex<VecDeque<String>>>,
     log_tx: broadcast::Sender<ServerLogEntry>,
     log_ring: Arc<Mutex<VecDeque<ServerLogEntry>>>,
+}
+
+fn spawn_stream_pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    stream: R,
+    cfg: StreamPumpConfig,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let StreamPumpConfig {
+            source_label,
+            engine_level_tag,
+            placement,
+            placement_dirty,
+            tail,
+            log_tx,
+            log_ring,
+        } = cfg;
         let mut lines = BufReader::new(stream).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
@@ -1104,7 +1135,10 @@ fn spawn_stream_pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                 }
                 t.push_back(trimmed.to_string());
             }
-            let level = if trimmed.contains("error") || trimmed.contains("ERROR") || trimmed.contains("CUDA error") {
+            let level = if trimmed.contains("error")
+                || trimmed.contains("ERROR")
+                || trimmed.contains("CUDA error")
+            {
                 "ERROR"
             } else if trimmed.contains("warn") || trimmed.contains("WARN") {
                 "WARN"
@@ -1112,7 +1146,9 @@ fn spawn_stream_pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                 engine_level_tag
             };
             let entry = ServerLogEntry {
-                timestamp: OffsetDateTime::now_utc().format(LOG_TS_FORMAT).unwrap_or_default(),
+                timestamp: OffsetDateTime::now_utc()
+                    .format(LOG_TS_FORMAT)
+                    .unwrap_or_default(),
                 level: level.to_string(),
                 source: source_label.clone(),
                 message: trimmed.to_string(),
@@ -1141,8 +1177,10 @@ struct WindowsJobGuard {
     handle: isize,
 }
 
+// SAFETY: A Windows Job Object kernel handle is thread-safe and process-global.
 #[cfg(target_os = "windows")]
 unsafe impl Send for WindowsJobGuard {}
+// SAFETY: Shared references only call `AssignProcessToJobObject`, which is thread-safe in the Windows kernel.
 #[cfg(target_os = "windows")]
 unsafe impl Sync for WindowsJobGuard {}
 
@@ -1157,9 +1195,11 @@ impl WindowsJobGuard {
             SetInformationJobObject,
         };
 
+        // SAFETY: `CreateJobObjectW` returns an owned handle, and `info` matches
+        // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` size for `SetInformationJobObject`.
         unsafe {
-            let job = CreateJobObjectW(None, None)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let job =
+                CreateJobObjectW(None, None).map_err(|e| std::io::Error::other(e.to_string()))?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             SetInformationJobObject(
@@ -1183,6 +1223,8 @@ impl WindowsJobGuard {
             OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
         };
 
+        // SAFETY: `self.handle` is a live Job handle owned by `Self` until `Drop`,
+        // and `proc_handle` is closed before returning.
         unsafe {
             let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -1200,6 +1242,7 @@ impl Drop for WindowsJobGuard {
     fn drop(&mut self) {
         use std::ffi::c_void;
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        // SAFETY: `self.handle` was created by `CreateJobObjectW` and is closed once on drop.
         unsafe {
             let _ = CloseHandle(HANDLE(self.handle as *mut c_void));
         }
@@ -1304,8 +1347,12 @@ mod tests {
         drop(guard);
 
         let (r1, r2) = tokio::join!(t1, t2);
-        let info1 = r1.unwrap().expect("first concurrent JIT call should reuse instance");
-        let info2 = r2.unwrap().expect("second concurrent JIT call should reuse instance");
+        let info1 = r1
+            .unwrap()
+            .expect("first concurrent JIT call should reuse instance");
+        let info2 = r2
+            .unwrap()
+            .expect("second concurrent JIT call should reuse instance");
         assert_eq!(info1.port, 43210);
         assert_eq!(info2.port, 43210);
         assert_eq!(info1.pid, expected_pid);
@@ -1334,16 +1381,41 @@ mod tests {
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(16)));
 
         let out_pump = child.stdout.take().map(|s| {
-            spawn_stream_pump(s, "t".into(), "LLAMA", placement.clone(), dirty.clone(), tail.clone(), tx.clone(), ring.clone())
+            spawn_stream_pump(
+                s,
+                StreamPumpConfig {
+                    source_label: "t".into(),
+                    engine_level_tag: "LLAMA",
+                    placement: placement.clone(),
+                    placement_dirty: dirty.clone(),
+                    tail: tail.clone(),
+                    log_tx: tx.clone(),
+                    log_ring: ring.clone(),
+                },
+            )
         });
         let err_pump = child.stderr.take().map(|s| {
-            spawn_stream_pump(s, "t".into(), "LLAMA", placement, dirty, tail.clone(), tx, ring)
+            spawn_stream_pump(
+                s,
+                StreamPumpConfig {
+                    source_label: "t".into(),
+                    engine_level_tag: "LLAMA",
+                    placement,
+                    placement_dirty: dirty,
+                    tail: tail.clone(),
+                    log_tx: tx,
+                    log_ring: ring,
+                },
+            )
         });
 
         let status = child.wait().await.unwrap();
         assert_eq!(status.code(), Some(127));
         let drained = drain_pumps_and_tail(out_pump, err_pump, &tail).await;
-        assert!(drained.contains("shared lib missing"), "got tail: {drained:?}");
+        assert!(
+            drained.contains("shared lib missing"),
+            "got tail: {drained:?}"
+        );
     }
 
     #[test]

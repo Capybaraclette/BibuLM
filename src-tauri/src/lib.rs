@@ -17,13 +17,12 @@ fn webview2_browser_args() -> String {
     // Keep WebView2 sandboxed multiprocess by default.
     // WARNING: `--single-process` disables Chromium's renderer sandbox and Site Isolation,
     // so it is strictly opt-in via BIBULM_WEBVIEW_UNSAFE_SINGLE_PROCESS=1.
-    let process_flags = if std::env::var_os("BIBULM_WEBVIEW_UNSAFE_SINGLE_PROCESS")
-        .is_some_and(|v| v == "1")
-    {
-        "--single-process"
-    } else {
-        "--renderer-process-limit=1 --process-per-site"
-    };
+    let process_flags =
+        if std::env::var_os("BIBULM_WEBVIEW_UNSAFE_SINGLE_PROCESS").is_some_and(|v| v == "1") {
+            "--single-process"
+        } else {
+            "--renderer-process-limit=1 --process-per-site"
+        };
     format!(
         "{process_flags} --disable-gpu --disable-gpu-compositing --disable-software-rasterizer \
          --enable-low-end-device-mode --num-raster-threads=1 --disable-webgl --disable-webgl2 \
@@ -45,6 +44,8 @@ fn configure_windows_webview(win: &tauri::WebviewWindow) {
     };
     use windows_core::Interface;
 
+    // SAFETY: `with_webview` runs on the UI thread with a live WebView2 controller;
+    // COM settings interfaces are queried and configured synchronously.
     let _ = win.with_webview(|wv| unsafe {
         if let Ok(core) = wv.controller().CoreWebView2()
             && let Ok(settings) = core.Settings()
@@ -71,8 +72,8 @@ fn configure_windows_webview(_win: &tauri::WebviewWindow) {}
 #[cfg(windows)]
 fn set_webview_memory_level(win: &tauri::WebviewWindow, low: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_19,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
     };
     use windows_core::Interface;
 
@@ -81,6 +82,8 @@ fn set_webview_memory_level(win: &tauri::WebviewWindow, low: bool) {
     } else {
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
     };
+    // SAFETY: `with_webview` runs on the UI thread with a live WebView2 controller;
+    // `ICoreWebView2_19` is queried via COM `cast` before calling `SetMemoryUsageTargetLevel`.
     let _ = win.with_webview(move |wv| unsafe {
         if let Ok(core) = wv.controller().CoreWebView2()
             && let Ok(core19) = core.cast::<ICoreWebView2_19>()
@@ -138,6 +141,7 @@ fn ensure_main_window(app: &tauri::AppHandle) {
 
 #[cfg(windows)]
 fn init_windows_app_user_model_id() {
+    // SAFETY: Passes a valid static null-terminated UTF-16 string literal (`w!`).
     unsafe {
         let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
             windows::core::w!("com.bibulm.app"),
@@ -172,10 +176,25 @@ fn select_ico_entry(ico: &[u8], target_w: i32, target_h: i32) -> Option<&[u8]> {
 
     for i in 0..count {
         let base = 6 + i * 16;
-        let w = if ico[base] == 0 { 256 } else { ico[base] as i32 };
-        let h = if ico[base + 1] == 0 { 256 } else { ico[base + 1] as i32 };
-        let size = u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]]) as usize;
-        let offset = u32::from_le_bytes([ico[base + 12], ico[base + 13], ico[base + 14], ico[base + 15]]) as usize;
+        let w = if ico[base] == 0 {
+            256
+        } else {
+            ico[base] as i32
+        };
+        let h = if ico[base + 1] == 0 {
+            256
+        } else {
+            ico[base + 1] as i32
+        };
+        let size =
+            u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+                as usize;
+        let offset = u32::from_le_bytes([
+            ico[base + 12],
+            ico[base + 13],
+            ico[base + 14],
+            ico[base + 15],
+        ]) as usize;
         let Some(end) = offset.checked_add(size) else {
             continue;
         };
@@ -210,6 +229,7 @@ fn load_fallback_embedded_icon(w: i32, h: i32) -> Option<isize> {
     use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR};
 
     let bytes = select_ico_entry(EMBEDDED_ICO, w, h)?;
+    // SAFETY: `bytes` is a validated slice inside `EMBEDDED_ICO` matching a non-empty ICO entry.
     match unsafe { CreateIconFromResourceEx(bytes, true, 0x00030000, w, h, LR_DEFAULTCOLOR) } {
         Ok(hicon) if !hicon.is_invalid() && !hicon.0.is_null() => Some(hicon.0 as isize),
         Ok(_) => None,
@@ -225,12 +245,12 @@ fn apply_windows_taskbar_icon(win: &tauri::WebviewWindow) {
     use std::sync::OnceLock;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
-        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
-    };
     #[cfg(target_pointer_width = "64")]
     use windows::Win32::UI::WindowsAndMessaging::{GCLP_HICON, GCLP_HICONSM, SetClassLongPtrW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON,
+        SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+    };
     use windows::core::PCWSTR;
 
     static FALLBACK_BIG_HICON: OnceLock<Option<isize>> = OnceLock::new();
@@ -241,6 +261,7 @@ fn apply_windows_taskbar_icon(win: &tauri::WebviewWindow) {
         return;
     };
     let hwnd = HWND(raw_hwnd.0);
+    // SAFETY: Passing `PCWSTR::null()` retrieves the current process module handle with no pointer dereference.
     let hinst = match unsafe { GetModuleHandleW(PCWSTR::null()) } {
         Ok(m) => Some(HINSTANCE(m.0)),
         Err(e) => {
@@ -250,13 +271,17 @@ fn apply_windows_taskbar_icon(win: &tauri::WebviewWindow) {
     };
     let res_id = PCWSTR(32512usize as *const u16);
 
+    // SAFETY: `GetSystemMetrics` takes integer metric IDs and has no pointer preconditions.
     let big_w = unsafe { GetSystemMetrics(SM_CXICON) }.max(0);
+    // SAFETY: `GetSystemMetrics` takes integer metric IDs and has no pointer preconditions.
     let big_h = unsafe { GetSystemMetrics(SM_CYICON) }.max(0);
     let (big_w, big_h) = (
         if big_w > 0 { big_w } else { 32 },
         if big_h > 0 { big_h } else { 32 },
     );
+    // SAFETY: `GetSystemMetrics` takes integer metric IDs and has no pointer preconditions.
     let small_w = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(0);
+    // SAFETY: `GetSystemMetrics` takes integer metric IDs and has no pointer preconditions.
     let small_h = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(0);
     let (small_w, small_h) = (
         if small_w > 0 { small_w } else { 16 },
@@ -266,11 +291,26 @@ fn apply_windows_taskbar_icon(win: &tauri::WebviewWindow) {
     // LoadImageW with LR_SHARED and OnceLock-cached fallback handles live for the process lifetime;
     // do not call DestroyIcon on them while assigned to the window/class.
     let targets = [
-        (ICON_BIG, GCLP_HICON, big_w, big_h, &FALLBACK_BIG_HICON, "ICON_BIG"),
-        (ICON_SMALL, GCLP_HICONSM, small_w, small_h, &FALLBACK_SMALL_HICON, "ICON_SMALL"),
+        (
+            ICON_BIG,
+            GCLP_HICON,
+            big_w,
+            big_h,
+            &FALLBACK_BIG_HICON,
+            "ICON_BIG",
+        ),
+        (
+            ICON_SMALL,
+            GCLP_HICONSM,
+            small_w,
+            small_h,
+            &FALLBACK_SMALL_HICON,
+            "ICON_SMALL",
+        ),
     ];
     for (icon_type, class_index, w, h, fallback_cache, label) in targets {
         let primary_hicon = hinst.and_then(|inst| {
+            // SAFETY: `inst` is a valid module handle and `res_id` is an integer resource ID (`MAKEINTRESOURCEW(32512)`).
             match unsafe { LoadImageW(inst, res_id, IMAGE_ICON, w, h, LR_SHARED) } {
                 Ok(hicon) if !hicon.is_invalid() && !hicon.0.is_null() => Some(hicon.0 as isize),
                 Ok(_) => {
@@ -288,6 +328,7 @@ fn apply_windows_taskbar_icon(win: &tauri::WebviewWindow) {
             .or_else(|| *fallback_cache.get_or_init(|| load_fallback_embedded_icon(w, h)));
 
         if let Some(raw_hicon) = resolved_hicon {
+            // SAFETY: `hwnd` is the live window handle and `raw_hicon` is a valid process-lifetime HICON.
             unsafe {
                 #[cfg(target_pointer_width = "64")]
                 {
@@ -313,6 +354,7 @@ fn apply_windows_taskbar_icon(_win: &tauri::WebviewWindow) {}
 fn trim_working_set() {
     use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
     // Passing usize::MAX (-1) trims cold init pages (e.g. NVML) out of the active working set.
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle to the current process with no lifetime issues.
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
@@ -375,7 +417,8 @@ pub fn run() {
             let tel_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(1500));
-                let mut last_memory_epoch = tel_handle.state::<AppState>().supervisor.memory_epoch();
+                let mut last_memory_epoch =
+                    tel_handle.state::<AppState>().supervisor.memory_epoch();
                 let mut unfocused_ticks: u8 = 0;
                 loop {
                     interval.tick().await;
@@ -424,7 +467,11 @@ pub fn run() {
                             .supervisor
                             .sync_live_telemetry(s.wddm_spillover_warning, shared_mib, &pid_mem)
                             .await;
-                        state.link_hw_snapshot.write().await.apply_sample(&s, &budget);
+                        state
+                            .link_hw_snapshot
+                            .write()
+                            .await
+                            .apply_sample(&s, &budget);
                         if tel_handle.get_webview_window("main").is_some() {
                             let _ = tel_handle.emit("telemetry-update", &s);
                             if changed || epoch_changed {
@@ -601,7 +648,9 @@ pub fn run() {
                     if minimize_to_tray {
                         // Allow the WebView window to close & terminate WebView2 processes;
                         // RunEvent::ExitRequested keeps the headless Rust backend alive in tray.
-                        tracing::info!("Main window closed to tray — terminating WebView processes.");
+                        tracing::info!(
+                            "Main window closed to tray — terminating WebView processes."
+                        );
                     } else {
                         state.allow_exit.store(true, Ordering::Release);
                         let sup = state.supervisor.clone();

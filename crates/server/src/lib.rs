@@ -2,6 +2,8 @@
 //! `/v1/completions`, `/v1/embeddings`, `/v1/responses`) with API key auth, CORS,
 //! Just-in-Time model loading, idle TTL auto-unloading, and SSE streaming pass-through.
 
+#![forbid(unsafe_code)]
+
 pub mod anthropic;
 pub mod jit;
 pub(crate) mod model_catalog;

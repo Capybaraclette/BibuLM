@@ -5,7 +5,10 @@ use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command]
 pub fn get_hardware_profile(state: State<'_, AppState>) -> Result<SystemHardwareProfile, String> {
-    let hw = state.hardware.lock().map_err(|_| "Hardware mutex poisoned")?;
+    let hw = state
+        .hardware
+        .lock()
+        .map_err(|_| "Hardware mutex poisoned")?;
     Ok(hw.profile().clone())
 }
 
@@ -13,7 +16,10 @@ pub fn get_hardware_profile(state: State<'_, AppState>) -> Result<SystemHardware
 pub fn refresh_hardware_profile(
     state: State<'_, AppState>,
 ) -> Result<SystemHardwareProfile, String> {
-    let mut hw = state.hardware.lock().map_err(|_| "Hardware mutex poisoned")?;
+    let mut hw = state
+        .hardware
+        .lock()
+        .map_err(|_| "Hardware mutex poisoned")?;
     Ok(hw.refresh_profile())
 }
 
@@ -22,13 +28,19 @@ pub async fn get_telemetry_snapshot(
     state: State<'_, AppState>,
 ) -> Result<TelemetrySnapshot, String> {
     let disabled = state.settings.read().await.disabled_gpu_ids.clone();
-    let mut hw = state.hardware.lock().map_err(|_| "Hardware mutex poisoned")?;
+    let mut hw = state
+        .hardware
+        .lock()
+        .map_err(|_| "Hardware mutex poisoned")?;
     Ok(hw.sample(&disabled))
 }
 
 #[tauri::command]
 pub fn format_hardware_summary(state: State<'_, AppState>) -> Result<String, String> {
-    let hw = state.hardware.lock().map_err(|_| "Hardware mutex poisoned")?;
+    let hw = state
+        .hardware
+        .lock()
+        .map_err(|_| "Hardware mutex poisoned")?;
     Ok(hw.profile().format_summary())
 }
 
@@ -39,7 +51,10 @@ pub async fn reset_vram_usage_average(
 ) -> Result<LiveMemoryBudget, String> {
     let disabled = state.settings.read().await.disabled_gpu_ids.clone();
     let (snap, budget) = {
-        let mut hw = state.hardware.lock().map_err(|_| "Hardware mutex poisoned")?;
+        let mut hw = state
+            .hardware
+            .lock()
+            .map_err(|_| "Hardware mutex poisoned")?;
         let snap = hw.reset_memory_average(&disabled);
         let budget = hw.memory_budget(&disabled);
         (snap, budget)
@@ -54,7 +69,10 @@ pub(crate) async fn compute_live_memory_context(
     replacing_model_id: Option<&str>,
 ) -> Result<LiveMemoryContext, String> {
     let budget = {
-        let mut hw = state.hardware.lock().map_err(|_| "Hardware mutex poisoned")?;
+        let mut hw = state
+            .hardware
+            .lock()
+            .map_err(|_| "Hardware mutex poisoned")?;
         hw.memory_budget(disabled_gpu_ids)
     };
 
@@ -83,11 +101,11 @@ pub(crate) async fn compute_live_memory_context(
     };
 
     let effective_vram_used = (budget.vram_used_avg_mib - reclaim_vram).max(0.0);
-    let effective_vram_avail = (budget.vram_total_mib - effective_vram_used)
-        .clamp(0.0, budget.vram_total_mib);
+    let effective_vram_avail =
+        (budget.vram_total_mib - effective_vram_used).clamp(0.0, budget.vram_total_mib);
     let effective_ram_used = (budget.ram_used_avg_mib - reclaim_ram).max(0.0);
-    let effective_ram_avail = (budget.ram_total_mib - effective_ram_used)
-        .clamp(0.0, budget.ram_total_mib);
+    let effective_ram_avail =
+        (budget.ram_total_mib - effective_ram_used).clamp(0.0, budget.ram_total_mib);
 
     Ok(LiveMemoryContext {
         hardware_vram_total_mib: budget.vram_total_mib,

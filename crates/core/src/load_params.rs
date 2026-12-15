@@ -173,10 +173,10 @@ impl KvQuantType {
             Self::F32 => 4.0,
             Self::F16 | Self::Bf16 => 2.0,
             Self::F8E4m3 => 1.0,
-            Self::Q8_0 => 1.0625, // 34 bytes / 32 elems
-            Self::Q5_1 => 0.75,   // 24 bytes / 32 elems
-            Self::Q5_0 => 0.6875, // 22 bytes / 32 elems
-            Self::Q4_1 => 0.625,  // 20 bytes / 32 elems
+            Self::Q8_0 => 1.0625,               // 34 bytes / 32 elems
+            Self::Q5_1 => 0.75,                 // 24 bytes / 32 elems
+            Self::Q5_0 => 0.6875,               // 22 bytes / 32 elems
+            Self::Q4_1 => 0.625,                // 20 bytes / 32 elems
             Self::Q4_0 | Self::Iq4Nl => 0.5625, // 18 bytes / 32 elems
         }
     }
@@ -565,7 +565,11 @@ pub fn apply_sampling_to_openai_body(
         set_val(obj, "stop", json!(s.stop_strings));
     }
     if s.structured_output_enabled {
-        if let Some(schema_str) = s.json_schema.as_deref().map(str::trim).filter(|x| !x.is_empty())
+        if let Some(schema_str) = s
+            .json_schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
             && let Ok(schema_val) = serde_json::from_str::<serde_json::Value>(schema_str)
         {
             set_val(
@@ -580,7 +584,11 @@ pub fn apply_sampling_to_openai_body(
                     }
                 }),
             );
-        } else if let Some(grammar) = s.grammar.as_deref().map(str::trim).filter(|x| !x.is_empty())
+        } else if let Some(grammar) = s
+            .grammar
+            .as_deref()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
         {
             set_val(obj, "grammar", json!(grammar));
         }
@@ -818,7 +826,10 @@ mod tests {
         });
         let obj = val.as_object_mut().unwrap();
         sanitize_openai_body_for_basalt(obj);
-        assert_eq!(obj.get("repetition_penalty").and_then(|v| v.as_f64()), Some(1.05));
+        assert_eq!(
+            obj.get("repetition_penalty").and_then(|v| v.as_f64()),
+            Some(1.05)
+        );
         assert_eq!(obj.get("penalty_last_n").and_then(|v| v.as_i64()), Some(64));
         assert!(!obj.contains_key("repeat_penalty"));
         assert!(!obj.contains_key("typical_p"));

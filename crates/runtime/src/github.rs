@@ -144,9 +144,12 @@ pub async fn fetch_llama_cpp_releases(
     github_token: Option<&str>,
     hw: &HardwareMatchContext,
 ) -> Result<Vec<LlamaRelease>, GitHubError> {
-    fetch_releases_from(GITHUB_RELEASES_URL, "llama.cpp", github_token, |tag, assets| {
-        categorize_platform_assets(tag, assets, hw, TargetPlatform::current())
-    })
+    fetch_releases_from(
+        GITHUB_RELEASES_URL,
+        "llama.cpp",
+        github_token,
+        |tag, assets| categorize_platform_assets(tag, assets, hw, TargetPlatform::current()),
+    )
     .await
 }
 
@@ -155,9 +158,12 @@ pub async fn fetch_basalt_releases(
     github_token: Option<&str>,
     hw: &HardwareMatchContext,
 ) -> Result<Vec<LlamaRelease>, GitHubError> {
-    fetch_releases_from(BASALT_GITHUB_RELEASES_URL, "basalt", github_token, |tag, assets| {
-        categorize_basalt_assets(tag, assets, hw, TargetPlatform::current())
-    })
+    fetch_releases_from(
+        BASALT_GITHUB_RELEASES_URL,
+        "basalt",
+        github_token,
+        |tag, assets| categorize_basalt_assets(tag, assets, hw, TargetPlatform::current()),
+    )
     .await
 }
 
@@ -213,7 +219,10 @@ where
             continue;
         }
         releases.push(LlamaRelease {
-            name: gh.name.filter(|s| !s.is_empty()).unwrap_or_else(|| gh.tag_name.clone()),
+            name: gh
+                .name
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| gh.tag_name.clone()),
             tag_name: gh.tag_name,
             engine: engine.to_string(),
             published_at: gh.published_at.unwrap_or_default(),
@@ -397,7 +406,11 @@ pub fn categorize_platform_assets(
                 cuda_version: None,
                 assets: vec![asset.clone()],
                 total_size_bytes: asset.size_bytes,
-                compatible: hw.has_any_gpu || matches!(platform, TargetPlatform::LinuxX64 | TargetPlatform::LinuxArm64),
+                compatible: hw.has_any_gpu
+                    || matches!(
+                        platform,
+                        TargetPlatform::LinuxX64 | TargetPlatform::LinuxArm64
+                    ),
                 recommended: false,
             });
             continue;
@@ -586,22 +599,32 @@ fn mark_recommended_variant(variants: &mut [RuntimeBackendVariant], hw: &Hardwar
         }
     }
     if hw.has_amd_gpu
-        && let Some(v) = variants.iter_mut().find(|v| v.compatible && v.backend == "rocm")
+        && let Some(v) = variants
+            .iter_mut()
+            .find(|v| v.compatible && v.backend == "rocm")
     {
         v.recommended = true;
         return;
     }
-    if let Some(v) = variants.iter_mut().find(|v| v.compatible && v.backend == "metal") {
+    if let Some(v) = variants
+        .iter_mut()
+        .find(|v| v.compatible && v.backend == "metal")
+    {
         v.recommended = true;
         return;
     }
     if hw.has_any_gpu
-        && let Some(v) = variants.iter_mut().find(|v| v.compatible && v.backend == "vulkan")
+        && let Some(v) = variants
+            .iter_mut()
+            .find(|v| v.compatible && v.backend == "vulkan")
     {
         v.recommended = true;
         return;
     }
-    if let Some(v) = variants.iter_mut().find(|v| v.compatible && v.backend.starts_with("cpu")) {
+    if let Some(v) = variants
+        .iter_mut()
+        .find(|v| v.compatible && v.backend.starts_with("cpu"))
+    {
         v.recommended = true;
     }
 }
@@ -775,7 +798,11 @@ mod tests {
 
         let lin_x64 = categorize_platform_assets("b5200", &assets, &hw, TargetPlatform::LinuxX64);
         assert_eq!(lin_x64.len(), 2);
-        assert!(lin_x64.iter().any(|v| v.backend == "vulkan" && v.recommended));
+        assert!(
+            lin_x64
+                .iter()
+                .any(|v| v.backend == "vulkan" && v.recommended)
+        );
         assert!(lin_x64.iter().any(|v| v.backend == "cpu"));
 
         let lin_arm = categorize_platform_assets("b5200", &assets, &hw, TargetPlatform::LinuxArm64);
@@ -798,13 +825,15 @@ mod tests {
             size_bytes: 26_000_000,
         });
 
-        let mac_arm = categorize_platform_assets("b5200", &mac_assets, &hw, TargetPlatform::MacosArm64);
+        let mac_arm =
+            categorize_platform_assets("b5200", &mac_assets, &hw, TargetPlatform::MacosArm64);
         assert_eq!(mac_arm.len(), 1);
         assert_eq!(mac_arm[0].backend, "metal");
         assert!(mac_arm[0].recommended);
         assert!(mac_arm[0].assets[0].name.ends_with(".tar.gz"));
 
-        let mac_x64 = categorize_platform_assets("b5200", &mac_assets, &hw, TargetPlatform::MacosX64);
+        let mac_x64 =
+            categorize_platform_assets("b5200", &mac_assets, &hw, TargetPlatform::MacosX64);
         assert_eq!(mac_x64.len(), 1);
         assert_eq!(mac_x64[0].backend, "cpu");
         assert!(mac_x64[0].recommended);
@@ -844,7 +873,8 @@ mod tests {
             has_any_gpu: true,
             ..Default::default()
         };
-        let win_x64 = categorize_basalt_assets("v0.7.3", &assets, &hw_sm120, TargetPlatform::WinX64);
+        let win_x64 =
+            categorize_basalt_assets("v0.7.3", &assets, &hw_sm120, TargetPlatform::WinX64);
         assert_eq!(win_x64.len(), 1);
         assert_eq!(win_x64[0].engine, "basalt");
         assert_eq!(win_x64[0].backend, "basalt-cuda13-sm120");
@@ -860,7 +890,8 @@ mod tests {
             has_any_gpu: true,
             ..Default::default()
         };
-        let lin_arm = categorize_basalt_assets("v0.7.3", &assets, &hw_sm121, TargetPlatform::LinuxArm64);
+        let lin_arm =
+            categorize_basalt_assets("v0.7.3", &assets, &hw_sm121, TargetPlatform::LinuxArm64);
         assert_eq!(lin_arm.len(), 1);
         assert_eq!(lin_arm[0].backend, "basalt-cuda13-sm121");
         assert!(lin_arm[0].compatible);
@@ -880,7 +911,8 @@ mod tests {
         assert!(!ada_win[0].compatible);
         assert!(!ada_win[0].recommended);
 
-        let mac = categorize_basalt_assets("v0.7.3", &assets, &hw_sm120, TargetPlatform::MacosArm64);
+        let mac =
+            categorize_basalt_assets("v0.7.3", &assets, &hw_sm120, TargetPlatform::MacosArm64);
         assert!(mac.is_empty());
     }
 }

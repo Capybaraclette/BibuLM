@@ -19,7 +19,9 @@ pub struct DiscoveredCliFlag {
 
 /// Runs `--help` on the specified runtime binary (or `docker run --rm --entrypoint vllm <image> serve --help=all`
 /// for vLLM) and parses supported CLI flags.
-pub async fn discover_runtime_cli_flags(server_exe: &Path) -> Result<Vec<DiscoveredCliFlag>, String> {
+pub async fn discover_runtime_cli_flags(
+    server_exe: &Path,
+) -> Result<Vec<DiscoveredCliFlag>, String> {
     if let Some(image) = crate::vllm_docker::vllm_image_from_server_exe(server_exe) {
         if !crate::vllm_docker::is_valid_docker_image_ref(&image) {
             return Err(format!("Invalid vLLM Docker image reference: '{image}'"));
@@ -85,7 +87,10 @@ pub async fn discover_runtime_cli_flags(server_exe: &Path) -> Result<Vec<Discove
     }
 
     if !server_exe.is_file() {
-        return Err(format!("Runtime binary not found: {}", server_exe.display()));
+        return Err(format!(
+            "Runtime binary not found: {}",
+            server_exe.display()
+        ));
     }
     let mut cmd = Command::new(server_exe);
     if crate::github::is_basalt_executable(server_exe) {
@@ -327,7 +332,10 @@ options:
         assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[0].flag, "--tensor-parallel-size");
         assert_eq!(parsed[0].aliases, vec!["-tp"]);
-        assert_eq!(parsed[0].value_hint.as_deref(), Some("TENSOR_PARALLEL_SIZE"));
+        assert_eq!(
+            parsed[0].value_hint.as_deref(),
+            Some("TENSOR_PARALLEL_SIZE")
+        );
         assert!(parsed[0].description.contains("tensor parallel"));
         assert_eq!(parsed[1].flag, "--kv-cache-dtype");
         assert_eq!(

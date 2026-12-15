@@ -167,7 +167,10 @@ impl DownloadJobState {
 
     /// Final state: completed into the install directory, or failed with the error.
     pub fn finished(&self, outcome: Result<String, String>) -> Self {
-        let mut job = Self { current_file: None, ..self.clone() };
+        let mut job = Self {
+            current_file: None,
+            ..self.clone()
+        };
         match outcome {
             Ok(install_dir) => {
                 job.dest_dir = install_dir;
@@ -484,9 +487,7 @@ async fn probe_download_target(
     url: &str,
     hf_token: Option<&str>,
 ) -> Result<ResolvedTarget, DownloadError> {
-    let mut req = client
-        .get(url)
-        .header(reqwest::header::RANGE, "bytes=0-0");
+    let mut req = client.get(url).header(reqwest::header::RANGE, "bytes=0-0");
     if let Some(tok) = hf_token.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.bearer_auth(tok);
     }
@@ -894,9 +895,16 @@ async fn download_file_parallel(
 
                     match res {
                         Ok(()) => {
-                            let mut bm = bitmap.lock().await;
-                            bm[chunk_idx] = 1;
-                            let _ = save_chunk_bitmap(&chunks_path, total_size, chunk_size, &bm);
+                            let bm_snap = {
+                                let mut bm = bitmap.lock().await;
+                                bm[chunk_idx] = 1;
+                                bm.clone()
+                            };
+                            let cp = chunks_path.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                save_chunk_bitmap(&cp, total_size, chunk_size, &bm_snap)
+                            })
+                            .await;
                             break;
                         }
                         Err(e) => {
@@ -941,22 +949,36 @@ async fn download_file_parallel(
     }
     stop_progress.store(true, Ordering::SeqCst);
     let _ = prog_handle.await;
-    let _ = file.sync_all();
+    let file_sync = file.clone();
+    let _ = tokio::task::spawn_blocking(move || file_sync.sync_all()).await;
 
     if cancel_flag.load(Ordering::SeqCst) {
         drop(file);
-        let _ = fs::remove_file(part_path);
-        let _ = fs::remove_file(&chunks_path);
+        let part_to_rm = part_path.to_path_buf();
+        let chunks_to_rm = chunks_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = fs::remove_file(&part_to_rm);
+            let _ = fs::remove_file(&chunks_to_rm);
+        })
+        .await;
         return Err(DownloadError::Cancelled);
     }
     if pause_flag.load(Ordering::SeqCst) {
-        let bm = bitmap.lock().await;
-        let _ = save_chunk_bitmap(&chunks_path, total_size, chunk_size, &bm);
+        let bm_snap = bitmap.lock().await.clone();
+        let cp = chunks_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            save_chunk_bitmap(&cp, total_size, chunk_size, &bm_snap)
+        })
+        .await;
         return Err(DownloadError::Paused);
     }
     if let Some(err) = first_error.lock().await.take() {
-        let bm = bitmap.lock().await;
-        let _ = save_chunk_bitmap(&chunks_path, total_size, chunk_size, &bm);
+        let bm_snap = bitmap.lock().await.clone();
+        let cp = chunks_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            save_chunk_bitmap(&cp, total_size, chunk_size, &bm_snap)
+        })
+        .await;
         return Err(err);
     }
 
@@ -1411,7 +1433,9 @@ mod tests {
         use tokio::net::TcpListener;
 
         let chunk_size = 64 * 1024u64;
-        let payload: Vec<u8> = (0..(256 * 1024usize)).map(|i| ((i * 7) % 256) as u8).collect();
+        let payload: Vec<u8> = (0..(256 * 1024usize))
+            .map(|i| ((i * 7) % 256) as u8)
+            .collect();
         let fetched_ranges = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
         let fetched_srv = fetched_ranges.clone();
 
@@ -1456,7 +1480,13 @@ mod tests {
             write_all_at(&f, &payload[0..65536], 0).unwrap();
             write_all_at(&f, &payload[131072..196608], 131072).unwrap();
         }
-        save_chunk_bitmap(&chunks_path, payload.len() as u64, chunk_size, &[1, 0, 1, 0]).unwrap();
+        save_chunk_bitmap(
+            &chunks_path,
+            payload.len() as u64,
+            chunk_size,
+            &[1, 0, 1, 0],
+        )
+        .unwrap();
 
         let url = format!("http://127.0.0.1:{port}/model.gguf");
         let client = reqwest::Client::builder().no_gzip().build().unwrap();

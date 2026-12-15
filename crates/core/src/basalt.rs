@@ -143,7 +143,9 @@ pub fn parse_basalt_file(path: &Path) -> Result<BasaltMetadata, BasaltError> {
         });
     }
 
-    let has_vision = section_names.iter().any(|s| s == "vision/mmproj" || s.starts_with("vision/"));
+    let has_vision = section_names
+        .iter()
+        .any(|s| s == "vision/mmproj" || s.starts_with("vision/"));
     let has_mtp = section_names.contains("mtp/dense") || section_names.contains("dspark/gguf");
     let has_experts_section = section_names.contains("experts");
     let has_engram = section_names.contains("engram");
@@ -290,20 +292,31 @@ fn apply_meta_json(meta: &mut BasaltMetadata, json: &serde_json::Value) {
         meta.layer_count = kv_u32(gguf_kv, &format!("{arch_key}.block_count"));
         meta.embedding_length = kv_u32(gguf_kv, &format!("{arch_key}.embedding_length"));
         meta.head_count = kv_u32(gguf_kv, &format!("{arch_key}.attention.head_count"));
-        meta.head_count_kv_per_layer = kv_u32_vec(gguf_kv, &format!("{arch_key}.attention.head_count_kv"));
+        meta.head_count_kv_per_layer =
+            kv_u32_vec(gguf_kv, &format!("{arch_key}.attention.head_count_kv"));
         meta.head_count_kv = kv_u32(gguf_kv, &format!("{arch_key}.attention.head_count_kv"))
-            .or_else(|| meta.head_count_kv_per_layer.iter().copied().find(|&c| c > 0));
+            .or_else(|| {
+                meta.head_count_kv_per_layer
+                    .iter()
+                    .copied()
+                    .find(|&c| c > 0)
+            });
         meta.sliding_window = kv_u32(gguf_kv, &format!("{arch_key}.attention.sliding_window"));
-        meta.sliding_window_pattern_interval =
-            kv_u32(gguf_kv, &format!("{arch_key}.attention.sliding_window_pattern"));
-        meta.sliding_window_pattern_layers =
-            kv_bool_vec(gguf_kv, &format!("{arch_key}.attention.sliding_window_pattern"));
+        meta.sliding_window_pattern_interval = kv_u32(
+            gguf_kv,
+            &format!("{arch_key}.attention.sliding_window_pattern"),
+        );
+        meta.sliding_window_pattern_layers = kv_bool_vec(
+            gguf_kv,
+            &format!("{arch_key}.attention.sliding_window_pattern"),
+        );
         meta.shared_kv_layers = kv_u32(gguf_kv, &format!("{arch_key}.attention.shared_kv_layers"));
         meta.kv_lora_rank = kv_u32(gguf_kv, &format!("{arch_key}.attention.kv_lora_rank"));
         meta.key_length_mla = kv_u32(gguf_kv, &format!("{arch_key}.attention.key_length_mla"));
         meta.value_length_mla = kv_u32(gguf_kv, &format!("{arch_key}.attention.value_length_mla"));
         meta.rope_dimension_count = kv_u32(gguf_kv, &format!("{arch_key}.rope.dimension_count"));
-        meta.full_attention_interval = kv_u32(gguf_kv, &format!("{arch_key}.full_attention_interval"));
+        meta.full_attention_interval =
+            kv_u32(gguf_kv, &format!("{arch_key}.full_attention_interval"));
         meta.ssm_state_size = kv_u32(gguf_kv, &format!("{arch_key}.ssm.state_size"));
         meta.ssm_conv_kernel = kv_u32(gguf_kv, &format!("{arch_key}.ssm.conv_kernel"));
         meta.ssm_inner_size = kv_u32(gguf_kv, &format!("{arch_key}.ssm.inner_size"));
@@ -472,9 +485,10 @@ impl BasaltMetadata {
             size_label: None,
             file_type: None,
             quantization: self.quantization.clone(),
-            parameter_count: self
-                .parameter_count
-                .or_else(|| (self.tensor_summary.total_parameters > 0).then_some(self.tensor_summary.total_parameters)),
+            parameter_count: self.parameter_count.or_else(|| {
+                (self.tensor_summary.total_parameters > 0)
+                    .then_some(self.tensor_summary.total_parameters)
+            }),
             block_count: self.layer_count,
             effective_block_count: self.layer_count,
             context_length: self.context_length,
@@ -648,7 +662,8 @@ mod tests {
             write_entry(&mut buf, 2 + i, sec, 0, 0);
         }
 
-        buf[meta_offset as usize..meta_offset as usize + meta_bytes.len()].copy_from_slice(meta_bytes);
+        buf[meta_offset as usize..meta_offset as usize + meta_bytes.len()]
+            .copy_from_slice(meta_bytes);
         buf[tpl_offset as usize..tpl_offset as usize + tpl_bytes.len()].copy_from_slice(tpl_bytes);
         buf
     }
@@ -739,7 +754,10 @@ mod tests {
         assert_eq!(parsed.key_length_swa, Some(256));
         assert_eq!(parsed.tensor_summary.token_embd_bytes, 2013265920);
         assert_eq!(parsed.tensor_summary.non_layer_hot_bytes, 1006632960);
-        assert_eq!(parsed.tensor_summary.per_layer_hot_bytes.get(&0), Some(&250000000));
+        assert_eq!(
+            parsed.tensor_summary.per_layer_hot_bytes.get(&0),
+            Some(&250000000)
+        );
         assert_eq!(parsed.tensor_summary.non_layer_mtp_bytes, 128000000);
         assert!(parsed.has_mtp);
 
@@ -755,9 +773,15 @@ mod tests {
     #[test]
     fn basalt_kv_matrix_matches_model_architectures() {
         assert_eq!(basalt_default_kv_format(Some("gemma4")), "fp16");
-        assert_eq!(basalt_supported_kv_formats(Some("gemma4")), &["fp16", "fp8"]);
+        assert_eq!(
+            basalt_supported_kv_formats(Some("gemma4")),
+            &["fp16", "fp8"]
+        );
         assert_eq!(basalt_default_kv_format(Some("deepseek41")), "fp8");
-        assert_eq!(basalt_supported_kv_formats(Some("deepseek41")), &["fp8", "fp16"]);
+        assert_eq!(
+            basalt_supported_kv_formats(Some("deepseek41")),
+            &["fp8", "fp16"]
+        );
         assert_eq!(basalt_default_kv_format(Some("ernie55")), "fp8");
         assert_eq!(
             basalt_supported_kv_formats(Some("qwen4exp")),

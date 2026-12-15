@@ -1,9 +1,9 @@
 use crate::types::{
-    LinkConnectionState, LinkStatus, RemoteActionResponse,
-    RemoteDeleteModelRequest, RemoteDownloadActionRequest, RemoteInstallRuntimeRequest,
-    RemoteInstallRuntimeResponse, RemoteLoadRequest, RemoteLoadResponse, RemoteModelDownloadRequest,
-    RemoteModelInspectRequest, RemoteModelInspectResponse, RemotePeer, RemoteRuntimesResponse,
-    RemoteSetActiveRuntimeRequest, RemoteUninstallRuntimeRequest,
+    LinkConnectionState, LinkStatus, RemoteActionResponse, RemoteDeleteModelRequest,
+    RemoteDownloadActionRequest, RemoteInstallRuntimeRequest, RemoteInstallRuntimeResponse,
+    RemoteLoadRequest, RemoteLoadResponse, RemoteModelDownloadRequest, RemoteModelInspectRequest,
+    RemoteModelInspectResponse, RemotePeer, RemoteRuntimesResponse, RemoteSetActiveRuntimeRequest,
+    RemoteUninstallRuntimeRequest,
 };
 use bibulm_core::{DirectServerEntry, LinkConfig, LoadConfig, default_data_dir};
 use serde::de::DeserializeOwned;
@@ -42,7 +42,11 @@ pub fn normalize_direct_url(raw: &str) -> Result<String, String> {
         .map_err(|e| format!("Invalid server URL '{trimmed}': {e}"))?;
     match parsed.scheme() {
         "http" | "https" => {}
-        other => return Err(format!("Unsupported URL scheme '{other}' (expected http or https).")),
+        other => {
+            return Err(format!(
+                "Unsupported URL scheme '{other}' (expected http or https)."
+            ));
+        }
     }
     if parsed.host_str().is_none_or(|h| h.is_empty()) {
         return Err("Server URL must include a hostname or IP address.".to_string());
@@ -55,7 +59,9 @@ pub fn normalize_direct_url(raw: &str) -> Result<String, String> {
     }
     let path = parsed.path().trim_end_matches('/');
     if !path.is_empty() {
-        return Err("Server URL should point to the server root (host:port), without a path.".to_string());
+        return Err(
+            "Server URL should point to the server root (host:port), without a path.".to_string(),
+        );
     }
     let mut out = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap());
     if let Some(port) = parsed.port() {
@@ -238,7 +244,8 @@ impl LinkManager {
             "bibulm-linkd sidecar binary not found. Build it with `scripts/build-linkd.ps1` (or reinstall BibuLM).".to_string()
         })?;
 
-        std::fs::create_dir_all(&self.state_dir)
+        tokio::fs::create_dir_all(&self.state_dir)
+            .await
             .map_err(|e| format!("Failed to create Link state directory: {e}"))?;
 
         let hostname = effective_device_name(cfg);
@@ -282,9 +289,12 @@ impl LinkManager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to launch bibulm-linkd ({}): {e}", bin_path.display()))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to launch bibulm-linkd ({}): {e}",
+                bin_path.display()
+            )
+        })?;
 
         #[cfg(target_os = "windows")]
         let job_guard = {
@@ -373,9 +383,13 @@ impl LinkManager {
         let poller = tokio::spawn(async move {
             let mut consecutive_errors = 0u32;
             loop {
-                let status_res =
-                    fetch_bridge_status(&poll_client, bridge_port, &poll_secret, &poll_sidecar_path)
-                        .await;
+                let status_res = fetch_bridge_status(
+                    &poll_client,
+                    bridge_port,
+                    &poll_secret,
+                    &poll_sidecar_path,
+                )
+                .await;
                 let mut is_connected = false;
                 match status_res {
                     Ok(next_status) => {
@@ -400,7 +414,8 @@ impl LinkManager {
                             warn!("bibulm-linkd bridge unreachable: {e}");
                             let mut cur = poll_status.write().await;
                             cur.state = LinkConnectionState::Error;
-                            cur.error = Some("bibulm-linkd process stopped unexpectedly.".to_string());
+                            cur.error =
+                                Some("bibulm-linkd process stopped unexpectedly.".to_string());
                             let _ = poll_status_tx.send(cur.clone());
                             break;
                         }
@@ -530,8 +545,11 @@ impl LinkManager {
             }
         }
         let st = self.disconnect(cfg).await;
-        if self.state_dir.exists() {
-            let _ = std::fs::remove_dir_all(&self.state_dir);
+        if tokio::fs::try_exists(&self.state_dir)
+            .await
+            .unwrap_or(false)
+        {
+            let _ = tokio::fs::remove_dir_all(&self.state_dir).await;
         }
         Ok(st)
     }
@@ -697,9 +715,7 @@ impl LinkManager {
             .await
             .ok_or_else(|| "BibuLM Link is not connected.".to_string())?;
         let clean_path = remote_path.trim_start_matches('/');
-        let url = format!(
-            "http://127.0.0.1:{bridge_port}/bridge/proxy/{peer_ip}/{clean_path}"
-        );
+        let url = format!("http://127.0.0.1:{bridge_port}/bridge/proxy/{peer_ip}/{clean_path}");
         Ok((url, self.secret.clone()))
     }
 
@@ -839,10 +855,17 @@ impl LinkManager {
         model_id: &str,
     ) -> Result<RemoteModelInspectResponse, String> {
         let peer = self
-            .require_peer(peer_id_or_slug, PeerPermission::Load, "remote model configuration")
+            .require_peer(
+                peer_id_or_slug,
+                PeerPermission::Load,
+                "remote model configuration",
+            )
             .await?;
-        let req = RemoteModelInspectRequest { model_id: model_id.to_string() };
-        self.remote_post(&peer, "/link/v1/models/inspect", &req, "inspect").await
+        let req = RemoteModelInspectRequest {
+            model_id: model_id.to_string(),
+        };
+        self.remote_post(&peer, "/link/v1/models/inspect", &req, "inspect")
+            .await
     }
 
     /// Asks a remote peer to load one of its local models (using explicit config, saved preset, or auto-fit).
@@ -854,10 +877,20 @@ impl LinkManager {
         remember_preset: bool,
     ) -> Result<RemoteLoadResponse, String> {
         let peer = self
-            .require_peer(peer_id_or_slug, PeerPermission::Load, "remote model loading")
+            .require_peer(
+                peer_id_or_slug,
+                PeerPermission::Load,
+                "remote model loading",
+            )
             .await?;
-        let req = RemoteLoadRequest { model_id: model_id.to_string(), config, remember_preset };
-        let parsed = self.remote_post(&peer, "/link/v1/models/load", &req, "load").await?;
+        let req = RemoteLoadRequest {
+            model_id: model_id.to_string(),
+            config,
+            remember_preset,
+        };
+        let parsed = self
+            .remote_post(&peer, "/link/v1/models/load", &req, "load")
+            .await?;
         let _ = self.refresh_peers().await;
         Ok(parsed)
     }
@@ -869,14 +902,20 @@ impl LinkManager {
         model_id: &str,
     ) -> Result<RemoteLoadResponse, String> {
         let peer = self
-            .require_peer(peer_id_or_slug, PeerPermission::Load, "remote model unloading")
+            .require_peer(
+                peer_id_or_slug,
+                PeerPermission::Load,
+                "remote model unloading",
+            )
             .await?;
         let req = RemoteLoadRequest {
             model_id: model_id.to_string(),
             config: None,
             remember_preset: false,
         };
-        let parsed = self.remote_post(&peer, "/link/v1/models/unload", &req, "unload").await?;
+        let parsed = self
+            .remote_post(&peer, "/link/v1/models/unload", &req, "unload")
+            .await?;
         let _ = self.refresh_peers().await;
         Ok(parsed)
     }
@@ -886,7 +925,8 @@ impl LinkManager {
         peer_id_or_slug: &str,
     ) -> Result<RemoteRuntimesResponse, String> {
         let peer = self.require_manageable_peer(peer_id_or_slug).await?;
-        self.remote_get(&peer, "/link/v1/runtimes", "runtimes").await
+        self.remote_get(&peer, "/link/v1/runtimes", "runtimes")
+            .await
     }
 
     pub async fn remote_fetch_runtime_releases(
@@ -962,8 +1002,12 @@ impl LinkManager {
         release_notes: Option<String>,
     ) -> Result<RemoteInstallRuntimeResponse, String> {
         let peer = self.require_manageable_peer(peer_id_or_slug).await?;
-        let req = RemoteInstallRuntimeRequest { variant, release_notes };
-        self.remote_post(&peer, "/link/v1/runtimes/install", &req, "runtime install").await
+        let req = RemoteInstallRuntimeRequest {
+            variant,
+            release_notes,
+        };
+        self.remote_post(&peer, "/link/v1/runtimes/install", &req, "runtime install")
+            .await
     }
 
     pub async fn remote_set_active_runtime(
@@ -972,9 +1016,16 @@ impl LinkManager {
         runtime_id: &str,
     ) -> Result<RemoteActionResponse, String> {
         let peer = self.require_manageable_peer(peer_id_or_slug).await?;
-        let req = RemoteSetActiveRuntimeRequest { runtime_id: runtime_id.to_string() };
+        let req = RemoteSetActiveRuntimeRequest {
+            runtime_id: runtime_id.to_string(),
+        };
         let parsed = self
-            .remote_post(&peer, "/link/v1/runtimes/active", &req, "set active runtime")
+            .remote_post(
+                &peer,
+                "/link/v1/runtimes/active",
+                &req,
+                "set active runtime",
+            )
             .await?;
         let _ = self.refresh_peers().await;
         Ok(parsed)
@@ -986,9 +1037,16 @@ impl LinkManager {
         runtime_id: &str,
     ) -> Result<RemoteActionResponse, String> {
         let peer = self.require_manageable_peer(peer_id_or_slug).await?;
-        let req = RemoteUninstallRuntimeRequest { runtime_id: runtime_id.to_string() };
+        let req = RemoteUninstallRuntimeRequest {
+            runtime_id: runtime_id.to_string(),
+        };
         let parsed = self
-            .remote_post(&peer, "/link/v1/runtimes/uninstall", &req, "uninstall runtime")
+            .remote_post(
+                &peer,
+                "/link/v1/runtimes/uninstall",
+                &req,
+                "uninstall runtime",
+            )
             .await?;
         let _ = self.refresh_peers().await;
         Ok(parsed)
@@ -1002,8 +1060,13 @@ impl LinkManager {
         files: Vec<bibulm_models::HfDownloadFile>,
     ) -> Result<bibulm_models::DownloadJobState, String> {
         let peer = self.require_manageable_peer(peer_id_or_slug).await?;
-        let req = RemoteModelDownloadRequest { title, repo_id, files };
-        self.remote_post(&peer, "/link/v1/models/download", &req, "model download").await
+        let req = RemoteModelDownloadRequest {
+            title,
+            repo_id,
+            files,
+        };
+        self.remote_post(&peer, "/link/v1/models/download", &req, "model download")
+            .await
     }
 
     pub async fn remote_list_downloads(
@@ -1011,7 +1074,8 @@ impl LinkManager {
         peer_id_or_slug: &str,
     ) -> Result<Vec<bibulm_models::DownloadJobState>, String> {
         let peer = self.require_manageable_peer(peer_id_or_slug).await?;
-        self.remote_get(&peer, "/link/v1/downloads", "list downloads").await
+        self.remote_get(&peer, "/link/v1/downloads", "list downloads")
+            .await
     }
 
     pub async fn remote_pause_download(
@@ -1019,7 +1083,8 @@ impl LinkManager {
         peer_id_or_slug: &str,
         id: &str,
     ) -> Result<bool, String> {
-        self.remote_download_action(peer_id_or_slug, id, "pause").await
+        self.remote_download_action(peer_id_or_slug, id, "pause")
+            .await
     }
 
     pub async fn remote_resume_download(
@@ -1027,7 +1092,8 @@ impl LinkManager {
         peer_id_or_slug: &str,
         id: &str,
     ) -> Result<bool, String> {
-        self.remote_download_action(peer_id_or_slug, id, "resume").await
+        self.remote_download_action(peer_id_or_slug, id, "resume")
+            .await
     }
 
     pub async fn remote_cancel_download(
@@ -1035,7 +1101,8 @@ impl LinkManager {
         peer_id_or_slug: &str,
         id: &str,
     ) -> Result<bool, String> {
-        self.remote_download_action(peer_id_or_slug, id, "cancel").await
+        self.remote_download_action(peer_id_or_slug, id, "cancel")
+            .await
     }
 
     async fn remote_download_action(
@@ -1059,7 +1126,12 @@ impl LinkManager {
     ) -> Result<(), String> {
         let peer = self.require_manageable_peer(peer_id_or_slug).await?;
         let _: RemoteActionResponse = self
-            .remote_post(&peer, "/link/v1/downloads/clear", &json!({}), "clear downloads")
+            .remote_post(
+                &peer,
+                "/link/v1/downloads/clear",
+                &json!({}),
+                "clear downloads",
+            )
             .await?;
         Ok(())
     }
@@ -1070,8 +1142,12 @@ impl LinkManager {
         model_id: &str,
     ) -> Result<RemoteActionResponse, String> {
         let peer = self.require_manageable_peer(peer_id_or_slug).await?;
-        let req = RemoteDeleteModelRequest { model_id: model_id.to_string() };
-        let parsed = self.remote_post(&peer, "/link/v1/models/delete", &req, "delete model").await?;
+        let req = RemoteDeleteModelRequest {
+            model_id: model_id.to_string(),
+        };
+        let parsed = self
+            .remote_post(&peer, "/link/v1/models/delete", &req, "delete model")
+            .await?;
         let _ = self.refresh_peers().await;
         Ok(parsed)
     }
@@ -1086,7 +1162,8 @@ impl LinkManager {
 
     async fn require_manageable_peer(&self, peer_id_or_slug: &str) -> Result<RemotePeer, String> {
         let what = "remote runtime/model management";
-        self.require_peer(peer_id_or_slug, PeerPermission::Manage, what).await
+        self.require_peer(peer_id_or_slug, PeerPermission::Manage, what)
+            .await
     }
 
     /// Finds an online peer and checks it grants `perm`; `what` names the action in the error.
@@ -1105,7 +1182,10 @@ impl LinkManager {
             PeerPermission::Manage => peer.allow_remote_manage,
         };
         if !allowed {
-            return Err(format!("Remote peer '{}' does not allow {what}.", peer.device_name));
+            return Err(format!(
+                "Remote peer '{}' does not allow {what}.",
+                peer.device_name
+            ));
         }
         Ok(peer)
     }
@@ -1135,13 +1215,16 @@ impl LinkManager {
     pub async fn find_peer(&self, peer_id_or_slug: &str) -> Option<RemotePeer> {
         let q = peer_id_or_slug.trim().to_ascii_lowercase();
         let peers = self.peers.read().await;
-        peers.iter().find(|p| {
-            p.online
-                && (p.node_id.eq_ignore_ascii_case(&q)
-                    || p.slug.eq_ignore_ascii_case(&q)
-                    || p.device_name.eq_ignore_ascii_case(&q)
-                    || p.tailscale_ip == q)
-        }).cloned()
+        peers
+            .iter()
+            .find(|p| {
+                p.online
+                    && (p.node_id.eq_ignore_ascii_case(&q)
+                        || p.slug.eq_ignore_ascii_case(&q)
+                        || p.device_name.eq_ignore_ascii_case(&q)
+                        || p.tailscale_ip == q)
+            })
+            .cloned()
     }
 
     /// Resolves a model query (either explicit `<peer_slug>/<model_id>` or unqualified `<model_id>`)
@@ -1281,7 +1364,9 @@ async fn fetch_bridge_peers(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<Vec<RemotePeer>>().await.map_err(|e| e.to_string())
+    resp.json::<Vec<RemotePeer>>()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn merge_and_broadcast_peers(
@@ -1312,8 +1397,9 @@ async fn probe_all_direct_servers(
     entries: &[DirectServerEntry],
 ) -> Vec<RemotePeer> {
     let mut set = tokio::task::JoinSet::new();
-    for entry in entries.iter().cloned() {
+    for entry in entries {
         let c = client.clone();
+        let entry = entry.clone();
         set.spawn(async move { probe_direct_server(&c, &entry).await });
     }
     let mut out = Vec::with_capacity(entries.len());
@@ -1326,10 +1412,7 @@ async fn probe_all_direct_servers(
     out
 }
 
-async fn probe_direct_server(
-    client: &reqwest::Client,
-    entry: &DirectServerEntry,
-) -> RemotePeer {
+async fn probe_direct_server(client: &reqwest::Client, entry: &DirectServerEntry) -> RemotePeer {
     let base = entry.url.trim_end_matches('/');
     let host_port = reqwest::Url::parse(base)
         .ok()
@@ -1351,7 +1434,12 @@ async fn probe_direct_server(
         .get(&info_url)
         .header(DIRECT_PEER_HEADER, "1")
         .timeout(Duration::from_secs(4));
-    if let Some(key) = entry.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(key) = entry
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
 
@@ -1397,7 +1485,9 @@ async fn probe_direct_server(
         return offline("Authentication failed (401): check the API key.".to_string());
     }
     if status == reqwest::StatusCode::FORBIDDEN {
-        return offline("Access denied (403): ensure BibuLM-server was started with --lan.".to_string());
+        return offline(
+            "Access denied (403): ensure BibuLM-server was started with --lan.".to_string(),
+        );
     }
     if !status.is_success() {
         return offline(format!("Unexpected HTTP status {status}"));
@@ -1427,12 +1517,7 @@ async fn probe_direct_server(
         device_name: display_name,
         tailscale_ip: host_port,
         magic_dns: String::new(),
-        os: info
-            .platform
-            .split('-')
-            .next()
-            .unwrap_or("")
-            .to_string(),
+        os: info.platform.split('-').next().unwrap_or("").to_string(),
         online: true,
         connection_type: "direct_url".to_string(),
         relay: None,
@@ -1524,7 +1609,11 @@ pub fn locate_sidecar_binary() -> Option<PathBuf> {
         }
     }
 
-    let ext = if cfg!(target_os = "windows") { ".exe" } else { "" };
+    let ext = if cfg!(target_os = "windows") {
+        ".exe"
+    } else {
+        ""
+    };
     let plain_name = format!("bibulm-linkd{ext}");
     let triple_name = format!("bibulm-linkd-{}{ext}", current_target_triple());
 
@@ -1600,8 +1689,10 @@ struct WindowsJobGuard {
     handle: isize,
 }
 
+// SAFETY: A Windows Job Object kernel handle is thread-safe and process-global.
 #[cfg(target_os = "windows")]
 unsafe impl Send for WindowsJobGuard {}
+// SAFETY: Shared references only call `AssignProcessToJobObject`, which is thread-safe in the Windows kernel.
 #[cfg(target_os = "windows")]
 unsafe impl Sync for WindowsJobGuard {}
 
@@ -1616,9 +1707,11 @@ impl WindowsJobGuard {
             SetInformationJobObject,
         };
 
+        // SAFETY: `CreateJobObjectW` returns an owned handle, and `info` matches
+        // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` size for `SetInformationJobObject`.
         unsafe {
-            let job = CreateJobObjectW(None, None)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let job =
+                CreateJobObjectW(None, None).map_err(|e| std::io::Error::other(e.to_string()))?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             SetInformationJobObject(
@@ -1642,6 +1735,8 @@ impl WindowsJobGuard {
             OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
         };
 
+        // SAFETY: `self.handle` is a live Job handle owned by `Self` until `Drop`,
+        // and `proc_handle` is closed before returning.
         unsafe {
             let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -1659,6 +1754,7 @@ impl Drop for WindowsJobGuard {
     fn drop(&mut self) {
         use std::ffi::c_void;
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        // SAFETY: `self.handle` was created by `CreateJobObjectW` and is closed once on drop.
         unsafe {
             let _ = CloseHandle(HANDLE(self.handle as *mut c_void));
         }
@@ -1759,8 +1855,24 @@ mod tests {
     #[test]
     fn explicit_peer_prefix_routes_directly() {
         let peers = vec![
-            sample_peer("pc-salon", "direct", 5, true, true, vec!["qwen3-32b"], vec![]),
-            sample_peer("server-lab", "derp", 45, true, true, vec!["qwen3-32b"], vec![]),
+            sample_peer(
+                "pc-salon",
+                "direct",
+                5,
+                true,
+                true,
+                vec!["qwen3-32b"],
+                vec![],
+            ),
+            sample_peer(
+                "server-lab",
+                "derp",
+                45,
+                true,
+                true,
+                vec!["qwen3-32b"],
+                vec![],
+            ),
         ];
         let (peer, model) = resolve_remote_in_slice(&peers, "server-lab/qwen3-32b").unwrap();
         assert_eq!(peer.slug, "server-lab");
@@ -1770,9 +1882,33 @@ mod tests {
     #[test]
     fn unqualified_prefers_loaded_direct_and_respects_permissions() {
         let peers = vec![
-            sample_peer("relay-box", "derp", 40, true, true, vec!["llama-8b"], vec!["mistral-24b"]),
-            sample_peer("pc-salon", "direct", 4, true, false, vec!["llama-8b"], vec!["deepseek-70b"]),
-            sample_peer("private-lap", "direct", 2, false, true, vec!["secret-model"], vec![]),
+            sample_peer(
+                "relay-box",
+                "derp",
+                40,
+                true,
+                true,
+                vec!["llama-8b"],
+                vec!["mistral-24b"],
+            ),
+            sample_peer(
+                "pc-salon",
+                "direct",
+                4,
+                true,
+                false,
+                vec!["llama-8b"],
+                vec!["deepseek-70b"],
+            ),
+            sample_peer(
+                "private-lap",
+                "direct",
+                2,
+                false,
+                true,
+                vec!["secret-model"],
+                vec![],
+            ),
         ];
 
         // Prefers direct over DERP for loaded model
@@ -1828,10 +1964,26 @@ mod tests {
 
     #[test]
     fn direct_url_peer_is_prioritized_over_derp() {
-        let mut direct_peer = sample_peer("home-gpu", "direct_url", 3, true, true, vec!["qwen3-8b"], vec![]);
+        let mut direct_peer = sample_peer(
+            "home-gpu",
+            "direct_url",
+            3,
+            true,
+            true,
+            vec!["qwen3-8b"],
+            vec![],
+        );
         direct_peer.direct_url = Some("http://192.168.1.50:7429".to_string());
         let peers = vec![
-            sample_peer("relay-box", "derp", 40, true, true, vec!["qwen3-8b"], vec![]),
+            sample_peer(
+                "relay-box",
+                "derp",
+                40,
+                true,
+                true,
+                vec!["qwen3-8b"],
+                vec![],
+            ),
             direct_peer,
         ];
         let (peer, model) = resolve_remote_in_slice(&peers, "qwen3-8b").unwrap();

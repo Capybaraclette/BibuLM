@@ -23,7 +23,10 @@ pub async fn run_quick_benchmark(
     if let Some(loaded) = state.supervisor.resolve_loaded(&model_id).await {
         let disabled = state.settings.read().await.disabled_gpu_ids.clone();
         let (vram_mib, ram_mib) = {
-            let mut hw = state.hardware.lock().map_err(|_| "Hardware mutex poisoned")?;
+            let mut hw = state
+                .hardware
+                .lock()
+                .map_err(|_| "Hardware mutex poisoned")?;
             let snap = hw.sample(&disabled);
             (
                 snap.vram_used_bytes as f64 / (1024.0 * 1024.0),
@@ -32,7 +35,10 @@ pub async fn run_quick_benchmark(
         };
 
         request.is_basalt = loaded.engine == "basalt";
-        let request_model = loaded.alias.clone().unwrap_or_else(|| loaded.model_id.clone());
+        let request_model = loaded
+            .alias
+            .clone()
+            .unwrap_or_else(|| loaded.model_id.clone());
         let url = format!("http://127.0.0.1:{}/v1/chat/completions", loaded.port);
 
         state.supervisor.begin_request(&loaded.model_id).await;
@@ -110,18 +116,15 @@ pub async fn run_playground_turn_cmd(
     if let Some(loaded) = state.supervisor.resolve_loaded(&model_id).await {
         let url = format!("http://127.0.0.1:{}/v1/chat/completions", loaded.port);
         request.is_basalt = loaded.engine == "basalt";
-        let request_model = loaded.alias.clone().unwrap_or_else(|| loaded.model_id.clone());
+        let request_model = loaded
+            .alias
+            .clone()
+            .unwrap_or_else(|| loaded.model_id.clone());
         state.supervisor.begin_request(&loaded.model_id).await;
         let app_stream = app.clone();
-        let res = run_playground_turn(
-            &url,
-            &[],
-            request_model,
-            request,
-            move |chunk| {
-                let _ = app_stream.emit("playground-stream-chunk", &chunk);
-            },
-        )
+        let res = run_playground_turn(&url, &[], request_model, request, move |chunk| {
+            let _ = app_stream.emit("playground-stream-chunk", &chunk);
+        })
         .await;
         state.supervisor.end_request(&loaded.model_id).await;
         return res.map_err(|e| e.to_string());

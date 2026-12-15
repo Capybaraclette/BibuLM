@@ -3,11 +3,11 @@ use crate::proxy::ActiveRequestGuard;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
-use futures_util::StreamExt;
 use bibulm_core::{
     apply_sampling_to_openai_body, sanitize_openai_body_for_basalt, sanitize_openai_body_for_vllm,
 };
+use bytes::Bytes;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -136,8 +136,10 @@ pub async fn handle_anthropic_messages(
                 )
                 .await;
 
-            let upstream_url =
-                format!("http://{}:{}/v1/chat/completions", loaded.upstream_host, loaded.port);
+            let upstream_url = format!(
+                "http://{}:{}/v1/chat/completions",
+                loaded.upstream_host, loaded.port
+            );
             let upstream_resp = match ctx
                 .http_client
                 .post(&upstream_url)
@@ -276,10 +278,7 @@ pub async fn handle_anthropic_messages(
 }
 
 /// Handles `POST /v1/messages/count_tokens` so Claude Code / Anthropic SDKs can estimate prompt tokens.
-pub async fn handle_anthropic_count_tokens(
-    ctx: GatewayContext,
-    body_bytes: Bytes,
-) -> Response {
+pub async fn handle_anthropic_count_tokens(ctx: GatewayContext, body_bytes: Bytes) -> Response {
     let req_json: Value = match serde_json::from_slice(&body_bytes) {
         Ok(v) => v,
         Err(e) => {
@@ -373,10 +372,7 @@ pub fn anthropic_to_openai_request(req: &Value, target_model: &str) -> Result<Va
         .ok_or_else(|| "Missing 'messages' array in Anthropic request.".to_string())?;
 
     for msg in raw_msgs {
-        let role = msg
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("user");
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
         let content = msg.get("content").unwrap_or(&Value::Null);
 
         match content {
@@ -414,14 +410,8 @@ pub fn anthropic_to_openai_request(req: &Value, target_model: &str) -> Result<Va
                             }
                         }
                         "tool_use" => {
-                            let id = block
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("call_0");
-                            let name = block
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
+                            let id = block.get("id").and_then(Value::as_str).unwrap_or("call_0");
+                            let name = block.get("name").and_then(Value::as_str).unwrap_or("");
                             let input_str = block
                                 .get("input")
                                 .map(|v| v.to_string())
@@ -661,7 +651,11 @@ pub fn openai_to_anthropic_response(openai: &Value, requested_model: &str) -> Va
         content.push(json!({ "type": "text", "text": "" }));
     }
 
-    let stop_reason = map_finish_reason(choice.and_then(|c| c.get("finish_reason")).and_then(Value::as_str));
+    let stop_reason = map_finish_reason(
+        choice
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(Value::as_str),
+    );
     let input_tokens = openai
         .get("usage")
         .and_then(|u| u.get("prompt_tokens"))
@@ -876,42 +870,42 @@ impl StreamTranslatorState {
                     self.stop_reason = "tool_use";
                     for tc in tcs {
                         let tc_idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        let block_idx = if let Some(&existing) = self.tool_block_indices.get(&tc_idx)
-                        {
-                            existing
-                        } else {
-                            self.close_current_block(&mut out);
-                            let idx = self.next_block_index;
-                            self.next_block_index += 1;
-                            self.current_block_index = Some(idx);
-                            self.current_block_kind = Some("tool_use");
-                            self.tool_block_indices.insert(tc_idx, idx);
+                        let block_idx =
+                            if let Some(&existing) = self.tool_block_indices.get(&tc_idx) {
+                                existing
+                            } else {
+                                self.close_current_block(&mut out);
+                                let idx = self.next_block_index;
+                                self.next_block_index += 1;
+                                self.current_block_index = Some(idx);
+                                self.current_block_kind = Some("tool_use");
+                                self.tool_block_indices.insert(tc_idx, idx);
 
-                            let id = tc
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned)
-                                .unwrap_or_else(|| format!("toolu_{tc_idx}"));
-                            let name = tc
-                                .get("function")
-                                .and_then(|f| f.get("name"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            out.push(format_anthropic_sse_event(
-                                "content_block_start",
-                                &json!({
-                                    "type": "content_block_start",
-                                    "index": idx,
-                                    "content_block": {
-                                        "type": "tool_use",
-                                        "id": id,
-                                        "name": name,
-                                        "input": {}
-                                    }
-                                }),
-                            ));
-                            idx
-                        };
+                                let id = tc
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                    .unwrap_or_else(|| format!("toolu_{tc_idx}"));
+                                let name = tc
+                                    .get("function")
+                                    .and_then(|f| f.get("name"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                out.push(format_anthropic_sse_event(
+                                    "content_block_start",
+                                    &json!({
+                                        "type": "content_block_start",
+                                        "index": idx,
+                                        "content_block": {
+                                            "type": "tool_use",
+                                            "id": id,
+                                            "name": name,
+                                            "input": {}
+                                        }
+                                    }),
+                                ));
+                                idx
+                            };
                         if let Some(args_part) = tc
                             .get("function")
                             .and_then(|f| f.get("arguments"))
@@ -978,15 +972,7 @@ fn openai_sse_to_anthropic_sse_stream(
 
     futures_util::stream::unfold(
         (
-            inner,
-            byte_buf,
-            pending,
-            state,
-            guard,
-            supervisor,
-            log_src,
-            model_id,
-            started,
+            inner, byte_buf, pending, state, guard, supervisor, log_src, model_id, started,
         ),
         |(
             mut stream,

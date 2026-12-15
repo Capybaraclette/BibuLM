@@ -358,7 +358,10 @@ impl BibulmModelSpec {
         if let Some(native_ctx) = self.caps.native_context_length {
             item.insert("native_context_length".into(), json!(native_ctx));
         }
-        item.insert("max_output_tokens".into(), json!(self.caps.max_output_tokens));
+        item.insert(
+            "max_output_tokens".into(),
+            json!(self.caps.max_output_tokens),
+        );
         if let Some(ref rf) = self.caps.reasoning_field {
             item.insert("reasoning_field".into(), json!(rf));
         }
@@ -693,9 +696,11 @@ mod tests {
             .uri("/bibulm/models")
             .body(Body::empty())
             .unwrap();
-        std::future::poll_fn(|cx| <axum::Router as Service<Request<Body>>>::poll_ready(&mut app, cx))
-            .await
-            .unwrap();
+        std::future::poll_fn(|cx| {
+            <axum::Router as Service<Request<Body>>>::poll_ready(&mut app, cx)
+        })
+        .await
+        .unwrap();
         let unauth_resp = <axum::Router as Service<Request<Body>>>::call(&mut app, unauth_req)
             .await
             .unwrap();
@@ -707,9 +712,11 @@ mod tests {
             .header(header::AUTHORIZATION, format!("Bearer {}", token.token))
             .body(Body::empty())
             .unwrap();
-        std::future::poll_fn(|cx| <axum::Router as Service<Request<Body>>>::poll_ready(&mut app, cx))
-            .await
-            .unwrap();
+        std::future::poll_fn(|cx| {
+            <axum::Router as Service<Request<Body>>>::poll_ready(&mut app, cx)
+        })
+        .await
+        .unwrap();
         let ok_resp = <axum::Router as Service<Request<Body>>>::call(&mut app, auth_req)
             .await
             .unwrap();
@@ -734,4 +741,3 @@ mod tests {
         assert_eq!(m["modalities"]["input"], json!(["text", "image"]));
     }
 }
-

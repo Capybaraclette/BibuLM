@@ -5,9 +5,7 @@ use bibulm_core::{
 };
 use bibulm_hardware::{HardwareMonitor, LiveMemoryBudget, TelemetrySnapshot};
 use bibulm_link::{LinkManager, RemotePeer};
-use bibulm_models::{
-    LocalModelEntry, inspect_hf_repo_for_vllm, scan_local_models_with_external,
-};
+use bibulm_models::{LocalModelEntry, inspect_hf_repo_for_vllm, scan_local_models_with_external};
 use bibulm_runtime::{LoadedModelInfo, ModelSupervisor};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -287,11 +285,11 @@ impl GatewayContext {
         };
 
         let effective_vram_used = (base_vram_used - reclaim_vram).max(0.0);
-        let effective_vram_avail = (hw.vram_total_mib - effective_vram_used)
-            .clamp(0.0, hw.vram_total_mib.max(0.0));
+        let effective_vram_avail =
+            (hw.vram_total_mib - effective_vram_used).clamp(0.0, hw.vram_total_mib.max(0.0));
         let effective_ram_used = (base_ram_used - reclaim_ram).max(0.0);
-        let effective_ram_avail = (hw.ram_total_mib - effective_ram_used)
-            .clamp(0.0, hw.ram_total_mib.max(0.0));
+        let effective_ram_avail =
+            (hw.ram_total_mib - effective_ram_used).clamp(0.0, hw.ram_total_mib.max(0.0));
 
         LiveMemoryContext {
             hardware_vram_total_mib: hw.vram_total_mib,
@@ -315,9 +313,7 @@ impl GatewayContext {
         let raw_trimmed = requested_model.map(str::trim).filter(|s| !s.is_empty());
         let cfg_snap = self.settings.read().await.clone();
 
-        let aliased_target: Option<String> = if !is_link_inbound
-            && let Some(req) = raw_trimmed
-        {
+        let aliased_target: Option<String> = if !is_link_inbound && let Some(req) = raw_trimmed {
             cfg_snap
                 .server
                 .model_aliases
@@ -561,9 +557,7 @@ impl GatewayContext {
             )
             .await;
 
-        let live_ctx = self
-            .compute_link_live_memory_context(Some(&local.id))
-            .await;
+        let live_ctx = self.compute_link_live_memory_context(Some(&local.id)).await;
         let estimate = local.gguf.as_ref().map(|meta| {
             bibulm_core::estimate_memory_usage_with_sizes(
                 meta,
@@ -784,9 +778,7 @@ impl GatewayContext {
             )
             .await;
 
-        let live_ctx = self
-            .compute_link_live_memory_context(Some(&local.id))
-            .await;
+        let live_ctx = self.compute_link_live_memory_context(Some(&local.id)).await;
         let estimate = local.gguf.as_ref().map(|meta| {
             bibulm_core::estimate_memory_usage_with_sizes(
                 meta,
@@ -847,7 +839,7 @@ impl GatewayContext {
     }
 }
 
-fn is_allowed_template_file(path: &PathBuf, models_dirs: &[PathBuf]) -> bool {
+fn is_allowed_template_file(path: &std::path::Path, models_dirs: &[PathBuf]) -> bool {
     let templates_dir = bibulm_core::default_data_dir().join("templates");
     let roots = models_dirs.iter().chain(std::iter::once(&templates_dir));
     canonical_file_within(path, roots, &["jinja", "j2", "txt", "tmpl"]).is_some()
@@ -1014,7 +1006,11 @@ mod tests {
 
         assert!(!is_safe_remote_cli_flag_value(
             "--dtype",
-            &CliFlagValue::MultiArg(vec!["auto".into(), "--ssl-keyfile".into(), "/etc/shadow".into()])
+            &CliFlagValue::MultiArg(vec![
+                "auto".into(),
+                "--ssl-keyfile".into(),
+                "/etc/shadow".into()
+            ])
         ));
         assert!(!is_safe_remote_cli_flag_value(
             "--dtype",

@@ -1,8 +1,8 @@
-use futures_util::StreamExt;
 use bibulm_core::{
     BenchmarkRunRecord, LoadConfig, MemoryPlacementReport, SamplingParams,
     apply_sampling_to_openai_body, sanitize_openai_body_for_basalt,
 };
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -351,7 +351,10 @@ impl StreamUsage {
             if let Some(x) = n(usage, "completion_tokens") {
                 self.completion_tokens = x;
             }
-            if let Some(x) = usage.get("prompt_tokens_details").and_then(|d| n(d, "cached_tokens")) {
+            if let Some(x) = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| n(d, "cached_tokens"))
+            {
                 self.cached_tokens = x;
             }
         }
@@ -374,8 +377,15 @@ impl StreamUsage {
 
     /// `(prompt_ms, generation_ms, prompt_tok_s, generation_tok_s)`, estimated from wall-clock
     /// time when the server sent no timings.
-    pub(crate) fn rates(&self, ttft_ms: f64, total_ms: f64, gen_tokens: u32) -> (f64, f64, f64, f64) {
-        let gen_ms = self.predicted_ms.unwrap_or_else(|| (total_ms - ttft_ms).max(1.0));
+    pub(crate) fn rates(
+        &self,
+        ttft_ms: f64,
+        total_ms: f64,
+        gen_tokens: u32,
+    ) -> (f64, f64, f64, f64) {
+        let gen_ms = self
+            .predicted_ms
+            .unwrap_or_else(|| (total_ms - ttft_ms).max(1.0));
         let pp_ms = self.prompt_ms.unwrap_or(ttft_ms.max(1.0));
         let pp_tok_s = self
             .prompt_per_second
@@ -407,9 +417,15 @@ mod tests {
         assert!(sse_data_json(": keep-alive").is_none());
         let mut u = StreamUsage::default();
         u.absorb(&sse_data_json(r#"data: {"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":2}}}"#).unwrap());
-        assert_eq!((u.prompt_tokens, u.completion_tokens, u.cached_tokens), (10, 5, 2));
+        assert_eq!(
+            (u.prompt_tokens, u.completion_tokens, u.cached_tokens),
+            (10, 5, 2)
+        );
         u.absorb(&sse_data_json(r#"data: {"timings":{"prompt_n":12,"predicted_n":6,"cache_n":4,"predicted_per_second":30.0}}"#).unwrap());
-        assert_eq!((u.prompt_tokens, u.completion_tokens, u.cached_tokens), (12, 6, 4));
+        assert_eq!(
+            (u.prompt_tokens, u.completion_tokens, u.cached_tokens),
+            (12, 6, 4)
+        );
         let (_, _, _, gen_tok_s) = u.rates(100.0, 1100.0, 6);
         assert_eq!(gen_tok_s, 30.0);
     }

@@ -13,8 +13,8 @@ pub mod vllm_docker;
 pub use cli_builder::{
     build_basalt_serve_args, build_editable_basalt_args, build_editable_llama_args,
     build_editable_vllm_args, build_llama_server_args, build_vllm_custom_args,
-    build_vllm_serve_args, build_vllm_serve_args_with_remap, format_cli_args,
-    format_cli_preview, resolve_vllm_served_model_name, split_extra_args,
+    build_vllm_serve_args, build_vllm_serve_args_with_remap, format_cli_args, format_cli_preview,
+    resolve_vllm_served_model_name, split_extra_args,
 };
 pub use github::{
     BASALT_GITHUB_RELEASES_URL, GitHubError, HardwareMatchContext, LlamaRelease, ReleaseAssetInfo,
@@ -23,8 +23,7 @@ pub use github::{
     is_basalt_executable, is_basalt_runtime,
 };
 pub use help_parser::{
-    DiscoveredCliFlag, discover_runtime_cli_flags, parse_llama_help_output,
-    parse_vllm_help_output,
+    DiscoveredCliFlag, discover_runtime_cli_flags, parse_llama_help_output, parse_vllm_help_output,
 };
 pub use installer::{
     BasaltPrerequisites, InstallProgress, InstallerError, check_basalt_prerequisites,

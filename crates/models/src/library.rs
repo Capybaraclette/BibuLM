@@ -99,8 +99,7 @@ pub fn scan_local_models_with_external(
             if !src.path.is_dir() {
                 continue;
             }
-            let canonical_root =
-                fs::canonicalize(&src.path).unwrap_or_else(|_| src.path.clone());
+            let canonical_root = fs::canonicalize(&src.path).unwrap_or_else(|_| src.path.clone());
             if !seen_roots.insert(canonical_root) {
                 continue;
             }
@@ -254,9 +253,9 @@ fn build_entry_from_safetensors(
             let gguf_meta = meta.to_gguf_metadata();
             let routed_expert_layers = gguf_meta.tensor_summary.routed_expert_layer_count();
             let mtp_bytes = gguf_meta.tensor_summary.total_mtp_bytes();
-            let mtp_layer_count = meta
-                .nextn_predict_layers
-                .unwrap_or(if meta.has_mtp { 1 } else { 0 });
+            let mtp_layer_count =
+                meta.nextn_predict_layers
+                    .unwrap_or(if meta.has_mtp { 1 } else { 0 });
             let mmproj_size_bytes = (meta.vision_bytes > 0).then_some(meta.vision_bytes);
             LocalModelEntry {
                 id,
@@ -376,7 +375,9 @@ fn resolve_ollama_blob(blobs_dir: &Path, digest: &str) -> Option<PathBuf> {
 }
 
 fn format_ollama_manifest_name(manifests_dir: &Path, manifest_path: &Path) -> (String, String) {
-    let rel = manifest_path.strip_prefix(manifests_dir).unwrap_or(manifest_path);
+    let rel = manifest_path
+        .strip_prefix(manifests_dir)
+        .unwrap_or(manifest_path);
     let parts: Vec<String> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -813,10 +814,7 @@ fn find_sibling_ple(model_path: &Path, scan_root: &Path) -> Option<PathBuf> {
         if let Ok(read) = fs::read_dir(&dir) {
             for entry in read.flatten() {
                 let p = entry.path();
-                if p.is_file()
-                    && p != model_path
-                    && is_ple_companion_path(&p.to_string_lossy())
-                {
+                if p.is_file() && p != model_path && is_ple_companion_path(&p.to_string_lossy()) {
                     candidates.push(p);
                 }
             }
@@ -1088,7 +1086,11 @@ mod tests {
         fs::write(&plain_model, minimal_gguf_bytes()).unwrap();
 
         let results = scan_local_models(std::slice::from_ref(&tmp));
-        assert_eq!(results.len(), 2, "ngram file must not appear as standalone model");
+        assert_eq!(
+            results.len(),
+            2,
+            "ngram file must not appear as standalone model"
+        );
 
         let qwen_entry = results
             .iter()

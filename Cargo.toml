@@ -40,6 +40,7 @@ tar = "0.4"
 base64 = "0.22"
 libc = "0.2"
 sha2 = "0.10"
+zeroize = "1"
 walkdir = "2"
 axum = "0.8"
 tower = "0.5"
@@ -61,8 +62,15 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 debug = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true
 
 [profile.release]
 opt-level = "s"

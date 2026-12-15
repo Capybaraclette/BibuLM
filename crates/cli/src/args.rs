@@ -266,7 +266,9 @@ fn nonempty(v: Option<String>) -> Option<String> {
 
 fn env_truthy(env: &dyn Fn(&str) -> Option<String>, key: &str) -> bool {
     matches!(
-        nonempty(env(key)).map(|s| s.to_ascii_lowercase()).as_deref(),
+        nonempty(env(key))
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("1" | "true" | "yes" | "on")
     )
 }
@@ -305,7 +307,8 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
                 return Ok(finish(Command::Help(SERVE_HELP)));
             }
             let a = ServeArgs {
-                name: nonempty(o.value(&["--name"])?).or_else(|| nonempty(env("BIBULM_DEVICE_NAME"))),
+                name: nonempty(o.value(&["--name"])?)
+                    .or_else(|| nonempty(env("BIBULM_DEVICE_NAME"))),
                 port: match o.port(&["--port"])? {
                     Some(p) => Some(p),
                     None => match nonempty(env("BIBULM_PORT")) {
@@ -352,7 +355,8 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
                 return Ok(finish(Command::Help(LOGIN_HELP)));
             }
             let a = LoginArgs {
-                name: nonempty(o.value(&["--name"])?).or_else(|| nonempty(env("BIBULM_DEVICE_NAME"))),
+                name: nonempty(o.value(&["--name"])?)
+                    .or_else(|| nonempty(env("BIBULM_DEVICE_NAME"))),
                 authkey: nonempty(o.value(&["--authkey"])?).or_else(|| nonempty(env("TS_AUTHKEY"))),
                 control_url: nonempty(o.value(&["--control-url"])?)
                     .or_else(|| nonempty(env("BIBULM_CONTROL_URL"))),
@@ -417,7 +421,11 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
             let cmd = match action {
                 "list" | "ls" => RuntimeCmd::List,
                 "releases" => RuntimeCmd::Releases { engine },
-                "install" => RuntimeCmd::Install { engine, tag, backend },
+                "install" => RuntimeCmd::Install {
+                    engine,
+                    tag,
+                    backend,
+                },
                 "check-basalt" => RuntimeCmd::CheckBasalt,
                 "check-vllm" => RuntimeCmd::CheckVllm,
                 "use" => RuntimeCmd::Use(
@@ -449,7 +457,9 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
                 "list" | "ls" => ModelsCmd::List,
                 "search" => {
                     if pos.len() < 2 {
-                        return Err("usage: bibulm models search <QUERY> [--format gguf|basalt|all]".into());
+                        return Err(
+                            "usage: bibulm models search <QUERY> [--format gguf|basalt|all]".into(),
+                        );
                     }
                     ModelsCmd::Search {
                         query: pos[1..].join(" "),
@@ -457,10 +467,9 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
                     }
                 }
                 "pull" | "download" => ModelsCmd::Pull {
-                    repo: pos
-                        .get(1)
-                        .cloned()
-                        .ok_or("usage: bibulm models pull <REPO_ID> [--quant <QUANT>] [--mmproj]")?,
+                    repo: pos.get(1).cloned().ok_or(
+                        "usage: bibulm models pull <REPO_ID> [--quant <QUANT>] [--mmproj]",
+                    )?,
                     quant,
                     mmproj,
                 },
@@ -478,7 +487,8 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
                 return Ok(finish(Command::Help(SERVICE_HELP)));
             }
             let a = SystemdArgs {
-                name: nonempty(o.value(&["--name"])?).or_else(|| nonempty(env("BIBULM_DEVICE_NAME"))),
+                name: nonempty(o.value(&["--name"])?)
+                    .or_else(|| nonempty(env("BIBULM_DEVICE_NAME"))),
                 user: nonempty(o.value(&["--user"])?),
                 port: o.port(&["--port"])?,
                 lan: o.flag(&["--lan"]),
@@ -569,9 +579,16 @@ mod tests {
     #[test]
     fn parses_runtime_and_models_subcommands() {
         assert_eq!(
-            p(&["runtime", "install", "--backend", "cuda-12.4", "--tag", "b5200"])
-                .unwrap()
-                .command,
+            p(&[
+                "runtime",
+                "install",
+                "--backend",
+                "cuda-12.4",
+                "--tag",
+                "b5200"
+            ])
+            .unwrap()
+            .command,
             Command::Runtime(RuntimeCmd::Install {
                 engine: "llama.cpp".into(),
                 tag: Some("b5200".into()),
@@ -617,9 +634,16 @@ mod tests {
             Command::Runtime(RuntimeCmd::Use("b5200-cpu".into()))
         );
         assert_eq!(
-            p(&["models", "pull", "unsloth/Qwen3-8B-GGUF", "--quant", "Q4_K_M", "--mmproj"])
-                .unwrap()
-                .command,
+            p(&[
+                "models",
+                "pull",
+                "unsloth/Qwen3-8B-GGUF",
+                "--quant",
+                "Q4_K_M",
+                "--mmproj"
+            ])
+            .unwrap()
+            .command,
             Command::Models(ModelsCmd::Pull {
                 repo: "unsloth/Qwen3-8B-GGUF".into(),
                 quant: Some("Q4_K_M".into()),

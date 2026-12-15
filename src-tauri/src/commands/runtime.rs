@@ -23,7 +23,11 @@ pub async fn fetch_github_releases(
     engine: Option<String>,
 ) -> Result<Vec<LlamaRelease>, String> {
     let token = state.settings.read().await.github_token.clone();
-    let hw_ctx = state.link_hw_snapshot.read().await.to_runtime_match_context();
+    let hw_ctx = state
+        .link_hw_snapshot
+        .read()
+        .await
+        .to_runtime_match_context();
     if engine.as_deref() == Some("basalt") {
         fetch_basalt_releases(token.as_deref(), &hw_ctx)
             .await
@@ -43,7 +47,11 @@ pub async fn fetch_github_releases(
 pub async fn check_vllm_prerequisites_cmd(
     state: State<'_, AppState>,
 ) -> Result<VllmPrerequisites, String> {
-    let hw_ctx = state.link_hw_snapshot.read().await.to_runtime_match_context();
+    let hw_ctx = state
+        .link_hw_snapshot
+        .read()
+        .await
+        .to_runtime_match_context();
     tokio::task::spawn_blocking(move || check_vllm_prerequisites(&hw_ctx))
         .await
         .map_err(|e| e.to_string())
@@ -54,7 +62,11 @@ pub async fn check_basalt_prerequisites_cmd(
     state: State<'_, AppState>,
 ) -> Result<BasaltPrerequisites, String> {
     let runtimes_dir = state.settings.read().await.runtimes_dir.clone();
-    let hw_ctx = state.link_hw_snapshot.read().await.to_runtime_match_context();
+    let hw_ctx = state
+        .link_hw_snapshot
+        .read()
+        .await
+        .to_runtime_match_context();
     tokio::task::spawn_blocking(move || check_basalt_prerequisites(&runtimes_dir, &hw_ctx))
         .await
         .map_err(|e| e.to_string())
@@ -84,7 +96,11 @@ pub async fn install_runtime(
     };
     let base_job = DownloadJobState::runtime_install(
         format!("{engine_label} {} ({})", variant.tag, variant.backend),
-        settings.runtimes_dir.join(&variant.id).to_string_lossy().into_owned(),
+        settings
+            .runtimes_dir
+            .join(&variant.id)
+            .to_string_lossy()
+            .into_owned(),
         variant.total_size_bytes,
     );
 
@@ -97,14 +113,21 @@ pub async fn install_runtime(
         release_notes,
         settings.github_token.as_deref(),
         move |prog| {
-            let snap = progress_base.with_progress(prog.stage, prog.downloaded_bytes, prog.total_bytes);
+            let snap =
+                progress_base.with_progress(prog.stage, prog.downloaded_bytes, prog.total_bytes);
             let _ = app_clone.emit("download-progress", &snap);
         },
     )
     .await;
 
-    let outcome = res.as_ref().map(|rec| rec.install_dir.clone()).map_err(|e| e.to_string());
-    state.downloads.record_external_job(base_job.finished(outcome)).await;
+    let outcome = res
+        .as_ref()
+        .map(|rec| rec.install_dir.clone())
+        .map_err(|e| e.to_string());
+    state
+        .downloads
+        .record_external_job(base_job.finished(outcome))
+        .await;
     let rec = res.map_err(|e| e.to_string())?;
 
     let in_use: Vec<String> = state
@@ -162,10 +185,7 @@ pub async fn register_custom_vllm_image_cmd(
 }
 
 #[tauri::command]
-pub async fn uninstall_runtime_cmd(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<(), String> {
+pub async fn uninstall_runtime_cmd(state: State<'_, AppState>, id: String) -> Result<(), String> {
     uninstall_runtime(&state.db, &id).map_err(|e| e.to_string())?;
     let mut s = state.settings.write().await;
     if s.active_runtime_id.as_deref() == Some(id.as_str()) {
@@ -246,12 +266,8 @@ pub async fn load_model_cmd(
     )?
     .clone();
 
-    let live_ctx = compute_live_memory_context(
-        &state,
-        &settings.disabled_gpu_ids,
-        Some(&model_id),
-    )
-    .await?;
+    let live_ctx =
+        compute_live_memory_context(&state, &settings.disabled_gpu_ids, Some(&model_id)).await?;
     let model_path_clone = config.model_path.clone();
     let config_for_est = config.clone();
     let guardrail = settings.guardrail_level;

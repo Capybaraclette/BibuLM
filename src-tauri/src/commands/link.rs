@@ -60,10 +60,7 @@ pub async fn link_disconnect(
 }
 
 #[tauri::command]
-pub async fn link_logout(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<LinkStatus, String> {
+pub async fn link_logout(app: AppHandle, state: State<'_, AppState>) -> Result<LinkStatus, String> {
     let link_cfg = {
         let mut s = state.settings.write().await;
         s.link.enabled = false;
@@ -197,7 +194,12 @@ pub async fn remote_load_model(
 ) -> Result<RemoteLoadResponse, String> {
     let res = state
         .link
-        .remote_load_model(&peer_id, &model_id, config, remember_preset.unwrap_or(false))
+        .remote_load_model(
+            &peer_id,
+            &model_id,
+            config,
+            remember_preset.unwrap_or(false),
+        )
         .await?;
     let peers = state.link.peers().await;
     let _ = app.emit("link-peers-changed", &peers);

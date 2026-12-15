@@ -260,7 +260,11 @@ pub fn discover_external_model_sources() -> Vec<ExternalModelSource> {
         {
             let trimmed = folder.trim();
             if !trimmed.is_empty() {
-                candidates.push(("LM Studio", PathBuf::from(trimmed), ExternalSourceKind::GgufDir));
+                candidates.push((
+                    "LM Studio",
+                    PathBuf::from(trimmed),
+                    ExternalSourceKind::GgufDir,
+                ));
             }
         }
         candidates.push((
@@ -305,7 +309,11 @@ pub fn discover_external_model_sources() -> Vec<ExternalModelSource> {
 
     // Jan
     if let Some(h) = &home {
-        candidates.push(("Jan", h.join("jan").join("models"), ExternalSourceKind::GgufDir));
+        candidates.push((
+            "Jan",
+            h.join("jan").join("models"),
+            ExternalSourceKind::GgufDir,
+        ));
     }
     if let Some(b) = &base_dirs {
         candidates.push((
@@ -338,7 +346,11 @@ pub fn discover_external_model_sources() -> Vec<ExternalModelSource> {
     if let Ok(llama_cache) = std::env::var("LLAMA_CACHE") {
         let trimmed = llama_cache.trim();
         if !trimmed.is_empty() {
-            candidates.push(("llama.cpp", PathBuf::from(trimmed), ExternalSourceKind::GgufDir));
+            candidates.push((
+                "llama.cpp",
+                PathBuf::from(trimmed),
+                ExternalSourceKind::GgufDir,
+            ));
         }
     }
     if let Some(b) = &base_dirs {
@@ -358,7 +370,11 @@ pub fn discover_external_model_sources() -> Vec<ExternalModelSource> {
     if let Ok(hf_hub_cache) = std::env::var("HF_HUB_CACHE") {
         let trimmed = hf_hub_cache.trim();
         if !trimmed.is_empty() {
-            candidates.push(("HuggingFace", PathBuf::from(trimmed), ExternalSourceKind::GgufDir));
+            candidates.push((
+                "HuggingFace",
+                PathBuf::from(trimmed),
+                ExternalSourceKind::GgufDir,
+            ));
         }
     }
     if let Ok(hf_home) = std::env::var("HF_HOME") {

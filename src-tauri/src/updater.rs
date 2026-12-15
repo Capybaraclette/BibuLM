@@ -115,8 +115,7 @@ pub async fn check_for_app_update(github_token: Option<&str>) -> Result<AppUpdat
 
     let current = current_app_version().to_string();
     let latest_clean = normalize_version(&gh.tag_name);
-    let update_available =
-        !gh.draft && !gh.prerelease && is_newer_version(&current, &latest_clean);
+    let update_available = !gh.draft && !gh.prerelease && is_newer_version(&current, &latest_clean);
 
     let chosen_asset = select_installer_asset(&gh.assets);
     let sha256 = if let Some(asset) = chosen_asset {
@@ -129,7 +128,10 @@ pub async fn check_for_app_update(github_token: Option<&str>) -> Result<AppUpdat
         current_version: current,
         latest_version: latest_clean,
         update_available,
-        release_name: gh.name.filter(|s| !s.trim().is_empty()).unwrap_or(gh.tag_name),
+        release_name: gh
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(gh.tag_name),
         release_notes: gh.body.unwrap_or_default(),
         published_at: gh.published_at.unwrap_or_default(),
         html_url: gh.html_url,
@@ -158,7 +160,9 @@ pub async fn download_and_install_update(
         .asset_url
         .as_deref()
         .filter(|u| !u.trim().is_empty())
-        .ok_or_else(|| "This release does not contain a compatible installer for this platform.".to_string())?;
+        .ok_or_else(|| {
+            "This release does not contain a compatible installer for this platform.".to_string()
+        })?;
     let raw_name = info
         .asset_name
         .as_deref()
@@ -569,7 +573,10 @@ fn install_linux_pkg_blocking(installer_path: &Path, is_rpm: bool) -> Result<(),
                 let manual = if is_rpm {
                     format!("sudo rpm -U {}", sh_single_quote(installer_path))
                 } else {
-                    format!("sudo apt-get install -y {}", sh_single_quote(installer_path))
+                    format!(
+                        "sudo apt-get install -y {}",
+                        sh_single_quote(installer_path)
+                    )
                 };
                 return Err(format!(
                     "Polkit (pkexec) was not found for graphical elevation. Run manually: {manual}"
@@ -811,9 +818,7 @@ pub fn verify_required_sha256(
     let expected_hex = expected_opt
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            format!("Missing required SHA-256 checksum for {file_name}.")
-        })?;
+        .ok_or_else(|| format!("Missing required SHA-256 checksum for {file_name}."))?;
     if !actual_hex.eq_ignore_ascii_case(expected_hex) {
         return Err(format!(
             "SHA-256 checksum mismatch for {file_name} (expected {expected_hex}, got {actual_hex})"
@@ -917,9 +922,17 @@ pub(crate) fn detect_linux_package_kind_from_hints(
         return Some(LinuxPackageKind::Deb);
     }
     let lower = os_release.to_ascii_lowercase();
-    if ["fedora", "rhel", "centos", "rocky", "almalinux", "opensuse", "suse"]
-        .iter()
-        .any(|id| lower.contains(id))
+    if [
+        "fedora",
+        "rhel",
+        "centos",
+        "rocky",
+        "almalinux",
+        "opensuse",
+        "suse",
+    ]
+    .iter()
+    .any(|id| lower.contains(id))
     {
         return Some(LinuxPackageKind::Rpm);
     }
@@ -1006,7 +1019,8 @@ pub(crate) fn select_installer_asset_for_platform<'a>(
         if want_arm64 {
             is_arm
         } else {
-            !is_arm && (lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64"))
+            !is_arm
+                && (lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64"))
         }
     };
 
@@ -1113,7 +1127,9 @@ pub fn parse_sha256_for_file(checksums_text: &str, file_name: &str) -> Option<St
             Some(name_part) => {
                 let clean = name_part.trim_start_matches('*').trim_start_matches("./");
                 if clean.to_ascii_lowercase() == target_lower
-                    || clean.to_ascii_lowercase().ends_with(&format!("/{target_lower}"))
+                    || clean
+                        .to_ascii_lowercase()
+                        .ends_with(&format!("/{target_lower}"))
                 {
                     return Some(hash.to_ascii_lowercase());
                 }
@@ -1174,7 +1190,9 @@ fn sanitize_installer_filename_for_os(raw: &str, os: &str) -> Result<String, Str
     let lower = raw.to_ascii_lowercase();
     let valid_ext = match os {
         "windows" => lower.ends_with(".exe") || lower.ends_with(".msi"),
-        "linux" => lower.ends_with(".rpm") || lower.ends_with(".deb") || lower.ends_with(".appimage"),
+        "linux" => {
+            lower.ends_with(".rpm") || lower.ends_with(".deb") || lower.ends_with(".appimage")
+        }
         "macos" => lower.ends_with(".dmg"),
         _ => false,
     };
@@ -1245,12 +1263,14 @@ mod tests {
         let assets = vec![
             GhAsset {
                 name: "BibuLM_0.3.1_arm64-setup.exe".into(),
-                browser_download_url: "https://github.com/a/b/releases/download/v0.3.1/arm64.exe".into(),
+                browser_download_url: "https://github.com/a/b/releases/download/v0.3.1/arm64.exe"
+                    .into(),
                 size: 100,
             },
             GhAsset {
                 name: "BibuLM_0.3.1_x64-setup.exe".into(),
-                browser_download_url: "https://github.com/a/b/releases/download/v0.3.1/x64.exe".into(),
+                browser_download_url: "https://github.com/a/b/releases/download/v0.3.1/x64.exe"
+                    .into(),
                 size: 100,
             },
         ];
@@ -1288,7 +1308,9 @@ mod tests {
                 .contains(r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BibuLM")
         );
         assert!(nsis_script.contains("last-update.log"));
-        let success_block_start = nsis_script.find("$launchExe = ''\nif ($installOk) {").unwrap();
+        let success_block_start = nsis_script
+            .find("$launchExe = ''\nif ($installOk) {")
+            .unwrap();
         let failure_block_start = nsis_script[success_block_start..]
             .find("\n} elseif ('C:\\Program Files\\BibuLM\\bibulm-app.exe'")
             .unwrap()
@@ -1301,7 +1323,9 @@ mod tests {
             .find(r"C:\Program Files\BibuLM\bibulm-app.exe")
             .unwrap();
         assert!(def_pos < cur_pos);
-        assert!(nsis_script[failure_block_start..].contains(r"C:\Program Files\BibuLM\bibulm-app.exe"));
+        assert!(
+            nsis_script[failure_block_start..].contains(r"C:\Program Files\BibuLM\bibulm-app.exe")
+        );
 
         let msi_script = build_windows_update_script(
             4242,
@@ -1309,16 +1333,22 @@ mod tests {
             std::path::Path::new(r"C:\Program Files\BibuLM\bibulm-app.exe"),
             std::path::Path::new(r"C:\Users\O'Neil\AppData\Local\BibuLM\bibulm-app.exe"),
         );
-        assert!(msi_script.contains(r#"/i "C:\Users\O''Neil\updates\BibuLM_1.1.1_x64_en-US.msi" /passive /norestart"#));
+        assert!(msi_script.contains(
+            r#"/i "C:\Users\O''Neil\updates\BibuLM_1.1.1_x64_en-US.msi" /passive /norestart"#
+        ));
         assert!(msi_script.contains("ExitCode"));
-        let msi_succ_start = msi_script.find("$launchExe = ''\nif ($installOk) {").unwrap();
+        let msi_succ_start = msi_script
+            .find("$launchExe = ''\nif ($installOk) {")
+            .unwrap();
         let msi_fail_start = msi_script[msi_succ_start..]
             .find("\n} elseif ('C:\\Program Files\\BibuLM\\bibulm-app.exe'")
             .unwrap()
             + msi_succ_start;
         let msi_succ = &msi_script[msi_succ_start..msi_fail_start];
         assert!(
-            msi_succ.find(r"C:\Program Files\BibuLM\bibulm-app.exe").unwrap()
+            msi_succ
+                .find(r"C:\Program Files\BibuLM\bibulm-app.exe")
+                .unwrap()
                 < msi_succ
                     .find(r"C:\Users\O''Neil\AppData\Local\BibuLM\bibulm-app.exe")
                     .unwrap()
@@ -1349,7 +1379,9 @@ mod tests {
         );
         assert_eq!(
             detect_windows_install_kind_from_hints(
-                Some(Path::new(r"C:\Users\alice\AppData\Local\BibuLM\bibulm-app.exe")),
+                Some(Path::new(
+                    r"C:\Users\alice\AppData\Local\BibuLM\bibulm-app.exe"
+                )),
                 true,
                 Some(pf),
                 Some(pf86),
@@ -1437,27 +1469,32 @@ mod tests {
         let assets = vec![
             GhAsset {
                 name: "BibuLM_1.0.5_x64-setup.exe".into(),
-                browser_download_url: "https://github.com/a/b/releases/download/v1.0.5/win.exe".into(),
+                browser_download_url: "https://github.com/a/b/releases/download/v1.0.5/win.exe"
+                    .into(),
                 size: 100,
             },
             GhAsset {
                 name: "BibuLM-1.0.5-1.x86_64.rpm".into(),
-                browser_download_url: "https://github.com/a/b/releases/download/v1.0.5/lin.rpm".into(),
+                browser_download_url: "https://github.com/a/b/releases/download/v1.0.5/lin.rpm"
+                    .into(),
                 size: 100,
             },
             GhAsset {
                 name: "BibuLM_1.0.5_amd64.deb".into(),
-                browser_download_url: "https://github.com/a/b/releases/download/v1.0.5/lin.deb".into(),
+                browser_download_url: "https://github.com/a/b/releases/download/v1.0.5/lin.deb"
+                    .into(),
                 size: 100,
             },
             GhAsset {
                 name: "BibuLM_1.0.5_amd64.AppImage".into(),
-                browser_download_url: "https://github.com/a/b/releases/download/v1.0.5/lin.AppImage".into(),
+                browser_download_url:
+                    "https://github.com/a/b/releases/download/v1.0.5/lin.AppImage".into(),
                 size: 100,
             },
             GhAsset {
                 name: "BibuLM_1.0.5_aarch64.dmg".into(),
-                browser_download_url: "https://github.com/a/b/releases/download/v1.0.5/mac.dmg".into(),
+                browser_download_url: "https://github.com/a/b/releases/download/v1.0.5/mac.dmg"
+                    .into(),
                 size: 100,
             },
         ];
@@ -1470,8 +1507,8 @@ mod tests {
                 Some(LinuxPackageKind::Rpm),
                 WindowsInstallKind::Nsis
             )
-                .unwrap()
-                .name,
+            .unwrap()
+            .name,
             "BibuLM-1.0.5-1.x86_64.rpm"
         );
         assert_eq!(
@@ -1482,8 +1519,8 @@ mod tests {
                 Some(LinuxPackageKind::Deb),
                 WindowsInstallKind::Nsis
             )
-                .unwrap()
-                .name,
+            .unwrap()
+            .name,
             "BibuLM_1.0.5_amd64.deb"
         );
         assert_eq!(
@@ -1516,8 +1553,8 @@ mod tests {
                 None,
                 WindowsInstallKind::Nsis
             )
-                .unwrap()
-                .name,
+            .unwrap()
+            .name,
             "BibuLM_1.0.5_aarch64.dmg"
         );
         assert!(

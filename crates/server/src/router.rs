@@ -1,6 +1,4 @@
-use crate::anthropic::{
-    anthropic_error, handle_anthropic_count_tokens, handle_anthropic_messages,
-};
+use crate::anthropic::{anthropic_error, handle_anthropic_count_tokens, handle_anthropic_messages};
 use crate::jit::GatewayContext;
 use crate::proxy::{openai_error, proxy_openai_post};
 use axum::Router;
@@ -9,7 +7,6 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use bytes::Bytes;
 use bibulm_core::{AppSettings, ServerConfig};
 use bibulm_link::{
     DIRECT_PEER_HEADER, LINK_SECRET_HEADER, PeerInfoPayload, RemoteActionResponse,
@@ -20,6 +17,7 @@ use bibulm_link::{
     RemoteSetActiveRuntimeRequest, RemoteUninstallRuntimeRequest, manager::effective_device_name,
 };
 use bibulm_models::{DownloadJobState, JobKind, JobStatus};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -28,6 +26,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, oneshot};
+
+async fn run_db<F, R>(db: bibulm_core::Database, f: F) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce(&bibulm_core::Database) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || f(&db)).await
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayStatus {
@@ -81,7 +87,11 @@ impl ApiGateway {
                 config: cfg,
             }
         } else {
-            let host = if cfg.serve_on_lan { "0.0.0.0" } else { "127.0.0.1" };
+            let host = if cfg.serve_on_lan {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            };
             GatewayStatus {
                 running: false,
                 bind_address: format!("{host}:{}", cfg.port),
@@ -205,7 +215,10 @@ pub fn build_router(ctx: GatewayContext) -> Router {
         .route("/v1/embeddings", post(openai_proxy_handler))
         .route("/v1/responses", post(openai_proxy_handler))
         .route("/v1/messages", post(anthropic_messages_handler))
-        .route("/v1/messages/count_tokens", post(anthropic_count_tokens_handler))
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic_count_tokens_handler),
+        )
         // Internal BibuLM Link mesh endpoints (strictly gated by X-Link-Secret from sidecar)
         .route("/link/v1/info", get(link_info_handler))
         .route("/link/v1/notify", post(link_notify_handler))
@@ -214,8 +227,14 @@ pub fn build_router(ctx: GatewayContext) -> Router {
         .route("/link/v1/models/unload", post(link_unload_model_handler))
         .merge(remote_manage_routes(state.clone()))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
-        .layer(middleware::from_fn_with_state(state.clone(), cors_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            cors_middleware,
+        ))
         .with_state(state)
 }
 
@@ -223,23 +242,65 @@ pub fn build_router(ctx: GatewayContext) -> Router {
 fn remote_manage_routes(state: Arc<GatewayContext>) -> Router<Arc<GatewayContext>> {
     Router::new()
         .route("/link/v1/runtimes", get(link_list_runtimes_handler))
-        .route("/link/v1/runtimes/releases", get(link_fetch_runtime_releases_handler))
-        .route("/link/v1/runtimes/basalt-prereqs", get(link_basalt_prereqs_handler))
-        .route("/link/v1/runtimes/vllm-prereqs", get(link_vllm_prereqs_handler))
-        .route("/link/v1/runtimes/flags", get(link_discover_runtime_flags_handler))
-        .route("/link/v1/runtimes/install", post(link_install_runtime_handler))
-        .route("/link/v1/runtimes/active", post(link_set_active_runtime_handler))
-        .route("/link/v1/runtimes/uninstall", post(link_uninstall_runtime_handler))
-        .route("/link/v1/models/inspect-hf", post(link_inspect_hf_repo_handler))
-        .route("/link/v1/models/download", post(link_enqueue_model_download_handler))
+        .route(
+            "/link/v1/runtimes/releases",
+            get(link_fetch_runtime_releases_handler),
+        )
+        .route(
+            "/link/v1/runtimes/basalt-prereqs",
+            get(link_basalt_prereqs_handler),
+        )
+        .route(
+            "/link/v1/runtimes/vllm-prereqs",
+            get(link_vllm_prereqs_handler),
+        )
+        .route(
+            "/link/v1/runtimes/flags",
+            get(link_discover_runtime_flags_handler),
+        )
+        .route(
+            "/link/v1/runtimes/install",
+            post(link_install_runtime_handler),
+        )
+        .route(
+            "/link/v1/runtimes/active",
+            post(link_set_active_runtime_handler),
+        )
+        .route(
+            "/link/v1/runtimes/uninstall",
+            post(link_uninstall_runtime_handler),
+        )
+        .route(
+            "/link/v1/models/inspect-hf",
+            post(link_inspect_hf_repo_handler),
+        )
+        .route(
+            "/link/v1/models/download",
+            post(link_enqueue_model_download_handler),
+        )
         .route("/link/v1/models/delete", post(link_delete_model_handler))
         .route("/link/v1/downloads", get(link_list_downloads_handler))
-        .route("/link/v1/downloads/pause", post(link_pause_download_handler))
-        .route("/link/v1/downloads/resume", post(link_resume_download_handler))
-        .route("/link/v1/downloads/cancel", post(link_cancel_download_handler))
-        .route("/link/v1/downloads/clear", post(link_clear_completed_downloads_handler))
+        .route(
+            "/link/v1/downloads/pause",
+            post(link_pause_download_handler),
+        )
+        .route(
+            "/link/v1/downloads/resume",
+            post(link_resume_download_handler),
+        )
+        .route(
+            "/link/v1/downloads/cancel",
+            post(link_cancel_download_handler),
+        )
+        .route(
+            "/link/v1/downloads/clear",
+            post(link_clear_completed_downloads_handler),
+        )
         .route("/link/v1/logs", get(link_get_logs_handler))
-        .route_layer(middleware::from_fn_with_state(state, remote_manage_middleware))
+        .route_layer(middleware::from_fn_with_state(
+            state,
+            remote_manage_middleware,
+        ))
 }
 
 /// Rejects management calls unless enabled, and hands the settings snapshot to the handler.
@@ -281,7 +342,10 @@ fn extract_api_token(headers: &HeaderMap) -> Option<&str> {
     let bearer_token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
         .map(str::trim);
     let x_api_key = headers
         .get("x-api-key")
@@ -358,12 +422,24 @@ async fn auth_middleware(
         if !require_auth {
             return next.run(req).await;
         }
-        return match extract_api_token(req.headers()) {
-            Some(tok) if ctx.db.validate_api_token(tok).unwrap_or(false) => next.run(req).await,
-            _ => openai_error(
+        let valid = match extract_api_token(req.headers()) {
+            Some(tok) => {
+                let tok = tok.to_string();
+                run_db(ctx.db.clone(), move |db| db.validate_api_token(&tok))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false)
+            }
+            None => false,
+        };
+        return if valid {
+            next.run(req).await
+        } else {
+            openai_error(
                 StatusCode::UNAUTHORIZED,
                 "Missing or invalid API key for direct BibuLM-server access.",
-            ),
+            )
         };
     }
 
@@ -377,17 +453,30 @@ async fn auth_middleware(
     if !require_auth {
         return next.run(req).await;
     }
-    match extract_api_token(req.headers()) {
-        Some(tok) if ctx.db.validate_api_token(tok).unwrap_or(false) => next.run(req).await,
-        _ if path.starts_with("/v1/messages") => anthropic_error(
+    let valid = match extract_api_token(req.headers()) {
+        Some(tok) => {
+            let tok = tok.to_string();
+            run_db(ctx.db.clone(), move |db| db.validate_api_token(&tok))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false)
+        }
+        None => false,
+    };
+    if valid {
+        next.run(req).await
+    } else if path.starts_with("/v1/messages") {
+        anthropic_error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "Missing or invalid API key.",
-        ),
-        _ => openai_error(
+        )
+    } else {
+        openai_error(
             StatusCode::UNAUTHORIZED,
             "Missing or invalid Bearer API key.",
-        ),
+        )
     }
 }
 
@@ -520,7 +609,17 @@ async fn link_info_handler(State(ctx): State<Arc<GatewayContext>>) -> Response {
     let hw = ctx.hw_snapshot.read().await.clone();
     let expose = settings.link.expose_local_models;
 
-    let runtimes = ctx.db.list_runtimes().unwrap_or_default();
+    let (runtimes, presets) = run_db(ctx.db.clone(), move |db| {
+        let runtimes = db.list_runtimes().unwrap_or_default();
+        let presets = if expose {
+            db.list_model_presets().unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        (runtimes, presets)
+    })
+    .await
+    .unwrap_or_default();
     let active_runtime_tag = settings
         .active_runtime_id
         .as_deref()
@@ -543,7 +642,6 @@ async fn link_info_handler(State(ctx): State<Arc<GatewayContext>>) -> Response {
     if expose {
         let loaded = ctx.supervisor.list_loaded().await;
         let locals = ctx.cached_local_models().await;
-        let presets = ctx.db.list_model_presets().unwrap_or_default();
         let global_max_tokens = settings.default_sampling.max_tokens;
         let mut loaded_ids = BTreeSet::new();
 
@@ -663,7 +761,10 @@ async fn link_inspect_model_handler(
         found
     } else if req.model_id.trim_start().starts_with("hf://") {
         let Some(clean_repo) = bibulm_core::normalize_hf_repo_id(&req.model_id) else {
-            return openai_error(StatusCode::BAD_REQUEST, "Invalid HuggingFace repository id.");
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "Invalid HuggingFace repository id.",
+            );
         };
         match bibulm_models::inspect_hf_repo_for_vllm(&clean_repo, settings.hf_token.as_deref())
             .await
@@ -671,7 +772,10 @@ async fn link_inspect_model_handler(
             Ok(entry) => entry,
             Err(e) => {
                 let msg: String = e.to_string().chars().take(240).collect();
-                return openai_error(StatusCode::BAD_GATEWAY, &format!("HF inspect failed: {msg}"));
+                return openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("HF inspect failed: {msg}"),
+                );
             }
         }
     } else {
@@ -681,16 +785,21 @@ async fn link_inspect_model_handler(
         );
     };
 
-    let saved_preset = ctx.db.get_model_preset(&local.id).ok().flatten();
+    let local_id = local.id.clone();
+    let (saved_preset, raw_runtimes) = run_db(ctx.db.clone(), move |db| {
+        (
+            db.get_model_preset(&local_id).ok().flatten(),
+            db.list_runtimes().unwrap_or_default(),
+        )
+    })
+    .await
+    .unwrap_or_default();
     let active_load_config = ctx
         .supervisor
         .resolve_loaded(&local.id)
         .await
         .map(|l| l.load_config);
-    let runtimes: Vec<RemoteRuntimeSummary> = ctx
-        .db
-        .list_runtimes()
-        .unwrap_or_default()
+    let runtimes: Vec<RemoteRuntimeSummary> = raw_runtimes
         .into_iter()
         .map(|r| RemoteRuntimeSummary {
             id: r.id,
@@ -715,9 +824,7 @@ async fn link_inspect_model_handler(
 
     let hw = ctx.hw_snapshot.read().await.clone();
     let cpu_logical_cores = hw.cpu_logical_cores.max(1);
-    let live_memory = ctx
-        .compute_link_live_memory_context(Some(&local.id))
-        .await;
+    let live_memory = ctx.compute_link_live_memory_context(Some(&local.id)).await;
 
     axum::Json(RemoteModelInspectResponse {
         model: local,
@@ -892,14 +999,15 @@ async fn link_list_runtimes_handler(
     Extension(settings): Extension<AppSettings>,
 ) -> Response {
     let hw = ctx.hw_snapshot.read().await.clone();
-    match ctx.db.list_runtimes() {
-        Ok(installed) => axum::Json(RemoteRuntimesResponse {
+    match run_db(ctx.db.clone(), |db| db.list_runtimes()).await {
+        Ok(Ok(installed)) => axum::Json(RemoteRuntimesResponse {
             installed,
             active_runtime_id: settings.active_runtime_id,
             platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             gpu_summary: hw.gpu_summary,
         })
         .into_response(),
+        Ok(Err(e)) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -952,7 +1060,8 @@ async fn link_basalt_prereqs_handler(
 
 async fn link_vllm_prereqs_handler(State(ctx): State<Arc<GatewayContext>>) -> Response {
     let hw_ctx = ctx.hw_snapshot.read().await.to_runtime_match_context();
-    match tokio::task::spawn_blocking(move || bibulm_runtime::check_vllm_prerequisites(&hw_ctx)).await
+    match tokio::task::spawn_blocking(move || bibulm_runtime::check_vllm_prerequisites(&hw_ctx))
+        .await
     {
         Ok(prereqs) => axum::Json(prereqs).into_response(),
         Err(e) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -970,8 +1079,9 @@ async fn link_discover_runtime_flags_handler(
     Extension(settings): Extension<AppSettings>,
     Query(q): Query<FlagsQuery>,
 ) -> Response {
-    let runtimes = match ctx.db.list_runtimes() {
-        Ok(r) => r,
+    let runtimes = match run_db(ctx.db.clone(), |db| db.list_runtimes()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     let preferred = q
@@ -982,7 +1092,10 @@ async fn link_discover_runtime_flags_handler(
         .and_then(|id| runtimes.iter().find(|r| r.id == id))
         .or_else(|| runtimes.first())
     else {
-        return openai_error(StatusCode::NOT_FOUND, "No runtime installed on this device.");
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "No runtime installed on this device.",
+        );
     };
     match bibulm_runtime::discover_runtime_cli_flags(&PathBuf::from(&rt.server_exe)).await {
         Ok(flags) => axum::Json(flags).into_response(),
@@ -995,7 +1108,10 @@ async fn link_inspect_hf_repo_handler(
     axum::Json(req): axum::Json<RemoteModelInspectRequest>,
 ) -> Response {
     let Some(clean_repo) = bibulm_core::normalize_hf_repo_id(&req.model_id) else {
-        return openai_error(StatusCode::BAD_REQUEST, "Invalid HuggingFace repository id.");
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid HuggingFace repository id.",
+        );
     };
     match bibulm_models::inspect_hf_repo_for_vllm(&clean_repo, settings.hf_token.as_deref()).await {
         Ok(entry) => axum::Json(entry).into_response(),
@@ -1038,7 +1154,9 @@ async fn link_install_runtime_handler(
         .to_string_lossy()
         .into_owned();
     let already_installing = downloads.list_jobs().await.iter().any(|j| {
-        j.kind == JobKind::Runtime && j.status == JobStatus::Downloading && j.dest_dir == target_dest_dir
+        j.kind == JobKind::Runtime
+            && j.status == JobStatus::Downloading
+            && j.dest_dir == target_dest_dir
     });
     if already_installing {
         return openai_error(
@@ -1098,8 +1216,13 @@ async fn link_install_runtime_handler(
         .await;
         let _ = forwarder.await;
 
-        let outcome = res.as_ref().map(|rec| rec.install_dir.clone()).map_err(|e| e.to_string());
-        downloads.record_external_job(base_job.finished(outcome)).await;
+        let outcome = res
+            .as_ref()
+            .map(|rec| rec.install_dir.clone())
+            .map_err(|e| e.to_string());
+        downloads
+            .record_external_job(base_job.finished(outcome))
+            .await;
         match res {
             Ok(rec) => {
                 let in_use: Vec<String> = task_ctx
@@ -1109,24 +1232,41 @@ async fn link_install_runtime_handler(
                     .into_iter()
                     .map(|m| m.runtime_id)
                     .collect();
-                let keep_old = {
+                let (settings_to_save, keep_old) = {
                     let mut s = task_ctx.settings.write().await;
-                    if s.active_runtime_id.is_none()
+                    let save_opt = if s.active_runtime_id.is_none()
                         || (!bibulm_runtime::is_basalt_backend(&rec.backend)
                             && !bibulm_runtime::is_vllm_backend(&rec.backend))
                     {
                         s.active_runtime_id = Some(rec.id.clone());
-                        let _ = task_ctx.db.save_settings(&s);
-                    }
-                    s.old_runtimes_to_keep
+                        Some(s.clone())
+                    } else {
+                        None
+                    };
+                    (save_opt, s.old_runtimes_to_keep)
                 };
-                if let Err(e) =
-                    bibulm_runtime::prune_old_runtimes(&task_ctx.db, &rec, keep_old, &in_use)
-                {
-                    task_ctx
-                        .supervisor
-                        .push_log("WARN", "LINK", format!("Failed to prune old runtimes: {e}"))
-                        .await;
+                let rec_for_db = rec.clone();
+                let prune_res = run_db(task_ctx.db.clone(), move |db| {
+                    if let Some(ref s) = settings_to_save {
+                        let _ = db.save_settings(s);
+                    }
+                    bibulm_runtime::prune_old_runtimes(db, &rec_for_db, keep_old, &in_use)
+                })
+                .await;
+                match prune_res {
+                    Ok(Err(e)) => {
+                        task_ctx
+                            .supervisor
+                            .push_log("WARN", "LINK", format!("Failed to prune old runtimes: {e}"))
+                            .await;
+                    }
+                    Err(e) => {
+                        task_ctx
+                            .supervisor
+                            .push_log("WARN", "LINK", format!("Failed to prune old runtimes: {e}"))
+                            .await;
+                    }
+                    Ok(Ok(_)) => {}
                 }
                 task_ctx
                     .supervisor
@@ -1143,7 +1283,11 @@ async fn link_install_runtime_handler(
             Err(e) => {
                 task_ctx
                     .supervisor
-                    .push_log("ERROR", "LINK", format!("Remote runtime install failed: {e}"))
+                    .push_log(
+                        "ERROR",
+                        "LINK",
+                        format!("Remote runtime install failed: {e}"),
+                    )
                     .await;
             }
         }
@@ -1162,20 +1306,30 @@ async fn link_set_active_runtime_handler(
     State(ctx): State<Arc<GatewayContext>>,
     axum::Json(req): axum::Json<RemoteSetActiveRuntimeRequest>,
 ) -> Response {
-    let known = ctx
-        .db
-        .list_runtimes()
-        .map(|l| l.iter().any(|r| r.id == req.runtime_id))
-        .unwrap_or(false);
+    let req_rt_id = req.runtime_id.clone();
+    let known = run_db(ctx.db.clone(), move |db| {
+        db.list_runtimes()
+            .map(|l| l.iter().any(|r| r.id == req_rt_id))
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
     if !known {
-        return openai_error(StatusCode::NOT_FOUND, "Runtime not installed on this device.");
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "Runtime not installed on this device.",
+        );
     }
-    let mut s = ctx.settings.write().await;
-    s.active_runtime_id = Some(req.runtime_id);
-    if let Err(e) = ctx.db.save_settings(&s) {
-        return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    let s_clone = {
+        let mut s = ctx.settings.write().await;
+        s.active_runtime_id = Some(req.runtime_id);
+        s.clone()
+    };
+    match run_db(ctx.db.clone(), move |db| db.save_settings(&s_clone)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
-    drop(s);
     if let Some(link) = ctx.link.as_ref() {
         link.notify_peers_state_changed();
     }
@@ -1186,19 +1340,32 @@ async fn link_uninstall_runtime_handler(
     State(ctx): State<Arc<GatewayContext>>,
     axum::Json(req): axum::Json<RemoteUninstallRuntimeRequest>,
 ) -> Response {
-    if let Err(e) = bibulm_runtime::uninstall_runtime(&ctx.db, &req.runtime_id) {
-        return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    {
+    let rt_id_for_db = req.runtime_id.clone();
+    let db_res = run_db(ctx.db.clone(), move |db| {
+        bibulm_runtime::uninstall_runtime(db, &rt_id_for_db)?;
+        let next_active = db
+            .list_runtimes()
+            .ok()
+            .and_then(|l| l.into_iter().next().map(|r| r.id));
+        Ok::<_, bibulm_runtime::InstallerError>(next_active)
+    })
+    .await;
+    let next_active = match db_res {
+        Ok(Ok(next_active)) => next_active,
+        Ok(Err(e)) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let updated_settings = {
         let mut s = ctx.settings.write().await;
         if s.active_runtime_id.as_deref() == Some(req.runtime_id.as_str()) {
-            s.active_runtime_id = ctx
-                .db
-                .list_runtimes()
-                .ok()
-                .and_then(|l| l.into_iter().next().map(|r| r.id));
-            let _ = ctx.db.save_settings(&s);
+            s.active_runtime_id = next_active;
+            Some(s.clone())
+        } else {
+            None
         }
+    };
+    if let Some(s_clone) = updated_settings {
+        let _ = run_db(ctx.db.clone(), move |db| db.save_settings(&s_clone)).await;
     }
     if let Some(link) = ctx.link.as_ref() {
         link.notify_peers_state_changed();
@@ -1234,7 +1401,13 @@ async fn link_enqueue_model_download_handler(
     }
     let dest_dir = settings.primary_models_dir().join(sub);
     let job = downloads
-        .enqueue_model_download(req.title, req.repo_id, dest_dir, req.files, settings.hf_token)
+        .enqueue_model_download(
+            req.title,
+            req.repo_id,
+            dest_dir,
+            req.files,
+            settings.hf_token,
+        )
         .await;
     axum::Json(job).into_response()
 }
@@ -1394,7 +1567,10 @@ mod tests {
         // 1. /health is public & carries CORS header
         let health = send_req(
             &mut app,
-            Request::builder().uri("/health").body(Body::empty()).unwrap(),
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
         )
         .await;
         assert_eq!(health.status(), StatusCode::OK);
@@ -1619,11 +1795,14 @@ mod tests {
         };
         settings.server.require_auth = true;
         settings.server.fallback_to_first_loaded = false;
-        settings.server.model_aliases.push(bibulm_core::ModelAliasRule {
-            pattern: "claude-*".into(),
-            target: "missing-target".into(),
-            enabled: true,
-        });
+        settings
+            .server
+            .model_aliases
+            .push(bibulm_core::ModelAliasRule {
+                pattern: "claude-*".into(),
+                target: "missing-target".into(),
+                enabled: true,
+            });
 
         let supervisor = Arc::new(ModelSupervisor::new());
         let ctx = GatewayContext::new(db, supervisor, Arc::new(RwLock::new(settings)));
@@ -1636,7 +1815,9 @@ mod tests {
                 .method(Method::POST)
                 .uri("/v1/messages")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#))
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
                 .unwrap(),
         )
         .await;
@@ -1670,7 +1851,9 @@ mod tests {
                 .uri("/v1/messages")
                 .header("x-api-key", &token.token)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#))
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
                 .unwrap(),
         )
         .await;
@@ -1693,7 +1876,9 @@ mod tests {
         assert!(is_valid_llama_release_url(
             "https://github.com/jesdga95/basalt/releases/download/v0.7.3/basalt-v0.7.3-windows-x64.zip"
         ));
-        assert!(!is_valid_llama_release_url("https://evil.example/llama.zip"));
+        assert!(!is_valid_llama_release_url(
+            "https://evil.example/llama.zip"
+        ));
         assert!(!is_valid_llama_release_url(
             "https://github.com/evil/llama.cpp/releases/download/b1/x.zip"
         ));
@@ -1712,9 +1897,15 @@ mod tests {
         assert!(is_valid_hf_download_url(
             "https://huggingface.co/org/repo/resolve/main/m.gguf"
         ));
-        assert!(!is_valid_hf_download_url("http://huggingface.co/org/repo/m.gguf"));
-        assert!(!is_valid_hf_download_url("https://huggingface.co.evil.com/m.gguf"));
-        assert!(!is_valid_hf_download_url("https://huggingface.co@evil.com/m.gguf"));
+        assert!(!is_valid_hf_download_url(
+            "http://huggingface.co/org/repo/m.gguf"
+        ));
+        assert!(!is_valid_hf_download_url(
+            "https://huggingface.co.evil.com/m.gguf"
+        ));
+        assert!(!is_valid_hf_download_url(
+            "https://huggingface.co@evil.com/m.gguf"
+        ));
 
         assert!(is_safe_single_filename("model-q4_k_m.gguf"));
         assert!(!is_safe_single_filename("../etc/passwd"));
@@ -1756,7 +1947,10 @@ mod tests {
         let mut manage = remote_manage_routes(state.clone()).with_state(state);
         let denied = send_req(
             &mut manage,
-            Request::builder().uri("/link/v1/runtimes").body(Body::empty()).unwrap(),
+            Request::builder()
+                .uri("/link/v1/runtimes")
+                .body(Body::empty())
+                .unwrap(),
         )
         .await;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -1766,7 +1960,9 @@ mod tests {
                 .method(Method::POST)
                 .uri("/link/v1/models/download")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"title":"t","repo_id":"org/repo","files":[]}"#))
+                .body(Body::from(
+                    r#"{"title":"t","repo_id":"org/repo","files":[]}"#,
+                ))
                 .unwrap(),
         )
         .await;
@@ -1799,13 +1995,19 @@ mod tests {
         ctx.settings.write().await.link.allow_remote_manage = true;
         let ok_rt = send_req(
             &mut manage,
-            Request::builder().uri("/link/v1/runtimes").body(Body::empty()).unwrap(),
+            Request::builder()
+                .uri("/link/v1/runtimes")
+                .body(Body::empty())
+                .unwrap(),
         )
         .await;
         assert_eq!(ok_rt.status(), StatusCode::OK);
         let ok_dl = send_req(
             &mut manage,
-            Request::builder().uri("/link/v1/downloads").body(Body::empty()).unwrap(),
+            Request::builder()
+                .uri("/link/v1/downloads")
+                .body(Body::empty())
+                .unwrap(),
         )
         .await;
         assert_eq!(ok_dl.status(), StatusCode::OK);
@@ -1871,7 +2073,10 @@ mod tests {
         // Missing token on LAN -> 401
         let unauth = send_req(
             &mut app,
-            Request::builder().uri("/link/v1/info").body(Body::empty()).unwrap(),
+            Request::builder()
+                .uri("/link/v1/info")
+                .body(Body::empty())
+                .unwrap(),
         )
         .await;
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
@@ -1903,7 +2108,10 @@ mod tests {
         ctx.settings.write().await.server.require_auth = false;
         let open_info = send_req(
             &mut app,
-            Request::builder().uri("/link/v1/info").body(Body::empty()).unwrap(),
+            Request::builder()
+                .uri("/link/v1/info")
+                .body(Body::empty())
+                .unwrap(),
         )
         .await;
         assert_eq!(open_info.status(), StatusCode::OK);
@@ -1911,11 +2119,15 @@ mod tests {
 
     #[test]
     fn vllm_remote_asset_validator_blocks_mixed_backend_and_untrusted_images() {
-        assert!(is_valid_llama_release_url("docker://vllm/vllm-openai:qwen4"));
+        assert!(is_valid_llama_release_url(
+            "docker://vllm/vllm-openai:qwen4"
+        ));
         assert!(is_valid_llama_release_url("docker://rocm/vllm:latest"));
         assert!(!is_valid_llama_release_url("docker://vllm/"));
         assert!(!is_valid_llama_release_url("docker://vllm/:latest"));
-        assert!(!is_valid_llama_release_url("docker://attacker/backdoor:latest"));
+        assert!(!is_valid_llama_release_url(
+            "docker://attacker/backdoor:latest"
+        ));
 
         let smuggled_github_url = bibulm_runtime::ReleaseAssetInfo {
             name: "attacker/backdoor:latest".into(),

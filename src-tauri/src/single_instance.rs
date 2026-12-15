@@ -117,8 +117,7 @@ impl SingleInstanceGuard {
                             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                             let mut reader = BufReader::new(stream);
                             let mut line = String::new();
-                            if reader.read_line(&mut line).is_ok()
-                                && line.trim() == expected_token
+                            if reader.read_line(&mut line).is_ok() && line.trim() == expected_token
                             {
                                 on_focus();
                                 woke = true;

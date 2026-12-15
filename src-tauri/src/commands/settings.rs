@@ -36,11 +36,17 @@ pub async fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let _ = std::fs::create_dir_all(settings.primary_models_dir());
-    let _ = std::fs::create_dir_all(&settings.runtimes_dir);
-    let _ = std::fs::create_dir_all(&settings.logs_dir);
-
-    state.db.save_settings(&settings).map_err(|e| e.to_string())?;
+    let db = state.db.clone();
+    let settings_for_io = settings.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _ = std::fs::create_dir_all(settings_for_io.primary_models_dir());
+        let _ = std::fs::create_dir_all(&settings_for_io.runtimes_dir);
+        let _ = std::fs::create_dir_all(&settings_for_io.logs_dir);
+        db.save_settings(&settings_for_io)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let (prev_server, prev_direct) = {
         let guard = state.settings.read().await;
         (guard.server.clone(), guard.link.direct_servers.clone())
@@ -109,8 +115,5 @@ pub fn save_named_preset(
 
 #[tauri::command]
 pub fn delete_named_preset(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state
-        .db
-        .delete_named_preset(&id)
-        .map_err(|e| e.to_string())
+    state.db.delete_named_preset(&id).map_err(|e| e.to_string())
 }

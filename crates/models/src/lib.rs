@@ -1,6 +1,8 @@
 //! HuggingFace Hub GGUF search, quantization/fit inspection,
 //! resumable multi-part downloader, and local model library scanner.
 
+#![forbid(unsafe_code)]
+
 pub mod downloader;
 pub mod hf_client;
 pub mod library;

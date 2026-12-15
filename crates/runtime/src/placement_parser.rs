@@ -140,11 +140,7 @@ pub fn parse_placement_line(report: &mut MemoryPlacementReport, raw_line: &str) 
     changed
 }
 
-fn parse_vllm_placement_line(
-    report: &mut MemoryPlacementReport,
-    line: &str,
-    lower: &str,
-) -> bool {
+fn parse_vllm_placement_line(report: &mut MemoryPlacementReport, line: &str, lower: &str) -> bool {
     let is_rocm = lower.contains("rocm") || lower.contains("hip");
     let (model_backend, kv_backend, graph_backend) = if is_rocm {
         ("ROCM", "ROCM_KV", "ROCM_GRAPH")
@@ -191,7 +187,10 @@ fn parse_vllm_placement_line(
         );
     }
     if lower.contains("cpu offload")
-        && (lower.contains("gib") || lower.contains("gb") || lower.contains("mib") || lower.contains("mb"))
+        && (lower.contains("gib")
+            || lower.contains("gb")
+            || lower.contains("mib")
+            || lower.contains("mb"))
         && let Some(mib) = parse_labelled_mib(line, "cpu offload:")
             .or_else(|| parse_labelled_mib(line, "cpu offload"))
         && mib > 0.0
@@ -224,10 +223,8 @@ fn parse_basalt_placed_line(line: &str) -> Option<BufferAllocation> {
         (s, 1024.0)
     } else if let Some(s) = low_size.strip_suffix("mib") {
         (s, 1.0)
-    } else if let Some(s) = low_size.strip_suffix("mb") {
-        (s, 1.0)
     } else {
-        return None;
+        (low_size.strip_suffix("mb")?, 1.0)
     };
     let size_mib = num_str.parse::<f64>().ok()? * mult;
 

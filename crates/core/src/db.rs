@@ -1,4 +1,6 @@
-use crate::secrets::{decrypt_secret, encrypt_secret, mask_api_token, sha256_hex};
+use crate::secrets::{
+    decrypt_secret, mask_api_token, sha256_hex, try_encrypt_secret, zeroize_secret,
+};
 use crate::{AppSettings, LoadConfig, MemoryPlacementReport};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,8 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("Database mutex poisoned")]
     LockPoisoned,
+    #[error("Secret encryption failed: {0}")]
+    SecretEncryption(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,14 +275,20 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stored = settings.clone();
         if let Some(tok) = stored.hf_token.as_mut() {
-            *tok = encrypt_secret(tok);
+            let enc = try_encrypt_secret(tok).map_err(DbError::SecretEncryption)?;
+            zeroize_secret(tok);
+            *tok = enc;
         }
         if let Some(tok) = stored.github_token.as_mut() {
-            *tok = encrypt_secret(tok);
+            let enc = try_encrypt_secret(tok).map_err(DbError::SecretEncryption)?;
+            zeroize_secret(tok);
+            *tok = enc;
         }
         for srv in &mut stored.link.direct_servers {
             if let Some(key) = srv.api_key.as_mut() {
-                *key = encrypt_secret(key);
+                let enc = try_encrypt_secret(key).map_err(DbError::SecretEncryption)?;
+                zeroize_secret(key);
+                *key = enc;
             }
         }
         let json = serde_json::to_string(&stored)?;
@@ -308,7 +318,9 @@ impl Database {
         }
     }
 
-    pub fn list_model_presets(&self) -> Result<std::collections::HashMap<String, LoadConfig>, DbError> {
+    pub fn list_model_presets(
+        &self,
+    ) -> Result<std::collections::HashMap<String, LoadConfig>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare("SELECT model_id, config_json FROM model_presets")?;
         let rows = stmt.query_map([], |r| {
@@ -340,7 +352,10 @@ impl Database {
 
     // --- Named Presets ---
 
-    pub fn list_named_presets(&self, kind: Option<&str>) -> Result<Vec<NamedPresetRecord>, DbError> {
+    pub fn list_named_presets(
+        &self,
+        kind: Option<&str>,
+    ) -> Result<Vec<NamedPresetRecord>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut out = Vec::new();
         if let Some(k) = kind {
@@ -413,10 +428,7 @@ impl Database {
     pub fn create_api_token(&self, name: &str) -> Result<ApiTokenRecord, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let id = Uuid::new_v4().to_string();
-        let raw_token = format!(
-            "rs-{}",
-            Uuid::new_v4().to_string().replace('-', "")
-        );
+        let raw_token = format!("rs-{}", Uuid::new_v4().to_string().replace('-', ""));
         let token_hash = sha256_hex(&raw_token);
         let masked = mask_api_token(&raw_token);
         let created_at = crate::utc_now_rfc3339();
@@ -812,7 +824,10 @@ mod tests {
         cfg.moe_offload = MoeOffloadMode::FirstNLayersExpertsCpu(12);
         db.save_model_preset("test-model", &cfg).unwrap();
         let loaded = db.get_model_preset("test-model").unwrap().unwrap();
-        assert_eq!(loaded.moe_offload, MoeOffloadMode::FirstNLayersExpertsCpu(12));
+        assert_eq!(
+            loaded.moe_offload,
+            MoeOffloadMode::FirstNLayersExpertsCpu(12)
+        );
 
         let tok = db.create_api_token("IDE").unwrap();
         assert!(tok.token.starts_with("rs-"));
@@ -874,6 +889,9 @@ mod tests {
         db.upsert_download(&dl).unwrap();
         let dls = db.list_downloads().unwrap();
         assert_eq!(dls.len(), 1);
-        assert_eq!(dls[0].files_json.as_deref(), Some("[{\"file_name\":\"m.gguf\"}]"));
+        assert_eq!(
+            dls[0].files_json.as_deref(),
+            Some("[{\"file_name\":\"m.gguf\"}]")
+        );
     }
 }

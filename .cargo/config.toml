@@ -1,0 +1,4 @@
+[build]
+jobs = "default"
+# Parallel compiler frontend (~33% faster builds, requires nightly Rust):
+# rustflags = ["-Z", "threads=8"]

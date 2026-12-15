@@ -180,9 +180,8 @@ pub fn check_vllm_prerequisites(hw: &HardwareMatchContext) -> VllmPrerequisites 
 
     // On Windows/WSL2 Docker Desktop, `--gpus all` works natively via WSL2 CDI even when
     // `docker info .Runtimes` does not explicitly list `"nvidia"`.
-    let nvidia_gpu_ready = docker_running
-        && hw.has_nvidia
-        && (has_nvidia_runtime || cfg!(target_os = "windows"));
+    let nvidia_gpu_ready =
+        docker_running && hw.has_nvidia && (has_nvidia_runtime || cfg!(target_os = "windows"));
     let rocm_gpu_ready = docker_running
         && hw.has_amd_gpu
         && cfg!(target_os = "linux")
@@ -239,10 +238,7 @@ fn is_safe_dind_mount(m: &DockerMountInfo) -> bool {
 fn extract_container_id_from_proc_line(line: &str) -> Option<String> {
     for marker in ["/docker/containers/", "/containers/"] {
         if let Some((_, rest)) = line.split_once(marker) {
-            let cand: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_hexdigit())
-                .collect();
+            let cand: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
             if cand.len() >= 12 {
                 return Some(cand);
             }
@@ -577,7 +573,13 @@ fn build_vllm_tag_variants(
     let clean_tag = tag.trim();
     let safe_id_tag: String = clean_tag
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let cuda_image = format!("vllm/vllm-openai:{clean_tag}");
     let rocm_image = format!("vllm/vllm-openai-rocm:{clean_tag}");
@@ -649,9 +651,9 @@ pub fn is_valid_docker_image_ref(image: &str) -> bool {
         && !trimmed.ends_with(':')
         && !trimmed.contains("//")
         && !trimmed.contains("..")
-        && trimmed.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '.' | '_' | '-' | '@')
-        })
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '.' | '_' | '-' | '@'))
 }
 
 /// Validates that an image reference belongs to the official `vllm/` or `rocm/vllm` namespaces.
@@ -878,7 +880,10 @@ pub async fn inspect_docker_image_size(image: &str) -> Option<u64> {
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 fn is_valid_gpu_device_spec(dev: &str) -> bool {
@@ -894,7 +899,9 @@ fn scalar_from_config_or_extra(config: &LoadConfig, keys: &[&str]) -> Option<Str
     for k in keys {
         if let Some(val) = config.cli_flags.get(*k) {
             match val {
-                CliFlagValue::Value(s) if !s.trim().is_empty() => return Some(s.trim().to_string()),
+                CliFlagValue::Value(s) if !s.trim().is_empty() => {
+                    return Some(s.trim().to_string());
+                }
                 CliFlagValue::MultiArg(xs) | CliFlagValue::Repeatable(xs) => {
                     if let Some(first) = xs.iter().find(|s| !s.trim().is_empty()) {
                         return Some(first.trim().to_string());
@@ -992,7 +999,9 @@ pub fn build_vllm_docker_run_plan(
 ) -> Result<DockerLaunchPlan, String> {
     let clean_image = image.trim();
     if !is_valid_docker_image_ref(clean_image) {
-        return Err(format!("Invalid vLLM Docker image reference: '{clean_image}'"));
+        return Err(format!(
+            "Invalid vLLM Docker image reference: '{clean_image}'"
+        ));
     }
 
     let explicit_devices: Vec<String> = config
@@ -1009,7 +1018,13 @@ pub fn build_vllm_docker_run_plan(
 
     let slug: String = model_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .take(28)
         .collect();
     let short_uid = &Uuid::new_v4().to_string()[..6];
@@ -1044,19 +1059,18 @@ pub fn build_vllm_docker_run_plan(
         ]);
         if !explicit_devices.is_empty() {
             docker_args.push("-e".to_string());
-            docker_args.push(format!("HIP_VISIBLE_DEVICES={}", explicit_devices.join(",")));
-        } else if !multi_gpu_requested
-            && let Some(mg) = config.main_gpu
-        {
+            docker_args.push(format!(
+                "HIP_VISIBLE_DEVICES={}",
+                explicit_devices.join(",")
+            ));
+        } else if !multi_gpu_requested && let Some(mg) = config.main_gpu {
             docker_args.push("-e".to_string());
             docker_args.push(format!("HIP_VISIBLE_DEVICES={mg}"));
         }
     } else if !explicit_devices.is_empty() {
         docker_args.push("--gpus".to_string());
         docker_args.push(format!("device={}", explicit_devices.join(",")));
-    } else if !multi_gpu_requested
-        && let Some(mg) = config.main_gpu
-    {
+    } else if !multi_gpu_requested && let Some(mg) = config.main_gpu {
         docker_args.push("--gpus".to_string());
         docker_args.push(format!("device={mg}"));
     } else {

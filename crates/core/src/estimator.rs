@@ -99,13 +99,13 @@ fn layer_uses_swa(meta: &GgufMetadata, il: usize) -> bool {
             .unwrap_or(false);
     }
     if let Some(pat) = meta.sliding_window_pattern_interval {
-        return pat == 0 || (il + 1) % (pat as usize) != 0;
+        return pat == 0 || !(il + 1).is_multiple_of(pat as usize);
     }
     // Architecture-specific interleaved SWA defaults used by llama.cpp when pattern key is omitted.
     match meta.architecture.as_deref() {
-        Some("gemma2" | "gpt-oss" | "gptoss") => (il + 1) % 2 != 0,
-        Some("gemma3" | "gemma3n") => (il + 1) % 6 != 0,
-        Some("cohere2") => (il + 1) % 4 != 0,
+        Some("gemma2" | "gpt-oss" | "gptoss") => !(il + 1).is_multiple_of(2),
+        Some("gemma3" | "gemma3n") => !(il + 1).is_multiple_of(6),
+        Some("cohere2") => !(il + 1).is_multiple_of(4),
         _ => true,
     }
 }
@@ -196,7 +196,8 @@ pub fn estimate_kv_cache_bytes(meta: &GgufMetadata, config: &LoadConfig) -> f64 
         let has_indexer_meta = meta.attention_indexer_key_length.is_some_and(|k| k > 0)
             || meta.attention_indexer_kpool.is_some_and(|kp| kp > 1);
         let uses_indexer = if has_explicit_layers {
-            meta.attention_indexer_source_layers.contains(&(layer_idx as u32))
+            meta.attention_indexer_source_layers
+                .contains(&(layer_idx as u32))
         } else {
             has_indexer_meta && !is_swa
         };
@@ -286,7 +287,8 @@ pub fn estimate_kv_cache_bytes(meta: &GgufMetadata, config: &LoadConfig) -> f64 
                 (il + 1) % interval_usize == 0
             };
             if is_attn {
-                total_bytes += attn_layer_bytes(Some(il), default_kv_heads, layer_uses_swa(meta, il));
+                total_bytes +=
+                    attn_layer_bytes(Some(il), default_kv_heads, layer_uses_swa(meta, il));
             } else {
                 total_bytes += per_ssm_layer_bytes;
             }
@@ -679,13 +681,7 @@ pub fn estimate_memory_usage_with_sizes(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
     if is_basalt {
-        return estimate_basalt_memory_usage(
-            meta,
-            config,
-            live_ctx,
-            guardrail,
-            mmproj_size_bytes,
-        );
+        return estimate_basalt_memory_usage(meta, config, live_ctx, guardrail, mmproj_size_bytes);
     }
     if is_vllm_load_config(meta, config) {
         return estimate_vllm_memory_usage(
@@ -780,7 +776,12 @@ pub fn estimate_memory_usage_with_sizes(
         } else {
             let total_fallback = meta.total_size_bytes as f64;
             let ratio = (ngl as f64) / (total_layers as f64);
-            (total_fallback * ratio, total_fallback * (1.0 - ratio), 0.0, 0.0)
+            (
+                total_fallback * ratio,
+                total_fallback * (1.0 - ratio),
+                0.0,
+                0.0,
+            )
         };
 
     // MTP heads / Speculative draft model accounting
@@ -790,7 +791,12 @@ pub fn estimate_memory_usage_with_sizes(
     } else if meta.has_mtp {
         // Fallback estimate (~1 transformer block) if GGUF declared nextn_predict_layers without distinct tensors
         let avg_layer_mib = if !meta.tensor_summary.per_layer_hot_bytes.is_empty() {
-            let sum: u64 = meta.tensor_summary.per_layer_hot_bytes.values().copied().sum();
+            let sum: u64 = meta
+                .tensor_summary
+                .per_layer_hot_bytes
+                .values()
+                .copied()
+                .sum();
             (sum as f64 / meta.tensor_summary.per_layer_hot_bytes.len() as f64) / MIB
         } else {
             0.0
@@ -930,9 +936,11 @@ pub fn estimate_memory_usage_with_sizes(
         };
         match auto_fit_moe_with_sizes(meta, config, avail_vram_mib, headroom, mmproj_size_bytes) {
             MoeOffloadMode::FirstNLayersExpertsCpu(n) => Some(n),
-            MoeOffloadMode::AllExpertsCpu => {
-                Some(meta.tensor_summary.routed_expert_layer_count().max(total_layers))
-            }
+            MoeOffloadMode::AllExpertsCpu => Some(
+                meta.tensor_summary
+                    .routed_expert_layer_count()
+                    .max(total_layers),
+            ),
             _ => Some(0),
         }
     } else {
@@ -955,12 +963,8 @@ pub fn estimate_memory_usage_with_sizes(
         FitVerdict::PartialOffload
     };
 
-    let guardrail_warning = evaluate_guardrail_warning(
-        guardrail,
-        &live_ctx,
-        total_vram_mib,
-        total_ram_mib,
-    );
+    let guardrail_warning =
+        evaluate_guardrail_warning(guardrail, &live_ctx, total_vram_mib, total_ram_mib);
 
     MemoryEstimate {
         weights_vram_mib,
@@ -1120,8 +1124,9 @@ fn estimate_basalt_memory_usage(
     let compute_ram_mib = 180.0;
 
     let total_experts_mib = meta.tensor_summary.total_routed_expert_bytes() as f64 / MIB;
-    let vram_for_experts =
-        (avail_vram_mib - (dense_vram_mib + mtp_vram_mib + kv_vram_mib + compute_vram_mib)).max(0.0);
+    let vram_for_experts = (avail_vram_mib
+        - (dense_vram_mib + mtp_vram_mib + kv_vram_mib + compute_vram_mib))
+        .max(0.0);
     let moe_experts_vram_mib = total_experts_mib.min(vram_for_experts);
     let moe_experts_ram_mib = (total_experts_mib - moe_experts_vram_mib).max(0.0);
 
@@ -1175,12 +1180,8 @@ fn estimate_basalt_memory_usage(
         FitVerdict::FullGpu
     };
 
-    let guardrail_warning = evaluate_guardrail_warning(
-        guardrail,
-        &live_ctx,
-        total_vram_mib,
-        total_ram_mib,
-    );
+    let guardrail_warning =
+        evaluate_guardrail_warning(guardrail, &live_ctx, total_vram_mib, total_ram_mib);
 
     MemoryEstimate {
         weights_vram_mib,
@@ -1211,16 +1212,27 @@ fn estimate_basalt_memory_usage(
 }
 
 fn vllm_flag_bool(config: &LoadConfig, tokens: &[&str], flag: &str) -> bool {
-    matches!(config.cli_flags.get(flag), Some(CliFlagValue::Flag(true)))
-        || tokens.contains(&flag)
+    matches!(config.cli_flags.get(flag), Some(CliFlagValue::Flag(true))) || tokens.contains(&flag)
 }
 
-fn vllm_flag_scalar<'a>(config: &'a LoadConfig, tokens: &[&'a str], keys: &[&str]) -> Option<&'a str> {
+fn vllm_flag_scalar<'a>(
+    config: &'a LoadConfig,
+    tokens: &[&'a str],
+    keys: &[&str],
+) -> Option<&'a str> {
     cli_flag_scalar(config, keys).or_else(|| extra_flag_last_value(tokens, keys))
 }
 
-fn estimate_vllm_weight_scale(meta: &GgufMetadata, quant_flag: Option<&str>, dtype_flag: Option<&str>) -> f64 {
-    let existing_q = meta.quantization.as_deref().unwrap_or("").to_ascii_uppercase();
+fn estimate_vllm_weight_scale(
+    meta: &GgufMetadata,
+    quant_flag: Option<&str>,
+    dtype_flag: Option<&str>,
+) -> f64 {
+    let existing_q = meta
+        .quantization
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_uppercase();
     let already_quantized = existing_q.contains("FP8")
         || existing_q.contains("FP4")
         || existing_q.contains("AWQ")
@@ -1235,7 +1247,12 @@ fn estimate_vllm_weight_scale(meta: &GgufMetadata, quant_flag: Option<&str>, dty
         if q.contains("fp8") || q == "fbgemm_fp8" || q == "torchao" {
             return 0.5;
         }
-        if q.contains("bitsandbytes") || q.contains("awq") || q.contains("gptq") || q.contains("fp4") || q.contains("mxfp4") {
+        if q.contains("bitsandbytes")
+            || q.contains("awq")
+            || q.contains("gptq")
+            || q.contains("fp4")
+            || q.contains("mxfp4")
+        {
             return 0.28;
         }
     }
@@ -1361,8 +1378,8 @@ fn estimate_vllm_memory_usage(
 
     // Speculative decoding / MTP head accounting
     let spec_raw = vllm_flag_scalar(config, &tokens, &["--speculative-config"]);
-    let spec_uses_mtp = config.mtp_enabled
-        || spec_raw.is_some_and(|s| s.to_ascii_lowercase().contains("mtp"));
+    let spec_uses_mtp =
+        config.mtp_enabled || spec_raw.is_some_and(|s| s.to_ascii_lowercase().contains("mtp"));
     let mtp_available_mib = meta.tensor_summary.total_mtp_bytes() as f64 / MIB;
     let (mtp_vram_mib, mtp_ram_mib) = if spec_uses_mtp && mtp_available_mib > 0.0 {
         (mtp_available_mib + 64.0, 0.0)
@@ -1465,12 +1482,8 @@ fn estimate_vllm_memory_usage(
         FitVerdict::FullGpu
     };
 
-    let mut guardrail_warning = evaluate_guardrail_warning(
-        guardrail,
-        &live_ctx,
-        total_vram_mib,
-        total_ram_mib,
-    );
+    let mut guardrail_warning =
+        evaluate_guardrail_warning(guardrail, &live_ctx, total_vram_mib, total_ram_mib);
     if guardrail_warning.is_none() && vllm_budget_mib > 0.0 {
         if total_vram_mib > vllm_budget_mib * 1.01 {
             guardrail_warning = Some(format!(
@@ -1748,7 +1761,8 @@ mod tests {
             .insert(48, 512 * 1024 * 1024);
 
         // Create a temporary dummy mmproj file (~200 MiB? No, 10 MiB is enough to test non-zero size)
-        let mmproj = std::env::temp_dir().join(format!("test_mmproj_{}.gguf", uuid::Uuid::new_v4()));
+        let mmproj =
+            std::env::temp_dir().join(format!("test_mmproj_{}.gguf", uuid::Uuid::new_v4()));
         fs::write(&mmproj, vec![0u8; 4 * 1024 * 1024]).unwrap();
 
         let mut cfg = LoadConfig::new("qwen3-30b-a3b.gguf");
@@ -1812,14 +1826,17 @@ mod tests {
         meta.architecture = Some("inkling2_loop".into());
         meta.block_count = Some(24);
         meta.effective_block_count = Some(48);
-        meta.tensor_summary.per_layer_hot_bytes.retain(|&k, _| k < 24);
+        meta.tensor_summary
+            .per_layer_hot_bytes
+            .retain(|&k, _| k < 24);
         meta.tensor_summary
             .per_layer_routed_expert_bytes
             .retain(|&k, _| k < 24);
 
         let mut cfg_full = LoadConfig::new("inkling2.gguf");
         cfg_full.gpu_layers = Some(999);
-        let est_full = estimate_memory_usage(&meta, &cfg_full, 24000.0, 32000.0, GuardrailLevel::Off);
+        let est_full =
+            estimate_memory_usage(&meta, &cfg_full, 24000.0, 32000.0, GuardrailLevel::Off);
         assert_eq!(est_full.weights_ram_mib, 0.0);
         assert_eq!(est_full.kv_cache_ram_mib, 0.0);
         assert!(est_full.weights_vram_mib > 0.0);
@@ -1842,7 +1859,9 @@ mod tests {
         meta.effective_block_count = Some(30);
         meta.head_count = Some(16);
         meta.head_count_kv = Some(8);
-        meta.head_count_kv_per_layer = (0..30).map(|i| if (i + 1) % 6 == 0 { 2 } else { 8 }).collect();
+        meta.head_count_kv_per_layer = (0..30)
+            .map(|i| if (i + 1) % 6 == 0 { 2 } else { 8 })
+            .collect();
         meta.key_length = Some(512);
         meta.value_length = Some(512);
         meta.key_length_swa = Some(256);
@@ -1858,13 +1877,19 @@ mod tests {
 
         let kv_gib = estimate_kv_cache_bytes(&meta, &cfg) / (1024.0 * 1024.0 * 1024.0);
         // 5 full * 131072 * 2 * 1024 * 1.0625 (~1.33 GiB) + 25 SWA * 1536 * 8 * 512 * 1.0625 (~0.16 GiB)
-        assert!(kv_gib > 1.3 && kv_gib < 1.7, "expected ~1.49 GiB, got {kv_gib:.2}");
+        assert!(
+            kv_gib > 1.3 && kv_gib < 1.7,
+            "expected ~1.49 GiB, got {kv_gib:.2}"
+        );
 
         // `--swa-full` expands all 25 SWA layers to full 131072 context
         cfg.cli_flags
             .insert("--swa-full".to_string(), CliFlagValue::Flag(true));
         let kv_full_gib = estimate_kv_cache_bytes(&meta, &cfg) / (1024.0 * 1024.0 * 1024.0);
-        assert!(kv_full_gib > 10.0, "expected >10 GiB with --swa-full, got {kv_full_gib:.2}");
+        assert!(
+            kv_full_gib > 10.0,
+            "expected >10 GiB with --swa-full, got {kv_full_gib:.2}"
+        );
 
         // Shared KV layers reduce owned KV layers further (e.g. last 12 layers shared)
         cfg.cli_flags.clear();
@@ -1970,8 +1995,16 @@ mod tests {
         let engram_14g: u64 = 14 * 1024 * 1024 * 1024;
         meta.tensor_summary.per_layer_embd_bytes = engram_14g;
         meta.tensor_summary.total_tensor_bytes = meta.tensor_summary.non_layer_hot_bytes
-            + meta.tensor_summary.per_layer_hot_bytes.values().sum::<u64>()
-            + meta.tensor_summary.per_layer_routed_expert_bytes.values().sum::<u64>()
+            + meta
+                .tensor_summary
+                .per_layer_hot_bytes
+                .values()
+                .sum::<u64>()
+            + meta
+                .tensor_summary
+                .per_layer_routed_expert_bytes
+                .values()
+                .sum::<u64>()
             + engram_14g;
 
         // 1. Default config (use_mmap=true, implicit --lazy-mode auto):
@@ -2007,8 +2040,7 @@ mod tests {
             pattern: "per_layer_token_embd".into(),
             buffer: "CPU".into(),
         }]);
-        let est_cpu =
-            estimate_memory_usage(&meta, &cfg_cpu, 16000.0, 32000.0, GuardrailLevel::Off);
+        let est_cpu = estimate_memory_usage(&meta, &cfg_cpu, 16000.0, 32000.0, GuardrailLevel::Off);
         assert_eq!(est_cpu.breakdown.ple_vram_mib, 0.0);
         assert!((est_cpu.breakdown.ple_ram_mib - 14.0 * 1024.0).abs() < 0.01);
         assert_eq!(est_cpu.breakdown.ple_disk_mib, 0.0);
@@ -2018,8 +2050,7 @@ mod tests {
         cfg_gpu
             .extra_args
             .push("-ot per_layer_token_embd=CUDA0".into());
-        let est_gpu =
-            estimate_memory_usage(&meta, &cfg_gpu, 16000.0, 32000.0, GuardrailLevel::Off);
+        let est_gpu = estimate_memory_usage(&meta, &cfg_gpu, 16000.0, 32000.0, GuardrailLevel::Off);
         assert!((est_gpu.breakdown.ple_vram_mib - 14.0 * 1024.0).abs() < 0.01);
         assert_eq!(est_gpu.breakdown.ple_ram_mib, 0.0);
         assert_eq!(est_gpu.breakdown.ple_disk_mib, 0.0);
@@ -2116,7 +2147,9 @@ mod tests {
         meta.effective_block_count = Some(48);
         meta.head_count = Some(16);
         meta.head_count_kv = Some(8);
-        meta.head_count_kv_per_layer = (0..48).map(|i| if (i + 1) % 6 == 0 { 1 } else { 8 }).collect();
+        meta.head_count_kv_per_layer = (0..48)
+            .map(|i| if (i + 1) % 6 == 0 { 1 } else { 8 })
+            .collect();
         meta.key_length = Some(512);
         meta.value_length = Some(512);
         meta.key_length_swa = Some(256);
@@ -2145,7 +2178,8 @@ mod tests {
         cfg.ctx_size = 32768;
 
         // With 13500 MiB free VRAM (e.g. 16 GiB card with desktop apps), ctx=32768 exceeds free VRAM
-        let est_32k = estimate_memory_usage(&meta, &cfg, 13500.0, 32000.0, GuardrailLevel::Balanced);
+        let est_32k =
+            estimate_memory_usage(&meta, &cfg, 13500.0, 32000.0, GuardrailLevel::Balanced);
         assert_eq!(est_32k.breakdown.source, "estimated_basalt");
         assert!((est_32k.breakdown.dense_ram_mib - 1920.0).abs() < 2.0);
         assert!(est_32k.breakdown.dense_vram_mib > 11700.0);
@@ -2158,8 +2192,10 @@ mod tests {
         let est_8k = estimate_memory_usage(&meta, &cfg, 16000.0, 32000.0, GuardrailLevel::Balanced);
         assert!(est_8k.kv_cache_vram_mib < est_32k.kv_cache_vram_mib * 0.65);
 
-        cfg.cli_flags.insert("--kv".into(), CliFlagValue::Value("int8".into()));
-        let est_int8 = estimate_memory_usage(&meta, &cfg, 16000.0, 32000.0, GuardrailLevel::Balanced);
+        cfg.cli_flags
+            .insert("--kv".into(), CliFlagValue::Value("int8".into()));
+        let est_int8 =
+            estimate_memory_usage(&meta, &cfg, 16000.0, 32000.0, GuardrailLevel::Balanced);
         assert!(est_int8.kv_cache_vram_mib < est_8k.kv_cache_vram_mib * 0.65);
     }
 
@@ -2191,7 +2227,9 @@ mod tests {
         meta.tensor_summary.per_layer_hot_bytes.clear();
         meta.tensor_summary.per_layer_routed_expert_bytes.clear();
         for i in 0..40 {
-            meta.tensor_summary.per_layer_hot_bytes.insert(i, 60 * 1024 * 1024);
+            meta.tensor_summary
+                .per_layer_hot_bytes
+                .insert(i, 60 * 1024 * 1024);
             meta.tensor_summary
                 .per_layer_routed_expert_bytes
                 .insert(i, 300 * 1024 * 1024);
@@ -2203,10 +2241,14 @@ mod tests {
         cfg.engine = Some("vllm".into());
         cfg.ctx_size = 65536;
         cfg.mtp_enabled = true;
-        cfg.cli_flags
-            .insert("--kv-cache-dtype".into(), CliFlagValue::Value("nvfp4".into()));
-        cfg.cli_flags
-            .insert("--gpu-memory-utilization".into(), CliFlagValue::Value("0.90".into()));
+        cfg.cli_flags.insert(
+            "--kv-cache-dtype".into(),
+            CliFlagValue::Value("nvfp4".into()),
+        );
+        cfg.cli_flags.insert(
+            "--gpu-memory-utilization".into(),
+            CliFlagValue::Value("0.90".into()),
+        );
 
         let est = estimate_memory_usage(&meta, &cfg, 24576.0, 65536.0, GuardrailLevel::Balanced);
         assert_eq!(est.breakdown.source, "estimated_vllm");
@@ -2221,7 +2263,13 @@ mod tests {
         cfg_eager
             .cli_flags
             .insert("--enforce-eager".into(), CliFlagValue::Flag(true));
-        let est_eager = estimate_memory_usage(&meta, &cfg_eager, 24576.0, 65536.0, GuardrailLevel::Balanced);
+        let est_eager = estimate_memory_usage(
+            &meta,
+            &cfg_eager,
+            24576.0,
+            65536.0,
+            GuardrailLevel::Balanced,
+        );
         assert!(est_eager.compute_vram_mib < est.compute_vram_mib);
 
         // --cpu-offload-gb moves weights from VRAM to RAM
@@ -2229,7 +2277,13 @@ mod tests {
         cfg_offload
             .cli_flags
             .insert("--cpu-offload-gb".into(), CliFlagValue::Value("4".into()));
-        let est_off = estimate_memory_usage(&meta, &cfg_offload, 24576.0, 65536.0, GuardrailLevel::Balanced);
+        let est_off = estimate_memory_usage(
+            &meta,
+            &cfg_offload,
+            24576.0,
+            65536.0,
+            GuardrailLevel::Balanced,
+        );
         assert!(est_off.weights_vram_mib < est.weights_vram_mib - 3000.0);
         assert!(est_off.weights_ram_mib > est.weights_ram_mib + 3000.0);
 
@@ -2239,7 +2293,8 @@ mod tests {
             "--engram-config".into(),
             CliFlagValue::Value(r#"{"disk_offload": true}"#.into()),
         );
-        let est_disk = estimate_memory_usage(&meta, &cfg_disk, 24576.0, 65536.0, GuardrailLevel::Balanced);
+        let est_disk =
+            estimate_memory_usage(&meta, &cfg_disk, 24576.0, 65536.0, GuardrailLevel::Balanced);
         assert_eq!(est_disk.breakdown.ple_ram_mib, 0.0);
         assert!((est_disk.breakdown.ple_disk_mib - 14.0 * 1024.0).abs() < 1.0);
     }

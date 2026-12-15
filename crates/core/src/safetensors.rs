@@ -172,12 +172,8 @@ pub fn parse_hf_model_dir(dir: &Path) -> Result<HfSafetensorsMetadata, Safetenso
 
     let chat_template = read_dir_chat_template(dir);
     let fallback_name = infer_repo_or_name_from_dir(dir);
-    let mut meta = parse_hf_config_json(
-        &fallback_name,
-        &config_val,
-        total_size_bytes,
-        chat_template,
-    );
+    let mut meta =
+        parse_hf_config_json(&fallback_name, &config_val, total_size_bytes, chat_template);
     meta.path = dir.to_path_buf();
     meta.shard_count = safetensors_files.len().max(1);
 
@@ -212,7 +208,10 @@ pub fn parse_hf_config_json(
     total_size_bytes: u64,
     chat_template: Option<String>,
 ) -> HfSafetensorsMetadata {
-    let text_cfg = config.get("text_config").filter(|v| v.is_object()).unwrap_or(config);
+    let text_cfg = config
+        .get("text_config")
+        .filter(|v| v.is_object())
+        .unwrap_or(config);
     let vision_cfg = config.get("vision_config").filter(|v| v.is_object());
     let quant_cfg = config
         .get("quantization_config")
@@ -262,8 +261,8 @@ pub fn parse_hf_config_json(
     let embedding_length = json_u32(text_cfg, "hidden_size")
         .or_else(|| json_u32(text_cfg, "n_embd"))
         .or_else(|| json_u32(text_cfg, "d_model"));
-    let head_count = json_u32(text_cfg, "num_attention_heads")
-        .or_else(|| json_u32(text_cfg, "n_head"));
+    let head_count =
+        json_u32(text_cfg, "num_attention_heads").or_else(|| json_u32(text_cfg, "n_head"));
     let head_count_kv = json_u32(text_cfg, "num_key_value_heads")
         .or_else(|| json_u32(text_cfg, "num_kv_heads"))
         .or(head_count);
@@ -279,15 +278,16 @@ pub fn parse_hf_config_json(
         (heads > 0).then_some(emb / heads)
     });
     let global_head_dim = json_u32(text_cfg, "global_head_dim");
-    let (key_length, value_length, key_length_swa, value_length_swa) = if let Some(ghd) = global_head_dim {
-        (Some(ghd), Some(ghd), head_dim, head_dim)
-    } else {
-        let kd = json_u32(text_cfg, "qk_head_dim")
-            .or_else(|| json_u32(text_cfg, "v_head_dim"))
-            .or(head_dim);
-        let vd = json_u32(text_cfg, "v_head_dim").or(kd);
-        (kd, vd, None, None)
-    };
+    let (key_length, value_length, key_length_swa, value_length_swa) =
+        if let Some(ghd) = global_head_dim {
+            (Some(ghd), Some(ghd), head_dim, head_dim)
+        } else {
+            let kd = json_u32(text_cfg, "qk_head_dim")
+                .or_else(|| json_u32(text_cfg, "v_head_dim"))
+                .or(head_dim);
+            let vd = json_u32(text_cfg, "v_head_dim").or(kd);
+            (kd, vd, None, None)
+        };
 
     let sliding_window = json_u32(text_cfg, "sliding_window");
     let sliding_window_pattern_interval = json_u32(text_cfg, "sliding_window_pattern")
@@ -303,13 +303,18 @@ pub fn parse_hf_config_json(
         let mut full_indices = Vec::new();
         for (idx, lt) in layer_types.iter().enumerate() {
             let s = lt.as_str().unwrap_or("").to_ascii_lowercase();
-            if s.contains("linear") || s.contains("ssm") || s.contains("mamba") || s.contains("deltanet") {
+            if s.contains("linear")
+                || s.contains("ssm")
+                || s.contains("mamba")
+                || s.contains("deltanet")
+            {
                 has_linear = true;
                 head_count_kv_per_layer.push(0);
                 sliding_window_pattern_layers.push(false);
             } else if s.contains("sliding") {
                 has_swa = true;
-                let swa_kv = json_u32(text_cfg, "num_key_value_heads").unwrap_or_else(|| head_count_kv.unwrap_or(8));
+                let swa_kv = json_u32(text_cfg, "num_key_value_heads")
+                    .unwrap_or_else(|| head_count_kv.unwrap_or(8));
                 head_count_kv_per_layer.push(swa_kv);
                 sliding_window_pattern_layers.push(true);
             } else {
@@ -342,8 +347,8 @@ pub fn parse_hf_config_json(
     let key_length_mla = json_u32(text_cfg, "qk_nope_head_dim")
         .and_then(|nope| json_u32(text_cfg, "qk_rope_head_dim").map(|rope| nope + rope));
     let value_length_mla = json_u32(text_cfg, "v_head_dim");
-    let rope_dimension_count = json_u32(text_cfg, "qk_rope_head_dim")
-        .or_else(|| json_u32(text_cfg, "rotary_dim"));
+    let rope_dimension_count =
+        json_u32(text_cfg, "qk_rope_head_dim").or_else(|| json_u32(text_cfg, "rotary_dim"));
 
     // Linear attention / Gated DeltaNet / SSM state parameters (Qwen3.5 / Qwen4)
     let linear_key_heads = json_u32(text_cfg, "linear_num_key_heads");
@@ -351,8 +356,8 @@ pub fn parse_hf_config_json(
     let linear_k_dim = json_u32(text_cfg, "linear_key_head_dim");
     let linear_v_dim = json_u32(text_cfg, "linear_value_head_dim");
     let ssm_state_size = json_u32(text_cfg, "ssm_state_size").or(linear_k_dim);
-    let ssm_conv_kernel = json_u32(text_cfg, "conv_kernel")
-        .or_else(|| json_u32(text_cfg, "linear_conv_kernel_dim"));
+    let ssm_conv_kernel =
+        json_u32(text_cfg, "conv_kernel").or_else(|| json_u32(text_cfg, "linear_conv_kernel_dim"));
     let ssm_inner_size = json_u32(text_cfg, "ssm_inner_size").or_else(|| {
         let vh = linear_val_heads?;
         let vd = linear_v_dim?;
@@ -375,8 +380,8 @@ pub fn parse_hf_config_json(
     let ngram_vocab = json_u64(text_cfg, "ngram_vocab_size_base")
         .or_else(|| json_u64(text_cfg, "engram_vocab_size"))
         .or_else(|| json_u64(text_cfg, "engram_compressed_vocab_size"));
-    let ple_ngram_size = json_u32(text_cfg, "ngram_size")
-        .or_else(|| json_u32(text_cfg, "ple_ngram_size"));
+    let ple_ngram_size =
+        json_u32(text_cfg, "ngram_size").or_else(|| json_u32(text_cfg, "ple_ngram_size"));
     let has_ple_layer_ids = text_cfg
         .get("ple_layer_ids")
         .or_else(|| text_cfg.get("engram_layer_ids"))
@@ -389,12 +394,12 @@ pub fn parse_hf_config_json(
         || has_ple_layer_ids
         || json_u32(text_cfg, "hidden_size_per_layer_input").is_some();
 
-    let attention_indexer_head_count = json_u32(text_cfg, "indexer_num_heads")
-        .or_else(|| json_u32(text_cfg, "index_n_heads"));
-    let attention_indexer_key_length = json_u32(text_cfg, "indexer_head_dim")
-        .or_else(|| json_u32(text_cfg, "index_head_dim"));
-    let attention_indexer_kpool = json_u32(text_cfg, "indexer_kpool")
-        .or_else(|| attention_indexer_head_count.map(|_| 4));
+    let attention_indexer_head_count =
+        json_u32(text_cfg, "indexer_num_heads").or_else(|| json_u32(text_cfg, "index_n_heads"));
+    let attention_indexer_key_length =
+        json_u32(text_cfg, "indexer_head_dim").or_else(|| json_u32(text_cfg, "index_head_dim"));
+    let attention_indexer_kpool =
+        json_u32(text_cfg, "indexer_kpool").or_else(|| attention_indexer_head_count.map(|_| 4));
 
     let arch_low = architecture.as_deref().unwrap_or("").to_ascii_lowercase();
     let has_vision = vision_cfg.is_some()
@@ -405,7 +410,9 @@ pub fn parse_hf_config_json(
             .is_some_and(|arr| {
                 arr.iter().filter_map(|v| v.as_str()).any(|a| {
                     let al = a.to_ascii_lowercase();
-                    al.contains("conditionalgeneration") || al.contains("vision") || al.contains("vl")
+                    al.contains("conditionalgeneration")
+                        || al.contains("vision")
+                        || al.contains("vl")
                 })
             });
 
@@ -456,7 +463,9 @@ pub fn parse_hf_config_json(
             let emb = embedding_length.unwrap_or(2048) as u64;
             let layers = nextn_predict_layers.unwrap_or(1) as u64;
             let approx_block = ((emb * emb * 8) as f64 * bpe) as u64;
-            approx_block.saturating_mul(layers).min(total_size_bytes / 6)
+            approx_block
+                .saturating_mul(layers)
+                .min(total_size_bytes / 6)
         } else {
             0
         };
@@ -490,7 +499,9 @@ pub fn parse_hf_config_json(
             tensor_summary.non_layer_hot_bytes = non_layer;
             for i in 0..n_layers {
                 tensor_summary.per_layer_hot_bytes.insert(i, per_hot);
-                tensor_summary.per_layer_routed_expert_bytes.insert(i, per_exp);
+                tensor_summary
+                    .per_layer_routed_expert_bytes
+                    .insert(i, per_exp);
             }
         } else {
             let non_layer = core_bytes / 12;
@@ -502,11 +513,7 @@ pub fn parse_hf_config_json(
         }
     }
 
-    let clean_name = model_id
-        .rsplit('/')
-        .next()
-        .unwrap_or(model_id)
-        .to_string();
+    let clean_name = model_id.rsplit('/').next().unwrap_or(model_id).to_string();
 
     HfSafetensorsMetadata {
         path: PathBuf::from(format!("hf://{model_id}")),
@@ -814,9 +821,17 @@ fn read_dir_chat_template(dir: &Path) -> Option<String> {
             return Some(s.chars().take(MAX_CHAT_TEMPLATE_PREVIEW_BYTES).collect());
         }
         if let Some(arr) = val.get("chat_template").and_then(|v| v.as_array())
-            && let Some(first) = arr.first().and_then(|item| item.get("template")).and_then(|v| v.as_str())
+            && let Some(first) = arr
+                .first()
+                .and_then(|item| item.get("template"))
+                .and_then(|v| v.as_str())
         {
-            return Some(first.chars().take(MAX_CHAT_TEMPLATE_PREVIEW_BYTES).collect());
+            return Some(
+                first
+                    .chars()
+                    .take(MAX_CHAT_TEMPLATE_PREVIEW_BYTES)
+                    .collect(),
+            );
         }
     }
     None
@@ -875,11 +890,17 @@ fn detect_hf_quant_label(
             return Some(format!("GPTQ-{}bit", bits.unwrap_or(4)));
         }
         if m == "bitsandbytes" {
-            return Some(if quant_cfg.and_then(|q| q.get("load_in_4bit")).and_then(|v| v.as_bool()) == Some(true) {
-                "BNB-4bit".to_string()
-            } else {
-                "BNB-8bit".to_string()
-            });
+            return Some(
+                if quant_cfg
+                    .and_then(|q| q.get("load_in_4bit"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    "BNB-4bit".to_string()
+                } else {
+                    "BNB-8bit".to_string()
+                },
+            );
         }
         if m == "compressed-tensors" {
             let low_name = model_id.to_ascii_lowercase();
@@ -923,7 +944,12 @@ fn detect_hf_quant_label(
 
 fn estimate_weight_bpe(quant: Option<&str>) -> f64 {
     let q = quant.unwrap_or("").to_ascii_uppercase();
-    if q.contains("FP4") || q.contains("AWQ") || q.contains("GPTQ") || q.contains("4BIT") || q.contains("INT4") {
+    if q.contains("FP4")
+        || q.contains("AWQ")
+        || q.contains("GPTQ")
+        || q.contains("4BIT")
+        || q.contains("INT4")
+    {
         0.55
     } else if q.contains("FP8") || q.contains("8BIT") || q.contains("INT8") {
         1.0
@@ -1080,7 +1106,10 @@ mod tests {
         assert_eq!(meta.quantization.as_deref(), Some("BF16"));
         assert_eq!(meta.layer_count, Some(40));
         assert!(!meta.is_moe);
-        assert_eq!(meta.tensor_summary.total_tensor_bytes, 26 * 1024 * 1024 * 1024);
+        assert_eq!(
+            meta.tensor_summary.total_tensor_bytes,
+            26 * 1024 * 1024 * 1024
+        );
     }
 
     #[test]
@@ -1103,12 +1132,7 @@ mod tests {
                 "max_position_embeddings": 1048576
             }
         });
-        let meta = parse_hf_config_json(
-            "Qwen/Qwen4-35B-A3B",
-            &cfg,
-            113_600_000_000,
-            None,
-        );
+        let meta = parse_hf_config_json("Qwen/Qwen4-35B-A3B", &cfg, 113_600_000_000, None);
         assert!(meta.has_engram);
         assert_eq!(meta.quantization.as_deref(), Some("BF16"));
         assert!(meta.tensor_summary.per_layer_embd_bytes >= 38_000_000_000);
