@@ -24,6 +24,7 @@ import {
 import type {
   AppSettings,
   BasaltPrerequisites,
+  DownloadJobState,
   InstalledRuntimeRecord,
   LlamaRelease,
   RemotePeer,
@@ -46,6 +47,7 @@ import { PageHeader } from '../components/PageHeader';
 
 interface RuntimeViewProps {
   installed: InstalledRuntimeRecord[];
+  downloads: DownloadJobState[];
   settings: AppSettings;
   hwProfile: SystemHardwareProfile | null;
   linkPeers: RemotePeer[];
@@ -85,6 +87,7 @@ function formatPlatformLabel(raw?: string | null): string {
 
 export const RuntimeView: React.FC<RuntimeViewProps> = ({
   installed,
+  downloads,
   settings,
   hwProfile,
   linkPeers,
@@ -269,6 +272,19 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
   const visibleVariants = (selectedRelease?.variants ?? []).filter((v) =>
     compatibleOnly ? v.compatible : true,
   );
+
+  const activeLocalRuntimeJobs = downloads.filter(
+    (d) =>
+      d.kind === 'runtime' &&
+      (d.status === 'downloading' || d.status === 'queued' || d.status === 'verifying'),
+  );
+  const matchingLocalJobFor = (variantId: string) =>
+    activeLocalRuntimeJobs.find(
+      (d) =>
+        d.dest_dir === variantId ||
+        d.dest_dir.endsWith(`/${variantId}`) ||
+        d.dest_dir.endsWith(`\\${variantId}`),
+    ) ?? null;
 
   const handleInstall = async (variant: RuntimeBackendVariant) => {
     setInstallingId(variant.id);
@@ -1117,7 +1133,10 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                     <div className="divide-y divide-[var(--border-hairline)]">
                       {visibleVariants.map((v) => {
                         const alreadyInstalled = effectiveInstalled.some((r) => r.id === v.id);
-                        const isBusy = installingId === v.id;
+                        const activeJob = !isRemote ? matchingLocalJobFor(v.id) : null;
+                        const isBusy = installingId === v.id || activeJob !== null;
+                        const anyInstallBusy =
+                          installingId !== null || (!isRemote && activeLocalRuntimeJobs.length > 0);
                         return (
                           <div
                             key={v.id}
@@ -1146,6 +1165,11 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                               <div className="text-[10px] text-[var(--label-tertiary)] font-mono">
                                 Assets: {v.assets.map((a) => a.name).join(' + ')}
                               </div>
+                              {isBusy && activeJob?.current_file && (
+                                <div className="text-[11px] text-[var(--accent-text)] font-mono truncate">
+                                  {activeJob.current_file}
+                                </div>
+                              )}
                             </div>
 
                             <div className="shrink-0">
@@ -1156,7 +1180,8 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                               ) : (
                                 <button
                                   type="button"
-                                  disabled={installingId !== null}
+                                  disabled={anyInstallBusy}
+                                  title={activeJob?.current_file ?? undefined}
                                   onClick={() => handleInstall(v)}
                                   className="bibulm-btn-primary px-3.5 font-semibold"
                                 >

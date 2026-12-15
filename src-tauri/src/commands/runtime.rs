@@ -81,7 +81,6 @@ pub fn list_installed_runtimes(
 
 #[tauri::command]
 pub async fn install_runtime(
-    app: AppHandle,
     state: State<'_, AppState>,
     variant: RuntimeBackendVariant,
     release_notes: Option<String>,
@@ -94,18 +93,51 @@ pub async fn install_runtime(
     } else {
         "llama.cpp"
     };
-    let base_job = DownloadJobState::runtime_install(
+    let target_dest_dir = settings
+        .runtimes_dir
+        .join(&variant.id)
+        .to_string_lossy()
+        .into_owned();
+    let mut base_job = DownloadJobState::runtime_install(
         format!("{engine_label} {} ({})", variant.tag, variant.backend),
-        settings
-            .runtimes_dir
-            .join(&variant.id)
-            .to_string_lossy()
-            .into_owned(),
+        target_dest_dir,
         variant.total_size_bytes,
     );
+    base_job.repo_id = Some(if is_vllm_backend(&variant.backend) {
+        "vllm/vllm-openai".to_string()
+    } else if is_basalt_backend(&variant.backend) {
+        "jesdga95/basalt".to_string()
+    } else {
+        "ggml-org/llama.cpp".to_string()
+    });
 
-    let app_clone = app.clone();
-    let progress_base = base_job.clone();
+    if !state
+        .downloads
+        .try_start_external_job(base_job.clone())
+        .await
+    {
+        return Err("This runtime variant is already being installed.".to_string());
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bibulm_runtime::InstallProgress>();
+    let fwd_downloads = state.downloads.clone();
+    let fwd_base = base_job.clone();
+    let forwarder = tokio::spawn(async move {
+        let mut last: Option<std::time::Instant> = None;
+        let mut last_stage = String::new();
+        while let Some(prog) = rx.recv().await {
+            if prog.stage != last_stage
+                || last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250))
+            {
+                last = Some(std::time::Instant::now());
+                last_stage = prog.stage.clone();
+                let snap =
+                    fwd_base.with_progress(prog.stage, prog.downloaded_bytes, prog.total_bytes);
+                fwd_downloads.update_external_progress(snap).await;
+            }
+        }
+    });
+
     let res = install_runtime_variant(
         &state.db,
         &settings.runtimes_dir,
@@ -113,12 +145,11 @@ pub async fn install_runtime(
         release_notes,
         settings.github_token.as_deref(),
         move |prog| {
-            let snap =
-                progress_base.with_progress(prog.stage, prog.downloaded_bytes, prog.total_bytes);
-            let _ = app_clone.emit("download-progress", &snap);
+            let _ = tx.send(prog);
         },
     )
     .await;
+    let _ = forwarder.await;
 
     let outcome = res
         .as_ref()
@@ -147,7 +178,12 @@ pub async fn install_runtime(
         }
         s.old_runtimes_to_keep
     };
-    let _ = prune_old_runtimes(&state.db, &rec, keep_old, &in_use);
+    let db_for_prune = state.db.clone();
+    let rec_for_prune = rec.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        prune_old_runtimes(&db_for_prune, &rec_for_prune, keep_old, &in_use)
+    })
+    .await;
     Ok(rec)
 }
 
@@ -186,7 +222,12 @@ pub async fn register_custom_vllm_image_cmd(
 
 #[tauri::command]
 pub async fn uninstall_runtime_cmd(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    uninstall_runtime(&state.db, &id).map_err(|e| e.to_string())?;
+    let db = state.db.clone();
+    let id_for_uninstall = id.clone();
+    tokio::task::spawn_blocking(move || uninstall_runtime(&db, &id_for_uninstall))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     let mut s = state.settings.write().await;
     if s.active_runtime_id.as_deref() == Some(id.as_str()) {
         s.active_runtime_id = state

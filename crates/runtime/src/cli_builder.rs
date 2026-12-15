@@ -1358,6 +1358,11 @@ mod tests {
         assert!(
             plan.docker_args
                 .windows(2)
+                .any(|w| w == ["-e", "PYTHONFAULTHANDLER=1"])
+        );
+        assert!(
+            plan.docker_args
+                .windows(2)
                 .any(|w| w == ["--entrypoint", "vllm"])
         );
         assert!(

@@ -301,6 +301,25 @@ impl DownloadManager {
         self.persist_and_emit(&job).await;
     }
 
+    /// Atomically checks whether an active job of the same kind and `dest_dir` is already
+    /// running; if not, registers `job`, persists it to SQLite, broadcasts it, and returns `true`.
+    pub async fn try_start_external_job(&self, job: DownloadJobState) -> bool {
+        {
+            let mut map = self.jobs.lock().await;
+            let conflict = map.values().any(|existing| {
+                existing.kind == job.kind
+                    && existing.status.is_active()
+                    && existing.dest_dir == job.dest_dir
+            });
+            if conflict {
+                return false;
+            }
+            map.insert(job.id.clone(), job.clone());
+        }
+        self.persist_and_emit(&job).await;
+        true
+    }
+
     /// Updates an in-memory external job's progress and broadcasts it without writing to SQLite.
     pub async fn update_external_progress(&self, job: DownloadJobState) {
         self.jobs.lock().await.insert(job.id.clone(), job.clone());
@@ -1594,5 +1613,41 @@ mod tests {
         assert!(!chunks_sidecar_path(&dir.join("small.gguf.part")).exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn try_start_external_job_prevents_concurrent_same_dest_until_finished() {
+        let db = Database::open_in_memory().unwrap();
+        let dm = DownloadManager::new(db, 2);
+
+        let first = DownloadJobState::runtime_install(
+            "vLLM latest (vllm-cuda)".into(),
+            "C:/runtimes/vllm-cuda-latest".into(),
+            0,
+        );
+        let duplicate = DownloadJobState::runtime_install(
+            "vLLM latest (vllm-cuda)".into(),
+            "C:/runtimes/vllm-cuda-latest".into(),
+            0,
+        );
+        let other = DownloadJobState::runtime_install(
+            "vLLM qwen4 (vllm-cuda)".into(),
+            "C:/runtimes/vllm-cuda-qwen4".into(),
+            0,
+        );
+
+        assert!(dm.try_start_external_job(first.clone()).await);
+        assert!(!dm.try_start_external_job(duplicate).await);
+        assert!(dm.try_start_external_job(other).await);
+
+        dm.record_external_job(first.finished(Ok("vllm/vllm-openai:latest".into())))
+            .await;
+
+        let retry = DownloadJobState::runtime_install(
+            "vLLM latest (vllm-cuda)".into(),
+            "C:/runtimes/vllm-cuda-latest".into(),
+            0,
+        );
+        assert!(dm.try_start_external_job(retry).await);
     }
 }

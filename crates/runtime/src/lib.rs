@@ -44,6 +44,7 @@ pub use vllm_docker::{
     check_vllm_prerequisites, cleanup_orphaned_vllm_containers, detect_docker_execution_context,
     fetch_vllm_releases, force_remove_docker_container, hf_repo_from_path, install_vllm_variant,
     is_hf_repo_path, is_official_vllm_docker_image, is_valid_docker_image_ref, is_vllm_backend,
-    is_vllm_executable, is_vllm_runtime, register_custom_vllm_image, resolve_dind_mount_source,
-    strip_windows_verbatim_prefix, vllm_image_from_server_exe,
+    is_vllm_executable, is_vllm_runtime, register_custom_vllm_image, remove_docker_image,
+    remove_docker_image_sync, resolve_dind_mount_source, strip_windows_verbatim_prefix,
+    verify_vllm_docker_image_integrity, vllm_image_from_server_exe,
 };

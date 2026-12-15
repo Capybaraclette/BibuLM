@@ -120,6 +120,16 @@ fn hide_std_console(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
+fn hide_tokio_console(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
 /// Checks local Docker CLI, daemon reachability, NVIDIA / ROCm GPU readiness,
 /// and whether `bibulm-server` itself is running inside a Docker container.
 pub fn check_vllm_prerequisites(hw: &HardwareMatchContext) -> VllmPrerequisites {
@@ -702,7 +712,7 @@ where
         stage: format!("Pulling Docker image {image}..."),
     });
 
-    pull_docker_image(&image, &mut on_progress).await?;
+    pull_and_verify_vllm_image(&image, false, &mut on_progress).await?;
     let size_bytes = inspect_docker_image_size(&image).await.unwrap_or(0);
 
     let server_exe = format!("{VLLM_DOCKER_PREFIX}{image}");
@@ -747,13 +757,10 @@ pub async fn register_custom_vllm_image(
         )));
     }
 
-    let size_bytes = match inspect_docker_image_size(&trimmed).await {
-        Some(sz) => sz,
-        None => {
-            pull_docker_image(&trimmed, |_| {}).await?;
-            inspect_docker_image_size(&trimmed).await.unwrap_or(0)
-        }
-    };
+    let existed_locally = inspect_docker_image_size(&trimmed).await.is_some();
+    let mut noop_progress = |_: InstallProgress| {};
+    pull_and_verify_vllm_image(&trimmed, existed_locally, &mut noop_progress).await?;
+    let size_bytes = inspect_docker_image_size(&trimmed).await.unwrap_or(0);
 
     let norm_backend = if backend.trim().eq_ignore_ascii_case("vllm-rocm") {
         "vllm-rocm".to_string()
@@ -786,6 +793,168 @@ pub async fn register_custom_vllm_image(
     };
     db.upsert_runtime(&record)?;
     Ok(record)
+}
+
+const VLLM_INTEGRITY_CHECK_PY: &str = r#"import csv, glob, os, sys
+bad = []
+seen = set()
+for base in sys.path:
+    if not base or not os.path.isdir(base):
+        continue
+    for pat in ('vllm-*.dist-info/RECORD', 'deep_ep-*.dist-info/RECORD'):
+        for rec in glob.glob(os.path.join(base, pat)):
+            if rec in seen:
+                continue
+            seen.add(rec)
+            try:
+                with open(rec, 'r', encoding='utf-8', errors='replace') as fh:
+                    for row in csv.reader(fh):
+                        if len(row) < 3 or not row[2]:
+                            continue
+                        rel, _, sz_str = row[0], row[1], row[2]
+                        try:
+                            expected = int(sz_str)
+                        except ValueError:
+                            continue
+                        if not (rel.endswith('.so') or '.so.' in rel or expected >= 1048576):
+                            continue
+                        full = os.path.join(base, rel)
+                        if os.path.isfile(full):
+                            actual = os.path.getsize(full)
+                            if actual != expected:
+                                bad.append(f'{rel} (expected={expected}, actual={actual})')
+            except OSError:
+                continue
+if bad:
+    print('; '.join(bad[:6]))
+    sys.exit(2)
+"#;
+
+/// Removes a local Docker image (`docker rmi -f <image>`) asynchronously.
+pub async fn remove_docker_image(image: &str) -> bool {
+    let trimmed = image.trim();
+    if !is_valid_docker_image_ref(trimmed) {
+        return false;
+    }
+    let mut cmd = Command::new("docker");
+    cmd.args(["rmi", "-f", trimmed])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    hide_tokio_console(&mut cmd);
+    matches!(
+        tokio::time::timeout(Duration::from_secs(30), cmd.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+/// Best-effort bounded synchronous Docker image removal (`docker rmi -f <image>`).
+pub fn remove_docker_image_sync(image: &str) -> bool {
+    let trimmed = image.trim();
+    if !is_valid_docker_image_ref(trimmed) {
+        return false;
+    }
+    let mut cmd = std::process::Command::new("docker");
+    cmd.args(["rmi", "-f", trimmed])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_std_console(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Verifies compiled `vllm` and `deep_ep` binaries inside a local Docker image against pip
+/// `RECORD` byte sizes, catching silently truncated containerd/Docker Desktop layer files.
+pub async fn verify_vllm_docker_image_integrity(image: &str) -> Result<(), String> {
+    let trimmed = image.trim();
+    if !is_valid_docker_image_ref(trimmed) {
+        return Ok(());
+    }
+    let mut cmd = Command::new("docker");
+    cmd.args([
+        "run",
+        "--rm",
+        "--entrypoint",
+        "python3",
+        trimmed,
+        "-c",
+        VLLM_INTEGRITY_CHECK_PY,
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    hide_tokio_console(&mut cmd);
+
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(45), cmd.output()).await else {
+        return Ok(());
+    };
+    if out.status.code() == Some(2) {
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if stdout.is_empty() {
+            String::from_utf8_lossy(&out.stderr).trim().to_string()
+        } else {
+            stdout
+        };
+        return Err(if detail.is_empty() {
+            "Truncated vLLM shared library detected".to_string()
+        } else {
+            detail
+        });
+    }
+    Ok(())
+}
+
+async fn pull_and_verify_vllm_image<F>(
+    image: &str,
+    already_local: bool,
+    on_progress: &mut F,
+) -> Result<(), InstallerError>
+where
+    F: FnMut(InstallProgress) + Send,
+{
+    if !already_local {
+        pull_docker_image(image, &mut *on_progress).await?;
+    }
+    on_progress(InstallProgress {
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        stage: "Verifying Docker image integrity...".to_string(),
+    });
+    if let Err(first_err) = verify_vllm_docker_image_integrity(image).await {
+        on_progress(InstallProgress {
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            stage: "Corrupted image layers detected — removing & re-pulling...".to_string(),
+        });
+        let _ = remove_docker_image(image).await;
+        pull_docker_image(image, &mut *on_progress).await?;
+        on_progress(InstallProgress {
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            stage: "Re-verifying Docker image integrity...".to_string(),
+        });
+        if let Err(second_err) = verify_vllm_docker_image_integrity(image).await {
+            return Err(InstallerError::InvalidCustomPath(format!(
+                "Docker image '{image}' has corrupted/truncated binaries even after a clean re-pull ({second_err}; initial: {first_err}). Check Docker Desktop storage/disk space."
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn pull_docker_image<F>(image: &str, mut on_progress: F) -> Result<(), InstallerError>
@@ -1044,6 +1213,8 @@ pub fn build_vllm_docker_run_plan(
         "--ipc=host".to_string(),
         "-e".to_string(),
         "NO_COLOR=1".to_string(),
+        "-e".to_string(),
+        "PYTHONFAULTHANDLER=1".to_string(),
     ];
 
     if is_rocm {

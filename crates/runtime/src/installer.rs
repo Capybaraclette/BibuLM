@@ -682,9 +682,36 @@ pub fn prune_old_runtimes(
     Ok(removed)
 }
 
-/// Removes a runtime from the database, deleting its managed folder if not a custom binary.
+fn resolve_vllm_image(rt: &InstalledRuntimeRecord) -> Option<String> {
+    if !crate::vllm_docker::is_vllm_runtime(&rt.backend, Path::new(&rt.server_exe)) {
+        return None;
+    }
+    crate::vllm_docker::vllm_image_from_server_exe(Path::new(&rt.server_exe)).or_else(|| {
+        let trimmed = rt.install_dir.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn unreferenced_vllm_image_for_uninstall(
+    runtimes: &[InstalledRuntimeRecord],
+    target_id: &str,
+) -> Option<String> {
+    let target = runtimes.iter().find(|r| r.id == target_id)?;
+    if target.is_custom {
+        return None;
+    }
+    let image = resolve_vllm_image(target)?;
+    let still_referenced = runtimes.iter().any(|other| {
+        other.id != target_id
+            && resolve_vllm_image(other).is_some_and(|img| img.eq_ignore_ascii_case(&image))
+    });
+    (!still_referenced).then_some(image)
+}
+
+/// Removes a runtime from the database, deleting its managed folder (or unreferenced vLLM Docker image) if not custom.
 pub fn uninstall_runtime(db: &Database, id: &str) -> Result<(), InstallerError> {
     let runtimes = db.list_runtimes()?;
+    let vllm_image_to_remove = unreferenced_vllm_image_for_uninstall(&runtimes, id);
     if let Some(rt) = runtimes.into_iter().find(|r| r.id == id) {
         let is_vllm = crate::vllm_docker::is_vllm_runtime(&rt.backend, Path::new(&rt.server_exe));
         if !rt.is_custom && !is_vllm {
@@ -694,6 +721,9 @@ pub fn uninstall_runtime(db: &Database, id: &str) -> Result<(), InstallerError> 
             }
         }
         db.delete_runtime(id)?;
+        if let Some(image) = vllm_image_to_remove {
+            let _ = crate::vllm_docker::remove_docker_image_sync(&image);
+        }
     }
     Ok(())
 }
@@ -1512,5 +1542,58 @@ mod tests {
         assert!(prereqs.venv_ready);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unreferenced_vllm_image_for_uninstall_handles_custom_shared_and_non_vllm() {
+        let make_vllm = |id: &str, image: &str, is_custom: bool| InstalledRuntimeRecord {
+            id: id.to_string(),
+            tag: "latest".to_string(),
+            backend: "vllm-cuda".to_string(),
+            display_name: id.to_string(),
+            install_dir: image.to_string(),
+            server_exe: format!("docker://{image}"),
+            bench_exe: Some(format!("docker://{image}")),
+            is_custom,
+            installed_at: "2026-01-01T00:00:00Z".to_string(),
+            release_notes: None,
+            size_bytes: 1,
+        };
+
+        let sole = make_vllm("vllm-cuda-latest", "vllm/vllm-openai:latest", false);
+        assert_eq!(
+            unreferenced_vllm_image_for_uninstall(std::slice::from_ref(&sole), "vllm-cuda-latest"),
+            Some("vllm/vllm-openai:latest".to_string())
+        );
+
+        let custom = make_vllm("vllm-custom-1", "vllm/vllm-openai:latest", true);
+        assert_eq!(
+            unreferenced_vllm_image_for_uninstall(std::slice::from_ref(&custom), "vllm-custom-1"),
+            None
+        );
+
+        // Shared image across managed + custom runtime must not remove the image.
+        assert_eq!(
+            unreferenced_vllm_image_for_uninstall(&[sole, custom], "vllm-cuda-latest"),
+            None
+        );
+
+        let llama = InstalledRuntimeRecord {
+            id: "b5300-cuda".into(),
+            tag: "b5300".into(),
+            backend: "cuda-13.1".into(),
+            display_name: "b5300-cuda".into(),
+            install_dir: "C:/runtimes/b5300-cuda".into(),
+            server_exe: "C:/runtimes/b5300-cuda/llama-server.exe".into(),
+            bench_exe: None,
+            is_custom: false,
+            installed_at: "2026-01-01T00:00:00Z".into(),
+            release_notes: None,
+            size_bytes: 4,
+        };
+        assert_eq!(
+            unreferenced_vllm_image_for_uninstall(&[llama], "b5300-cuda"),
+            None
+        );
     }
 }

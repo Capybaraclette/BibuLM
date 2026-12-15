@@ -912,6 +912,7 @@ export const App: React.FC = () => {
             {tab === 'runtime' && settings && (
               <RuntimeView
                 installed={runtimes}
+                downloads={downloads}
                 settings={settings}
                 hwProfile={hwProfile}
                 linkPeers={linkPeers}

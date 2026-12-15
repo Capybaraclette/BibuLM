@@ -16,7 +16,7 @@ use bibulm_link::{
     RemoteModelInspectResponse, RemoteModelSummary, RemoteRuntimeSummary, RemoteRuntimesResponse,
     RemoteSetActiveRuntimeRequest, RemoteUninstallRuntimeRequest, manager::effective_device_name,
 };
-use bibulm_models::{DownloadJobState, JobKind, JobStatus};
+use bibulm_models::DownloadJobState;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1153,18 +1153,6 @@ async fn link_install_runtime_handler(
         .join(&variant.id)
         .to_string_lossy()
         .into_owned();
-    let already_installing = downloads.list_jobs().await.iter().any(|j| {
-        j.kind == JobKind::Runtime
-            && j.status == JobStatus::Downloading
-            && j.dest_dir == target_dest_dir
-    });
-    if already_installing {
-        return openai_error(
-            StatusCode::CONFLICT,
-            "This runtime variant is already being installed.",
-        );
-    }
-
     let engine_label = if bibulm_runtime::is_vllm_backend(&variant.backend) {
         "vLLM"
     } else if bibulm_runtime::is_basalt_backend(&variant.backend) {
@@ -1172,13 +1160,25 @@ async fn link_install_runtime_handler(
     } else {
         "llama.cpp"
     };
-    let base_job = DownloadJobState::runtime_install(
+    let mut base_job = DownloadJobState::runtime_install(
         format!("{engine_label} {} ({})", variant.tag, variant.backend),
         target_dest_dir,
         variant.total_size_bytes,
     );
+    base_job.repo_id = Some(if bibulm_runtime::is_vllm_backend(&variant.backend) {
+        "vllm/vllm-openai".to_string()
+    } else if bibulm_runtime::is_basalt_backend(&variant.backend) {
+        "jesdga95/basalt".to_string()
+    } else {
+        "ggml-org/llama.cpp".to_string()
+    });
+    if !downloads.try_start_external_job(base_job.clone()).await {
+        return openai_error(
+            StatusCode::CONFLICT,
+            "This runtime variant is already being installed.",
+        );
+    }
     let job_id = base_job.id.clone();
-    downloads.record_external_job(base_job.clone()).await;
 
     let task_ctx = (*ctx).clone();
     let variant_id = variant.id.clone();

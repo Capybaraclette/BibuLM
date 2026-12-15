@@ -455,6 +455,12 @@ impl ModelSupervisor {
                     } else if tail.contains("No module named") || tail.contains("python") {
                         tail.push_str("\nHint: Basalt requires Python 3.12+ and its dependencies in a .venv at the Basalt runtime root (`py -3.12 -m venv .venv` and `.venv\\Scripts\\pip install -r requirements.txt`).");
                     }
+                } else if is_vllm && status.code() == Some(135) {
+                    let image_hint = vllm_image_from_server_exe(server_exe)
+                        .unwrap_or_else(|| "vllm/vllm-openai:latest".to_string());
+                    tail.push_str(&format!(
+                        "\nHint: Exit code 135 is SIGBUS (Bus error), typically caused by a corrupted/truncated local Docker image layer (e.g. truncated .so files in Docker Desktop) or exhausted /dev/shm. Try re-pulling the image cleanly: `docker rmi -f {image_hint} && docker pull {image_hint}`."
+                    ));
                 }
                 self.push_log(
                     "ERROR",
