@@ -267,7 +267,7 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
       </div>
 
       {/* Flag rows */}
-      <div className="max-h-80 overflow-y-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] divide-y divide-[var(--border-hairline)]">
+      <div className="max-h-80 overflow-y-auto modal-scroll-body rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] divide-y divide-[var(--border-hairline)]">
         {filteredSpecs.length === 0 ? (
           <div className="p-4 text-center text-[var(--label-tertiary)] text-[11px]">
             No {isVllm ? 'vLLM' : 'llama.cpp'} flags match your current filter.
@@ -285,7 +285,7 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
             return (
               <div
                 key={spec.flag}
-                className={`px-3 py-2 flex flex-col gap-1.5 ${
+                className={`flag-catalog-row px-3 py-2 flex flex-col gap-1.5 ${
                   modified ? 'bg-[var(--accent-soft)]' : ''
                 }`}
               >
@@ -569,14 +569,14 @@ export const LlamaFlagsCatalogPanel: React.FC<LlamaFlagsCatalogPanelProps> = ({
               Not yet in static catalog
             </span>
           </div>
-          <div className="max-h-44 overflow-y-auto divide-y divide-[var(--border-hairline)] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+          <div className="max-h-44 overflow-y-auto modal-scroll-body divide-y divide-[var(--border-hairline)] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
             {uncatalogedFlags.map((df) => {
               const entry = cliFlags[df.flag];
               const isEnabled = Boolean(entry);
               return (
                 <div
                   key={df.flag}
-                  className="px-2.5 py-1.5 flex items-center justify-between gap-2"
+                  className="flag-catalog-row px-2.5 py-1.5 flex items-center justify-between gap-2"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 flex-wrap">

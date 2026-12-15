@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   Check,
@@ -124,6 +124,8 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
   const [cliPreview, setCliPreview] = useState('');
   const [copiedCli, setCopiedCli] = useState(false);
   const [discoveredFlags, setDiscoveredFlags] = useState<DiscoveredCliFlag[]>([]);
+  const hasInitialEstimateRef = useRef(false);
+  const remotePeerId = remoteTarget?.peer.node_id ?? null;
   const [extraArgsText, setExtraArgsText] = useState(() =>
     (
       (remoteTarget?.inspect.active_load_config ?? remoteTarget?.inspect.saved_preset)
@@ -139,7 +141,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
 
   // Load any previously saved per-model preset from SQLite (local models only)
   useEffect(() => {
-    if (remoteTarget) return;
+    if (remotePeerId) return;
     let active = true;
     api.getModelPreset(model.id).then((saved) => {
       if (!active || !saved) return;
@@ -162,14 +164,14 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
     return () => {
       active = false;
     };
-  }, [model, settings, remoteTarget]);
+  }, [model, settings, hwProfile, remotePeerId]);
 
   // Discover supported flags from selected runtime when advanced panel (or vLLM catalog) is open
   useEffect(() => {
     if (!showAdvanced) return;
     let cancelled = false;
-    const req = remoteTarget
-      ? api.remoteDiscoverRuntimeFlags(remoteTarget.peer.node_id, config.runtime_id)
+    const req = remotePeerId
+      ? api.remoteDiscoverRuntimeFlags(remotePeerId, config.runtime_id)
       : api.discoverRuntimeFlags(config.runtime_id);
     req
       .then((flags) => {
@@ -181,39 +183,52 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [showAdvanced, config.runtime_id, remoteTarget]);
+  }, [showAdvanced, config.runtime_id, remotePeerId]);
 
-  // Live Memory Estimation + Live CLI Preview on every config change
+  // Live Memory Estimation + Live CLI Preview on every config change (debounced after initial mount)
   useEffect(() => {
     let cancelled = false;
-    if (model.gguf) {
-      if (remoteInspect) {
-        const draftSize =
-          remoteInspect.draft_models.find((d) => d.path === config.draft_model_path)
-            ?.size_bytes ?? null;
-        api
-          .estimateModelMemoryWithContext(
-            model.gguf,
-            config,
-            remoteInspect.live_memory,
-            remoteInspect.guardrail_level,
-            model.mmproj_size_bytes,
-            draftSize,
-          )
-          .then((est) => {
+    const runEstimate = () => {
+      if (model.gguf) {
+        if (remoteInspect) {
+          const draftSize =
+            remoteInspect.draft_models.find((d) => d.path === config.draft_model_path)
+              ?.size_bytes ?? null;
+          api
+            .estimateModelMemoryWithContext(
+              model.gguf,
+              config,
+              remoteInspect.live_memory,
+              remoteInspect.guardrail_level,
+              model.mmproj_size_bytes,
+              draftSize,
+            )
+            .then((est) => {
+              if (!cancelled) setEstimate(est);
+            });
+        } else {
+          api.estimateModelMemory(model.gguf, config, model.id).then((est) => {
             if (!cancelled) setEstimate(est);
           });
-      } else {
-        api.estimateModelMemory(model.gguf, config, model.id).then((est) => {
-          if (!cancelled) setEstimate(est);
-        });
+        }
       }
+      api.previewLlamaCli(config).then((cmd) => {
+        if (!cancelled) setCliPreview(cmd);
+      });
+    };
+
+    if (!hasInitialEstimateRef.current) {
+      hasInitialEstimateRef.current = true;
+      runEstimate();
+      return () => {
+        cancelled = true;
+      };
     }
-    api.previewLlamaCli(config).then((cmd) => {
-      if (!cancelled) setCliPreview(cmd);
-    });
+
+    const timerId = window.setTimeout(runEstimate, 80);
     return () => {
       cancelled = true;
+      window.clearTimeout(timerId);
     };
   }, [model.gguf, model.id, model.mmproj_size_bytes, config, vramRefreshTick, remoteInspect]);
 
@@ -436,9 +451,9 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
 
   return (
     <div className="apple-modal-backdrop">
-      <div className="w-[840px] max-w-full max-h-[92vh] apple-sheet flex flex-col">
+      <div className="w-[840px] max-w-full max-h-[92vh] apple-sheet apple-sheet-scroll flex flex-col">
         {/* Top Title */}
-        <div className="px-5 py-3.5 apple-glass border-b flex items-center justify-between">
+        <div className="px-5 py-3.5 rounded-t-[15px] bg-[var(--bg-surface)] border-b border-[var(--border-hairline)] flex items-center justify-between">
           <button
             type="button"
             onClick={onCancel}
@@ -488,7 +503,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
         />
 
         {/* Scrollable Config Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 text-[12px] bg-[var(--bg-surface)]">
+        <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden modal-scroll-body px-5 py-4 space-y-4 text-[12px] bg-[var(--bg-surface)]">
           {vllmRuntimeMissing && (
             <div className="rounded-xl bg-[var(--signal-amber-soft)] border border-[var(--signal-amber-border)] px-3.5 py-2.5 text-[12px] text-[var(--signal-amber)]">
               No vLLM Docker runtime is registered yet. Open the <strong>Runtime</strong> tab and select or register a <strong>vLLM (Docker)</strong> image (e.g. <code>vllm/vllm-openai:qwen4</code> or <code>latest</code>).
@@ -2040,7 +2055,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-5 py-3.5 bg-[var(--bg-surface-inset)] border-t border-[var(--border-hairline)] flex items-center justify-between gap-4">
+        <div className="px-5 py-3.5 rounded-b-[15px] bg-[var(--bg-surface-inset)] border-t border-[var(--border-hairline)] flex items-center justify-between gap-4">
           <div className="space-y-1.5">
             <label className="flex items-center gap-2 text-[12px] text-[var(--label-primary)] cursor-pointer">
               <input

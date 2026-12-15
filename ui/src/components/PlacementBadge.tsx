@@ -259,7 +259,7 @@ export const ComponentBreakdownView: React.FC<{
           <div
             key={seg.id}
             style={{ width: `${(seg.value / grandTotal) * 100}%` }}
-            className={`${seg.color} h-full transition-all duration-300`}
+            className={`${seg.color} h-full transition-[width] duration-200`}
             title={`${seg.label}: ${formatMiB(seg.value)}`}
           />
         ))}
@@ -347,7 +347,7 @@ export const PlacementBar: React.FC<{
           <div
             key={seg.label}
             style={{ width: `${(seg.value / grandTotal) * 100}%` }}
-            className={`${seg.color} h-full transition-all duration-300`}
+            className={`${seg.color} h-full transition-[width] duration-200`}
             title={`${seg.label}: ${formatMiB(seg.value)}`}
           />
         ))}

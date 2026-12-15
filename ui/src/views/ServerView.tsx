@@ -843,7 +843,7 @@ export const ServerView: React.FC<ServerViewProps> = ({
       {tokensModalOpen && (
         <div className="apple-modal-backdrop">
           <div className="w-[520px] max-w-full apple-sheet text-[12px]">
-            <div className="px-4 py-3 apple-glass border-b flex items-center justify-between">
+            <div className="px-4 py-3 bg-[var(--bg-surface-inset)] border-b border-[var(--border-hairline)] flex items-center justify-between">
               <span className="font-semibold text-[var(--label-primary)] flex items-center gap-2">
                 <Key className="w-4 h-4 text-[var(--accent-text)]" /> Bearer API Keys
               </span>

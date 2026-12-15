@@ -193,7 +193,7 @@ export const DownloadsPopover: React.FC<DownloadsPopoverProps> = ({
         </div>
       )}
 
-      <div className="p-3 border-b border-[var(--border-hairline)] space-y-2.5 bg-[var(--bg-surface)]/75">
+      <div className="p-3 border-b border-[var(--border-hairline)] space-y-2.5 bg-[var(--bg-popover-body)]">
         <input
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
@@ -226,7 +226,7 @@ export const DownloadsPopover: React.FC<DownloadsPopoverProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)] bg-[var(--bg-surface)]/85">
+      <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)] bg-[var(--bg-popover-body)] modal-scroll-body">
         {filtered.length === 0 ? (
           <div className="py-12 px-4 text-center text-[12px] text-[var(--label-tertiary)]">
             {activePeer

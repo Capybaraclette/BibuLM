@@ -10,6 +10,7 @@
     --bg-surface: #ffffff;
     --bg-surface-inset: #f2f2f7;
     --bg-surface-elevated: rgba(255, 255, 255, 0.88);
+    --bg-popover-body: rgba(255, 255, 255, 0.84);
     --bg-control: rgba(0, 0, 0, 0.05);
     --bg-control-hover: rgba(0, 0, 0, 0.085);
     --bg-glass: rgba(246, 246, 248, 0.80);
@@ -74,6 +75,7 @@
       --bg-surface: #232326;
       --bg-surface-inset: #1c1c1f;
       --bg-surface-elevated: rgba(38, 38, 42, 0.88);
+      --bg-popover-body: rgba(35, 35, 38, 0.84);
       --bg-control: rgba(255, 255, 255, 0.075);
       --bg-control-hover: rgba(255, 255, 255, 0.12);
       --bg-glass: rgba(28, 28, 30, 0.80);
@@ -154,6 +156,7 @@
       --bg-glass: #f2f2f5;
       --bg-sidebar: #ebebef;
       --bg-surface-elevated: #ffffff;
+      --bg-popover-body: var(--bg-surface);
     }
 
     @media (prefers-color-scheme: dark) {
@@ -161,7 +164,26 @@
         --bg-glass: #1e1e21;
         --bg-sidebar: #18181b;
         --bg-surface-elevated: #26262a;
+        --bg-popover-body: var(--bg-surface);
       }
+    }
+  }
+
+  :root.platform-windows {
+    --bg-glass: #f2f2f5;
+    --bg-sidebar: #ebebef;
+    --bg-surface-elevated: #ffffff;
+    --bg-popover-body: var(--bg-surface);
+    --shadow-popover: 0 8px 20px rgba(0, 0, 0, 0.16), 0 1px 4px rgba(0, 0, 0, 0.08);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root.platform-windows {
+      --bg-glass: #1e1e21;
+      --bg-sidebar: #18181b;
+      --bg-surface-elevated: #26262a;
+      --bg-popover-body: var(--bg-surface);
+      --shadow-popover: 0 10px 24px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08);
     }
   }
 
@@ -256,10 +278,21 @@
   }
 
   @media (prefers-reduced-transparency: reduce) {
-    .apple-glass {
+    .apple-glass,
+    .apple-modal-backdrop {
       -webkit-backdrop-filter: none;
       backdrop-filter: none;
     }
+  }
+
+  .platform-windows .apple-glass,
+  .platform-windows .apple-modal-backdrop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .platform-windows .apple-modal-backdrop {
+    background-color: rgba(0, 0, 0, 0.56);
   }
 
   .bibulm-card {
@@ -536,6 +569,20 @@
     border: 1px solid var(--border-strong);
     box-shadow: var(--shadow-popover);
     overflow: hidden;
+  }
+
+  .apple-sheet-scroll {
+    overflow: visible;
+  }
+
+  .modal-scroll-body {
+    contain: layout paint style;
+    overscroll-behavior: contain;
+  }
+
+  .flag-catalog-row {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 58px;
   }
 }
 

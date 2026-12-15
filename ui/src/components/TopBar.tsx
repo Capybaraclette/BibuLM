@@ -325,7 +325,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               />
             </div>
 
-            <div className="overflow-y-auto divide-y divide-[var(--border-hairline)] bg-[var(--bg-surface)]/80">
+            <div className="overflow-y-auto divide-y divide-[var(--border-hairline)] bg-[var(--bg-popover-body)] modal-scroll-body">
               {loadedModels.length > 0 && (
                 <div className="p-2">
                   <div className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--label-tertiary)]">
