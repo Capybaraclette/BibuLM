@@ -367,13 +367,12 @@ fn check_installer_available() -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let sh_ok = StdCommand::new("sh")
+        StdCommand::new("sh")
             .args(["-c", "command -v curl >/dev/null 2>&1"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_ok_and(|s| s.success());
-        sh_ok
+            .is_ok_and(|s| s.success())
     }
 }
 
