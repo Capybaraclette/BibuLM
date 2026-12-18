@@ -1,0 +1,99 @@
+# Configuration prek (pre-commit / pre-push) pour BibuLM
+# Documentation : https://prek.j178.dev/
+default_install_hook_types = ["pre-commit", "pre-push"]
+default_stages = ["pre-commit"]
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "check-merge-conflict", priority = 10 },
+  { id = "check-added-large-files", args = ["--maxkb=1024"], priority = 10 },
+  { id = "check-case-conflict", priority = 10 },
+  { id = "check-illegal-windows-names", priority = 10 },
+  { id = "check-toml", priority = 10 },
+  { id = "check-yaml", priority = 10 },
+  { id = "check-json", priority = 10 },
+]
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "cargo-fmt"
+name = "Cargo Format"
+entry = "cargo fmt --all -- --check"
+language = "system"
+files = '\.rs$'
+pass_filenames = false
+stages = ["pre-commit", "pre-push"]
+priority = 20
+
+[[repos.hooks]]
+id = "zizmor"
+name = "Zizmor (GitHub Actions Security)"
+entry = "zizmor --offline ."
+language = "system"
+files = '^\.github/'
+pass_filenames = false
+stages = ["pre-commit", "pre-push"]
+priority = 20
+
+[[repos.hooks]]
+id = "ui-build"
+name = "UI Typecheck & Build"
+entry = "npm --prefix ui run build"
+language = "system"
+files = '^ui/'
+pass_filenames = false
+stages = ["pre-push"]
+priority = 25
+
+[[repos.hooks]]
+id = "cargo-clippy"
+name = "Cargo Clippy"
+entry = "cargo clippy --workspace --all-targets -- -D warnings"
+language = "system"
+files = '(\.rs$|Cargo\.(toml|lock)$)'
+pass_filenames = false
+stages = ["pre-push"]
+priority = 30
+
+[[repos.hooks]]
+id = "cargo-nextest"
+name = "Cargo Nextest"
+entry = "cargo nextest run --workspace"
+language = "system"
+files = '(\.rs$|Cargo\.(toml|lock)$)'
+pass_filenames = false
+stages = ["pre-push"]
+priority = 40
+
+[[repos.hooks]]
+id = "cargo-doc-tests"
+name = "Cargo Doctests"
+entry = "cargo test --workspace --doc"
+language = "system"
+files = '(\.rs$|Cargo\.(toml|lock)$)'
+pass_filenames = false
+stages = ["pre-push"]
+priority = 50
+
+[[repos.hooks]]
+id = "cargo-deny"
+name = "Cargo Deny"
+entry = "cargo deny check"
+language = "system"
+files = '(Cargo\.(toml|lock)$|^deny\.toml$)'
+pass_filenames = false
+stages = ["pre-push"]
+priority = 60
+
+[[repos.hooks]]
+id = "go-test-linkd"
+name = "Go Test (bibulm-linkd)"
+entry = "go -C sidecars/bibulm-linkd test ./..."
+language = "system"
+files = '^sidecars/bibulm-linkd/'
+pass_filenames = false
+stages = ["pre-push"]
+priority = 60

@@ -17,6 +17,8 @@ When available on `PATH` (installed via `uv tool install astral-dev-toolchain-<t
 - **`cargo watch`**: Watch source files and re-run commands automatically on change (`cargo install cargo-watch`; e.g., `cargo watch -q -c -x 'run -q'`).
 - **`just`**: Use for project task shortcuts when a `justfile` is present.
 - **`hyperfine`**: Use for repeatable CLI or build-time benchmarks (e.g., comparing `bibulm-cli` runs before and after performance changes).
+- **`prek`**: Rust Git hook runner configured in `prek.toml` (`uv tool install prek`; `prek install` activates `pre-commit` and `pre-push` hooks). Run `prek run --all-files` for commit checks and `prek run --stage pre-push --all-files` to pre-run the full CI locally before pushing.
+- **`zizmor`**: Static security analyzer for GitHub Actions workflows configured in `.github/zizmor.yml` (`uv tool install zizmor`; run `zizmor --offline .` locally or via `prek`).
 
 To update the installed toolchain utilities:
 

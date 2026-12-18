@@ -137,6 +137,33 @@ cd sidecars/bibulm-linkd && go test ./...
 
 If a change touches behavior that depends on a real GPU, runtime download, or live Tailscale connection and cannot be automated in unit tests, mention what you verified manually in the PR description.
 
+### Git hooks (`prek` & `zizmor`)
+
+This repository includes a [`prek.toml`](./prek.toml) configuration to run fast checks on `pre-commit` and the full CI suite on `pre-push` before changes reach GitHub:
+
+```bash
+# Install prek and zizmor (via uv)
+uv tool install prek zizmor
+
+# Install pre-commit and pre-push hooks in .git/hooks
+prek install
+```
+
+You can also run the hooks manually at any time:
+
+```bash
+# Run pre-commit hooks on all tracked files
+prek run --all-files
+
+# Run the full pre-push CI suite locally
+prek run --stage pre-push --all-files
+
+# Audit GitHub Actions workflows offline
+zizmor --offline .
+```
+
+If you are offline and `cargo-deny` cannot refresh the RustSec advisory database, you can skip it for a single push with `SKIP=cargo-deny git push`.
+
 ---
 
 ## Commits & pull requests

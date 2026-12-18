@@ -1,0 +1,8 @@
+# Configuration zizmor pour les workflows GitHub Actions de BibuLM
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Autorise les tags de version (ex. @v4) tant que Dependabot/Renovate
+        # n'est pas configuré pour maintenir des SHAs complets.
+        "*": ref-pin
