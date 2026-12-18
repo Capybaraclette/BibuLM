@@ -255,6 +255,14 @@ fn remote_manage_routes(state: Arc<GatewayContext>) -> Router<Arc<GatewayContext
             get(link_vllm_prereqs_handler),
         )
         .route(
+            "/link/v1/runtimes/strata-prereqs",
+            get(link_strata_prereqs_handler),
+        )
+        .route(
+            "/link/v1/runtimes/strata-detect",
+            post(link_strata_detect_handler),
+        )
+        .route(
             "/link/v1/runtimes/flags",
             get(link_discover_runtime_flags_handler),
         )
@@ -940,6 +948,34 @@ pub fn is_valid_remote_runtime_asset(
     }
 }
 
+pub fn is_valid_remote_runtime_asset_for_backend(
+    backend: &str,
+    asset: &bibulm_runtime::ReleaseAssetInfo,
+) -> bool {
+    if bibulm_runtime::is_vllm_backend(backend) {
+        return is_valid_remote_runtime_asset(true, asset);
+    }
+    if bibulm_runtime::is_strata_backend(backend) {
+        let url = asset.download_url.as_str();
+        let lower = url.to_ascii_lowercase();
+        let valid_name = asset.name.eq_ignore_ascii_case("install.ps1")
+            || asset.name.eq_ignore_ascii_case("install.sh");
+        let valid_url = (url.starts_with("https://github.com/Niko1221/Strata/releases/download/")
+            || url == bibulm_runtime::STRATA_INSTALL_PS1_URL
+            || url == bibulm_runtime::STRATA_INSTALL_SH_URL)
+            && (lower.ends_with("/install.ps1") || lower.ends_with("/install.sh"))
+            && !lower.contains("..")
+            && !lower.contains("%2e")
+            && !lower.contains("%5c")
+            && !url.contains('\\')
+            && !url.contains('@')
+            && !url.contains('?')
+            && !url.contains('#');
+        return valid_name && valid_url && is_safe_single_filename(&asset.name);
+    }
+    is_valid_remote_runtime_asset(false, asset)
+}
+
 /// Only HuggingFace-hosted files may be downloaded remotely.
 pub fn is_valid_hf_download_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
@@ -1031,6 +1067,9 @@ async fn link_fetch_runtime_releases_handler(
         Some("vllm") => {
             bibulm_runtime::fetch_vllm_releases(settings.github_token.as_deref(), &hw_ctx).await
         }
+        Some("strata") => {
+            bibulm_runtime::fetch_strata_releases(settings.github_token.as_deref(), &hw_ctx).await
+        }
         _ => {
             bibulm_runtime::fetch_llama_cpp_releases(settings.github_token.as_deref(), &hw_ctx)
                 .await
@@ -1039,6 +1078,38 @@ async fn link_fetch_runtime_releases_handler(
     match res {
         Ok(releases) => axum::Json(releases).into_response(),
         Err(e) => openai_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+    }
+}
+
+async fn link_strata_prereqs_handler(State(ctx): State<Arc<GatewayContext>>) -> Response {
+    let hw_ctx = ctx.hw_snapshot.read().await.to_runtime_match_context();
+    match tokio::task::spawn_blocking(move || bibulm_runtime::check_strata_prerequisites(&hw_ctx))
+        .await
+    {
+        Ok(prereqs) => axum::Json(prereqs).into_response(),
+        Err(e) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn link_strata_detect_handler(State(ctx): State<Arc<GatewayContext>>) -> Response {
+    match run_db(
+        ctx.db.clone(),
+        bibulm_runtime::register_detected_strata_runtime,
+    )
+    .await
+    {
+        Ok(Ok(rec)) => {
+            let mut s = ctx.settings.write().await;
+            if s.active_runtime_id.is_none() {
+                s.active_runtime_id = Some(rec.id.clone());
+                let snap = s.clone();
+                drop(s);
+                let _ = run_db(ctx.db.clone(), move |db| db.save_settings(&snap)).await;
+            }
+            axum::Json(rec).into_response()
+        }
+        Ok(Err(e)) => openai_error(StatusCode::NOT_FOUND, &e.to_string()),
+        Err(e) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
 
@@ -1134,17 +1205,16 @@ async fn link_install_runtime_handler(
         );
     };
     let variant = req.variant;
-    let is_vllm = bibulm_runtime::is_vllm_backend(&variant.backend);
     if variant.assets.is_empty()
         || !is_safe_single_filename(&variant.id)
         || variant
             .assets
             .iter()
-            .any(|a| !is_valid_remote_runtime_asset(is_vllm, a))
+            .any(|a| !is_valid_remote_runtime_asset_for_backend(&variant.backend, a))
     {
         return openai_error(
             StatusCode::BAD_REQUEST,
-            "Runtime assets must be official llama.cpp, Basalt, or vLLM release downloads.",
+            "Runtime assets must be official llama.cpp, Basalt, vLLM, or Strata release downloads.",
         );
     }
 
@@ -1157,6 +1227,8 @@ async fn link_install_runtime_handler(
         "vLLM"
     } else if bibulm_runtime::is_basalt_backend(&variant.backend) {
         "Basalt"
+    } else if bibulm_runtime::is_strata_backend(&variant.backend) {
+        "Strata"
     } else {
         "llama.cpp"
     };
@@ -1169,6 +1241,8 @@ async fn link_install_runtime_handler(
         "vllm/vllm-openai".to_string()
     } else if bibulm_runtime::is_basalt_backend(&variant.backend) {
         "jesdga95/basalt".to_string()
+    } else if bibulm_runtime::is_strata_backend(&variant.backend) {
+        "Niko1221/Strata".to_string()
     } else {
         "ggml-org/llama.cpp".to_string()
     });
@@ -1236,7 +1310,8 @@ async fn link_install_runtime_handler(
                     let mut s = task_ctx.settings.write().await;
                     let save_opt = if s.active_runtime_id.is_none()
                         || (!bibulm_runtime::is_basalt_backend(&rec.backend)
-                            && !bibulm_runtime::is_vllm_backend(&rec.backend))
+                            && !bibulm_runtime::is_vllm_backend(&rec.backend)
+                            && !bibulm_runtime::is_strata_backend(&rec.backend))
                     {
                         s.active_runtime_id = Some(rec.id.clone());
                         Some(s.clone())
@@ -2149,5 +2224,25 @@ mod tests {
             size_bytes: 0,
         };
         assert!(is_valid_remote_runtime_asset(true, &legit_vllm));
+
+        let legit_strata = bibulm_runtime::ReleaseAssetInfo {
+            name: "install.ps1".into(),
+            download_url: "https://github.com/Niko1221/Strata/releases/latest/download/install.ps1"
+                .into(),
+            size_bytes: 0,
+        };
+        assert!(is_valid_remote_runtime_asset_for_backend(
+            "strata-cli",
+            &legit_strata
+        ));
+        let bad_strata = bibulm_runtime::ReleaseAssetInfo {
+            name: "evil.exe".into(),
+            download_url: "https://github.com/Niko1221/Strata/releases/download/v1/evil.exe".into(),
+            size_bytes: 0,
+        };
+        assert!(!is_valid_remote_runtime_asset_for_backend(
+            "strata-cli",
+            &bad_strata
+        ));
     }
 }

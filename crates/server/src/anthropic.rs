@@ -4,7 +4,8 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bibulm_core::{
-    apply_sampling_to_openai_body, sanitize_openai_body_for_basalt, sanitize_openai_body_for_vllm,
+    apply_sampling_to_openai_body, sanitize_openai_body_for_basalt,
+    sanitize_openai_body_for_strata, sanitize_openai_body_for_vllm,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -115,6 +116,14 @@ pub async fn handle_anthropic_messages(
                         .unwrap_or(&loaded.model_id);
                     obj.insert("model".into(), json!(target_alias));
                     sanitize_openai_body_for_vllm(obj);
+                } else if loaded.engine == "strata" {
+                    let target_alias = loaded
+                        .alias
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&loaded.model_id);
+                    obj.insert("model".into(), json!(target_alias));
+                    sanitize_openai_body_for_strata(obj);
                 }
             }
 

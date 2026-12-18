@@ -1,6 +1,11 @@
-use crate::cli_builder::{build_basalt_serve_args, build_llama_server_args};
+use crate::cli_builder::{
+    build_basalt_serve_args, build_llama_server_args, build_strata_launch_args,
+};
 use crate::github::{is_basalt_executable, is_basalt_runtime};
 use crate::placement_parser::parse_placement_line;
+use crate::strata::{
+    build_strata_command, is_strata_runtime, stop_strata_server, stop_strata_server_sync,
+};
 use crate::vllm_docker::{
     build_vllm_docker_run_plan, detect_docker_execution_context, force_remove_docker_container,
     force_remove_docker_container_sync, is_hf_repo_path, is_vllm_runtime,
@@ -10,7 +15,7 @@ use bibulm_core::{LoadConfig, MemoryComponentBreakdown, MemoryPlacementReport, P
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -115,6 +120,8 @@ struct ManagedInstance {
     load_config: LoadConfig,
     cli_args: Vec<String>,
     child: Child,
+    strata_cli_exe: Option<PathBuf>,
+    detached_strata: bool,
 }
 
 /// Manages `llama-server` child processes behind a Windows Job Object guard,
@@ -236,9 +243,33 @@ impl ModelSupervisor {
         let _guard = self.load_lock.lock().await;
 
         if is_jit {
+            let detached_probe = {
+                let map = self.instances.read().await;
+                map.get(&model_id)
+                    .filter(|e| e.detached_strata)
+                    .map(|e| (e.upstream_host.clone(), e.port))
+            };
+            let detached_alive = if let Some((host, port)) = detached_probe {
+                !matches!(
+                    tokio::time::timeout(
+                        Duration::from_millis(150),
+                        tokio::net::TcpStream::connect((host.as_str(), port)),
+                    )
+                    .await,
+                    Ok(Err(ref e)) if e.kind() == std::io::ErrorKind::ConnectionRefused
+                )
+            } else {
+                false
+            };
+
             let mut map = self.instances.write().await;
             if let Some(existing) = map.get_mut(&model_id) {
-                if matches!(existing.child.try_wait(), Ok(None)) {
+                let alive = if existing.detached_strata {
+                    detached_alive
+                } else {
+                    matches!(existing.child.try_wait(), Ok(None))
+                };
+                if alive {
                     existing.last_used_at = OffsetDateTime::now_utc();
                     return Ok(snapshot_instance(existing).await);
                 }
@@ -248,6 +279,7 @@ impl ModelSupervisor {
 
         let is_vllm = is_vllm_runtime(&runtime_backend, server_exe);
         let is_basalt = !is_vllm && is_basalt_runtime(&runtime_backend, server_exe);
+        let is_strata = !is_vllm && !is_basalt && is_strata_runtime(&runtime_backend, server_exe);
 
         if !is_vllm && !server_exe.is_file() {
             return Err(SupervisorError::RuntimeNotFound(
@@ -267,6 +299,8 @@ impl ModelSupervisor {
             "docker"
         } else if is_basalt {
             "basalt"
+        } else if is_strata {
+            "strata"
         } else {
             "llama-server"
         };
@@ -274,6 +308,8 @@ impl ModelSupervisor {
             "vllm".to_string()
         } else if is_basalt {
             "basalt".to_string()
+        } else if is_strata {
+            "strata".to_string()
         } else {
             "llama.cpp".to_string()
         };
@@ -326,6 +362,24 @@ impl ModelSupervisor {
                 plan.redacted_docker_args,
                 wait_secs,
                 Some(plan.served_model_name),
+            )
+        } else if is_strata {
+            let args = build_strata_launch_args(&config, "127.0.0.1", port);
+            let mut c = build_strata_command(server_exe);
+            c.args(&args)
+                .env("NO_COLOR", "1")
+                .env("PYTHONUNBUFFERED", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            configure_runtime_command(&mut c, server_exe);
+            (
+                c,
+                "127.0.0.1".to_string(),
+                None,
+                args,
+                600,
+                config.model_alias.clone(),
             )
         } else {
             let args = if is_basalt {
@@ -400,6 +454,8 @@ impl ModelSupervisor {
             "VLLM"
         } else if is_basalt {
             "BASALT"
+        } else if is_strata {
+            "STRATA"
         } else {
             "LLAMA"
         };
@@ -441,49 +497,73 @@ impl ModelSupervisor {
             .expect("reqwest client");
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let mut strata_launch_exited_ok = false;
         loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                if let Some(ref cname) = container_name {
-                    force_remove_docker_container(cname).await;
-                }
-                let mut tail =
-                    drain_pumps_and_tail(stdout_pump.take(), stderr_pump.take(), &startup_tail)
-                        .await;
-                if is_basalt {
-                    if status.code() == Some(-1073741515) {
-                        tail.push_str("\nHint: CUDA 13 runtime DLLs (cudart/cublas) were not found on PATH. Install NVIDIA CUDA 13 Toolkit or a llama.cpp CUDA 13 runtime in the Runtime tab.");
-                    } else if tail.contains("No module named") || tail.contains("python") {
-                        tail.push_str("\nHint: Basalt requires Python 3.12+ and its dependencies in a .venv at the Basalt runtime root (`py -3.12 -m venv .venv` and `.venv\\Scripts\\pip install -r requirements.txt`).");
+            if !strata_launch_exited_ok && let Ok(Some(status)) = child.try_wait() {
+                if is_strata && status.success() {
+                    strata_launch_exited_ok = true;
+                    self.push_log(
+                        "INFO",
+                        "SUPERVISOR",
+                        "strata launch exited cleanly (0); waiting for Strata server /health...",
+                    )
+                    .await;
+                } else {
+                    if let Some(ref cname) = container_name {
+                        force_remove_docker_container(cname).await;
                     }
-                } else if is_vllm && status.code() == Some(135) {
-                    let image_hint = vllm_image_from_server_exe(server_exe)
-                        .unwrap_or_else(|| "vllm/vllm-openai:latest".to_string());
-                    tail.push_str(&format!(
-                        "\nHint: Exit code 135 is SIGBUS (Bus error), typically caused by a corrupted/truncated local Docker image layer (e.g. truncated .so files in Docker Desktop) or exhausted /dev/shm. Try re-pulling the image cleanly: `docker rmi -f {image_hint} && docker pull {image_hint}`."
-                    ));
+                    let mut tail =
+                        drain_pumps_and_tail(stdout_pump.take(), stderr_pump.take(), &startup_tail)
+                            .await;
+                    if is_basalt {
+                        if status.code() == Some(-1073741515) {
+                            tail.push_str("\nHint: CUDA 13 runtime DLLs (cudart/cublas) were not found on PATH. Install NVIDIA CUDA 13 Toolkit or a llama.cpp CUDA 13 runtime in the Runtime tab.");
+                        } else if tail.contains("No module named") || tail.contains("python") {
+                            tail.push_str("\nHint: Basalt requires Python 3.12+ and its dependencies in a .venv at the Basalt runtime root (`py -3.12 -m venv .venv` and `.venv\\Scripts\\pip install -r requirements.txt`).");
+                        }
+                    } else if is_strata {
+                        let low_tail = tail.to_ascii_lowercase();
+                        if low_tail.contains("not supported")
+                            || low_tail.contains("model size")
+                            || low_tail.contains("fingerprint")
+                        {
+                            tail.push_str("\nHint: Strata supports specific MoE architectures and GGUF layouts. Try switching this model's engine to `llama.cpp` in Load Config.");
+                        }
+                    } else if is_vllm && status.code() == Some(135) {
+                        let image_hint = vllm_image_from_server_exe(server_exe)
+                            .unwrap_or_else(|| "vllm/vllm-openai:latest".to_string());
+                        tail.push_str(&format!(
+                            "\nHint: Exit code 135 is SIGBUS (Bus error), typically caused by a corrupted/truncated local Docker image layer (e.g. truncated .so files in Docker Desktop) or exhausted /dev/shm. Try re-pulling the image cleanly: `docker rmi -f {image_hint} && docker pull {image_hint}`."
+                        ));
+                    }
+                    self.push_log(
+                        "ERROR",
+                        "SUPERVISOR",
+                        format!("{engine_bin} exited prematurely ({status}): {tail}"),
+                    )
+                    .await;
+                    return Err(SupervisorError::ExitedEarly {
+                        binary: engine_bin.to_string(),
+                        code: status.code(),
+                        tail,
+                    });
                 }
-                self.push_log(
-                    "ERROR",
-                    "SUPERVISOR",
-                    format!("{engine_bin} exited prematurely ({status}): {tail}"),
-                )
-                .await;
-                return Err(SupervisorError::ExitedEarly {
-                    binary: engine_bin.to_string(),
-                    code: status.code(),
-                    tail,
-                });
             }
 
             if let Ok(resp) = client.get(&health_url).send().await
                 && resp.status().is_success()
             {
                 let body = resp.text().await.unwrap_or_default();
-                let still_loading = is_basalt
+                let still_loading = (is_basalt || is_strata)
                     && serde_json::from_str::<serde_json::Value>(&body)
                         .ok()
-                        .and_then(|v| v.get("loaded").and_then(|b| b.as_bool()))
-                        == Some(false);
+                        .is_some_and(|v| {
+                            v.get("loaded").and_then(|b| b.as_bool()) == Some(false)
+                                || v.get("status").and_then(|s| s.as_str()).is_some_and(|s| {
+                                    s.eq_ignore_ascii_case("loading")
+                                        || s.eq_ignore_ascii_case("starting")
+                                })
+                        });
                 if !still_loading {
                     // Brief yield so buffered startup log lines drain through stream pumps before snapshot.
                     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -494,6 +574,9 @@ impl ModelSupervisor {
             if tokio::time::Instant::now() >= deadline {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                if is_strata {
+                    stop_strata_server(server_exe).await;
+                }
                 if let Some(ref cname) = container_name {
                     force_remove_docker_container(cname).await;
                 }
@@ -508,7 +591,7 @@ impl ModelSupervisor {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
-        if is_vllm
+        if (is_vllm || is_strata)
             && let Ok(resp) = client
                 .get(format!("http://{upstream_host}:{port}/v1/models"))
                 .send()
@@ -547,6 +630,8 @@ impl ModelSupervisor {
             load_config: config,
             cli_args: stored_cli_args,
             child,
+            strata_cli_exe: is_strata.then(|| server_exe.to_path_buf()),
+            detached_strata: is_strata,
         };
 
         let info_snap = snapshot_instance(&inst).await;
@@ -642,11 +727,36 @@ impl ModelSupervisor {
     }
 
     pub async fn list_loaded(&self) -> Vec<LoadedModelInfo> {
+        let detached_probes: Vec<(String, String, u16)> = {
+            let map = self.instances.read().await;
+            map.iter()
+                .filter(|(_, inst)| inst.detached_strata)
+                .map(|(id, inst)| (id.clone(), inst.upstream_host.clone(), inst.port))
+                .collect()
+        };
+        let mut dead_detached = Vec::new();
+        for (id, host, port) in detached_probes {
+            if matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(150),
+                    tokio::net::TcpStream::connect((host.as_str(), port)),
+                )
+                .await,
+                Ok(Err(ref e)) if e.kind() == std::io::ErrorKind::ConnectionRefused
+            ) {
+                dead_detached.push(id);
+            }
+        }
+
         let mut map = self.instances.write().await;
         // Reap any crashed child processes automatically
         let mut crashed = Vec::new();
         for (id, inst) in map.iter_mut() {
-            if let Ok(Some(_)) = inst.child.try_wait() {
+            if inst.detached_strata {
+                if dead_detached.contains(id) {
+                    crashed.push(id.clone());
+                }
+            } else if let Ok(Some(_)) = inst.child.try_wait() {
                 crashed.push(id.clone());
             }
         }
@@ -807,6 +917,9 @@ impl Drop for ModelSupervisor {
             for inst in map.values() {
                 if let Some(ref cname) = inst.container_name {
                     force_remove_docker_container_sync(cname);
+                }
+                if let Some(ref exe) = inst.strata_cli_exe {
+                    stop_strata_server_sync(exe);
                 }
             }
         }
@@ -1050,6 +1163,9 @@ fn validate_basalt_launch_args(config: &LoadConfig) -> Result<(), SupervisorErro
 async fn terminate_instance_process(inst: &mut ManagedInstance) {
     if let Some(ref cname) = inst.container_name {
         force_remove_docker_container(cname).await;
+    }
+    if let Some(ref exe) = inst.strata_cli_exe {
+        stop_strata_server(exe).await;
     }
     #[cfg(target_os = "windows")]
     if inst.engine == "basalt"
@@ -1348,6 +1464,8 @@ mod tests {
                 load_config: LoadConfig::new(PathBuf::from("model.gguf")),
                 cli_args: vec![],
                 child,
+                strata_cli_exe: None,
+                detached_strata: false,
             },
         );
         drop(guard);

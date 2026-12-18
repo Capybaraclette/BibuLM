@@ -63,14 +63,15 @@ OPTIONS:
 ";
 
 pub const RUNTIME_HELP: &str = "\
-bibulm runtime - manage llama.cpp, Basalt, and vLLM (Docker) runtimes
+bibulm runtime - manage llama.cpp, Basalt, vLLM (Docker), and Strata runtimes
 
 USAGE:
     bibulm runtime list
-    bibulm runtime releases [--engine llama.cpp|basalt|vllm] [--basalt|--vllm]
-    bibulm runtime install [--engine llama.cpp|basalt|vllm] [--basalt|--vllm] [--tag <TAG>] [--backend <BACKEND>]
+    bibulm runtime releases [--engine llama.cpp|basalt|vllm|strata] [--basalt|--vllm|--strata]
+    bibulm runtime install [--engine llama.cpp|basalt|vllm|strata] [--basalt|--vllm|--strata] [--tag <TAG>] [--backend <BACKEND>]
     bibulm runtime check-basalt
     bibulm runtime check-vllm
+    bibulm runtime check-strata
     bibulm runtime use <ID>
     bibulm runtime remove <ID>
 ";
@@ -138,6 +139,7 @@ pub enum RuntimeCmd {
     },
     CheckBasalt,
     CheckVllm,
+    CheckStrata,
     Use(String),
     Remove(String),
 }
@@ -393,6 +395,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
             let engine_opt = nonempty(o.value(&["--engine"])?);
             let basalt_flag = o.flag(&["--basalt"]);
             let vllm_flag = o.flag(&["--vllm"]);
+            let strata_flag = o.flag(&["--strata"]);
             let tag = nonempty(o.value(&["--tag"])?);
             let backend = nonempty(o.value(&["--backend"])?);
             let engine = if vllm_flag
@@ -413,6 +416,15 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
                     .is_some_and(|b| b.to_ascii_lowercase().starts_with("basalt"))
             {
                 "basalt".to_string()
+            } else if strata_flag
+                || engine_opt
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("strata"))
+                || backend
+                    .as_deref()
+                    .is_some_and(|b| b.to_ascii_lowercase().starts_with("strata"))
+            {
+                "strata".to_string()
             } else {
                 "llama.cpp".to_string()
             };
@@ -428,6 +440,7 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Pa
                 },
                 "check-basalt" => RuntimeCmd::CheckBasalt,
                 "check-vllm" => RuntimeCmd::CheckVllm,
+                "check-strata" => RuntimeCmd::CheckStrata,
                 "use" => RuntimeCmd::Use(
                     pos.get(1)
                         .cloned()
@@ -618,6 +631,26 @@ mod tests {
         assert_eq!(
             p(&["runtime", "check-vllm"]).unwrap().command,
             Command::Runtime(RuntimeCmd::CheckVllm)
+        );
+        assert_eq!(
+            p(&["runtime", "check-strata"]).unwrap().command,
+            Command::Runtime(RuntimeCmd::CheckStrata)
+        );
+        assert_eq!(
+            p(&["runtime", "install", "--strata"]).unwrap().command,
+            Command::Runtime(RuntimeCmd::Install {
+                engine: "strata".into(),
+                tag: None,
+                backend: None,
+            })
+        );
+        assert_eq!(
+            p(&["runtime", "releases", "--engine", "strata"])
+                .unwrap()
+                .command,
+            Command::Runtime(RuntimeCmd::Releases {
+                engine: "strata".into(),
+            })
         );
         assert_eq!(
             p(&["runtime", "install", "--vllm", "--tag", "channels"])

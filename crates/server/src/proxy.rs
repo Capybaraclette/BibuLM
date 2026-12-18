@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bibulm_core::{
     SamplingParams, apply_sampling_to_openai_body, sanitize_openai_body_for_basalt,
-    sanitize_openai_body_for_vllm,
+    sanitize_openai_body_for_strata, sanitize_openai_body_for_vllm,
 };
 use bibulm_runtime::ModelSupervisor;
 use bytes::Bytes;
@@ -115,6 +115,16 @@ pub async fn proxy_openai_post(
                     .unwrap_or(&loaded.model_id);
                 obj.insert("model".into(), json!(target_alias));
                 sanitize_openai_body_for_vllm(obj);
+            } else if loaded.engine == "strata"
+                && let Some(obj) = payload.as_object_mut()
+            {
+                let target_alias = loaded
+                    .alias
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&loaded.model_id);
+                obj.insert("model".into(), json!(target_alias));
+                sanitize_openai_body_for_strata(obj);
             }
 
             ctx.supervisor.begin_request(&loaded.model_id).await;

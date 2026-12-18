@@ -444,6 +444,13 @@ impl GatewayContext {
         };
 
         // 4. Load saved per-model LoadConfig preset or build smart default
+        let runtimes = self
+            .db
+            .list_runtimes()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let has_strata_runtime = runtimes.iter().any(|r| {
+            bibulm_runtime::is_strata_runtime(&r.backend, std::path::Path::new(&r.server_exe))
+        });
         let hw_snap = self.hw_snapshot.read().await.clone();
         let mut load_cfg = self
             .db
@@ -461,6 +468,11 @@ impl GatewayContext {
                     c.cache_type_v = None;
                     c.enable_vision = local.supports_vision;
                     c.ctx_size = c.ctx_size.min(8192);
+                } else if local.format == "gguf" && local.strata_recommended && has_strata_runtime {
+                    c.engine = Some("strata".to_string());
+                    c.cache_type_k = None;
+                    c.cache_type_v = None;
+                    c.ctx_size = c.ctx_size.max(32768);
                 } else if local.format == "safetensors" || local.format == "vllm_hf" {
                     c.engine = Some("vllm".to_string());
                     c.cache_type_k = None;
@@ -536,15 +548,12 @@ impl GatewayContext {
         }
 
         // 5. Resolve runtime binary (model-pinned > matching engine active default > matching engine latest)
-        let runtimes = self
-            .db
-            .list_runtimes()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let runtime = bibulm_runtime::select_runtime_for_model(
+        let runtime = bibulm_runtime::select_runtime_for_model_with_engine(
             &runtimes,
             load_cfg.runtime_id.as_deref(),
             cfg_snap.active_runtime_id.as_deref(),
             &local.path,
+            load_cfg.engine.as_deref(),
         )
         .cloned()
         .map_err(|msg| (StatusCode::SERVICE_UNAVAILABLE, msg))?;
@@ -758,11 +767,12 @@ impl GatewayContext {
             .db
             .list_runtimes()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let runtime = bibulm_runtime::select_runtime_for_model(
+        let runtime = bibulm_runtime::select_runtime_for_model_with_engine(
             &runtimes,
             load_cfg.runtime_id.as_deref(),
             cfg_snap.active_runtime_id.as_deref(),
             &local.path,
+            load_cfg.engine.as_deref(),
         )
         .cloned()
         .map_err(|msg| (StatusCode::SERVICE_UNAVAILABLE, msg))?;

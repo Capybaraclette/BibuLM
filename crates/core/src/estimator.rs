@@ -693,6 +693,9 @@ pub fn estimate_memory_usage_with_sizes(
             draft_size_bytes,
         );
     }
+    if crate::strata::is_strata_load_config(config) {
+        return estimate_strata_memory_usage(meta, config, live_ctx, guardrail, mmproj_size_bytes);
+    }
     let avail_vram_mib = live_ctx.available_vram_mib;
     let avail_ram_mib = live_ctx.available_ram_mib;
     let total_layers = meta.effective_layer_count().unwrap_or(32).max(1);
@@ -1188,6 +1191,180 @@ fn estimate_basalt_memory_usage(
         weights_ram_mib,
         kv_cache_vram_mib: kv_vram_mib,
         kv_cache_ram_mib: kv_ram_mib,
+        compute_vram_mib,
+        compute_ram_mib,
+        total_vram_mib,
+        total_ram_mib,
+        vram_utilization_pct,
+        ram_utilization_pct,
+        fit_verdict,
+        recommended_n_cpu_moe: None,
+        guardrail_warning,
+        breakdown,
+        vision_available_mib,
+        mtp_available_mib,
+        ple_available_mib,
+        hardware_vram_total_mib: live_ctx.hardware_vram_total_mib,
+        current_vram_used_mib: live_ctx.current_vram_used_mib,
+        available_vram_mib: live_ctx.available_vram_mib,
+        hardware_ram_total_mib: live_ctx.hardware_ram_total_mib,
+        current_ram_used_mib: live_ctx.current_ram_used_mib,
+        available_ram_mib: live_ctx.available_ram_mib,
+        vram_sample_count: live_ctx.vram_sample_count,
+    }
+}
+
+/// Estimates Strata's 3-tier MoE placement:
+/// - VRAM: dense core (attention, shared experts, norms, routers) + MTP + vision + KV cache + compute + adaptive hot-expert cache
+/// - RAM: host-pinned pool for remaining experts (+ PLE if present)
+/// - NVMe/disk: overflow if total experts exceed VRAM + RAM
+fn estimate_strata_memory_usage(
+    meta: &GgufMetadata,
+    config: &LoadConfig,
+    live_ctx: LiveMemoryContext,
+    guardrail: GuardrailLevel,
+    mmproj_size_bytes: Option<u64>,
+) -> MemoryEstimate {
+    let avail_vram_mib = live_ctx.available_vram_mib;
+    let avail_ram_mib = live_ctx.available_ram_mib;
+    let tokens = extra_args_tokens(config);
+
+    let kv_str = cli_flag_scalar(config, &["--kv"])
+        .or_else(|| extra_flag_last_value(&tokens, &["--kv"]))
+        .map(|s| s.trim().to_ascii_lowercase());
+    let kv_scale_from_f16 = match kv_str.as_deref().unwrap_or("auto") {
+        "fp16" | "f16" => 1.0,
+        "k8v4" => 0.375,
+        "q4_0" => 0.25,
+        // "int8" and "auto" (Strata defaults to quantized/int8-friendly KV on tight VRAM)
+        _ => 0.5,
+    };
+
+    let mut kv_cfg = config.clone();
+    kv_cfg.cache_type_k = Some(KvQuantType::F16);
+    kv_cfg.cache_type_v = Some(KvQuantType::F16);
+    kv_cfg.offload_kv_cache = true;
+    kv_cfg.unified_kv_cache = true;
+    kv_cfg.flash_attention = FlashAttentionMode::On;
+    kv_cfg.parallel_slots = config.parallel_slots.max(1);
+    let kv_vram_mib = (estimate_kv_cache_bytes(meta, &kv_cfg) * kv_scale_from_f16) / MIB;
+
+    let (dense_vram_mib, total_moe_mib) = if meta.tensor_summary.total_tensor_bytes > 0 {
+        (
+            meta.tensor_summary.total_hot_bytes() as f64 / MIB,
+            meta.tensor_summary.total_routed_expert_bytes() as f64 / MIB,
+        )
+    } else {
+        let total_mib = meta.total_size_bytes as f64 / MIB;
+        if meta.is_moe {
+            (total_mib * 0.12, total_mib * 0.88)
+        } else {
+            (total_mib, 0.0)
+        }
+    };
+
+    let mtp_available_mib = meta.tensor_summary.total_mtp_bytes() as f64 / MIB;
+    let mtp_vram_mib = mtp_available_mib;
+
+    let vision_available_mib = mmproj_size_bytes
+        .filter(|&b| b > 0)
+        .map(|b| b as f64 / MIB)
+        .or_else(|| {
+            config
+                .mmproj_path
+                .as_deref()
+                .filter(|p| p.is_file())
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len() as f64 / MIB)
+        })
+        .unwrap_or(0.0);
+    let vision_vram_mib = if config.enable_vision && vision_available_mib > 0.0 {
+        vision_available_mib
+    } else {
+        0.0
+    };
+
+    let compute_vram_mib = 512.0;
+    let compute_ram_mib = 256.0;
+    let core_vram_mib =
+        dense_vram_mib + mtp_vram_mib + vision_vram_mib + kv_vram_mib + compute_vram_mib;
+
+    let vram_reserve_mib = cli_flag_scalar(config, &["--vram-reserve-mib"])
+        .or_else(|| extra_flag_last_value(&tokens, &["--vram-reserve-mib"]))
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|v| v.max(256.0))
+        .unwrap_or(1024.0);
+
+    let expert_vram_budget = (avail_vram_mib - core_vram_mib - vram_reserve_mib).max(0.0);
+    let moe_experts_vram_mib = total_moe_mib.min(expert_vram_budget);
+    let remaining_moe_mib = (total_moe_mib - moe_experts_vram_mib).max(0.0);
+
+    let ple_available_mib = meta.tensor_summary.per_layer_embd_bytes as f64 / MIB;
+    let ple_ram_mib = ple_available_mib.min(avail_ram_mib.max(0.0));
+    let rem_ram_for_experts = (avail_ram_mib - ple_ram_mib - compute_ram_mib).max(0.0);
+    let moe_experts_ram_mib = if avail_ram_mib > 0.0 {
+        remaining_moe_mib.min(rem_ram_for_experts)
+    } else {
+        remaining_moe_mib
+    };
+    let nvme_spill_mib = (remaining_moe_mib - moe_experts_ram_mib).max(0.0);
+    let ple_disk_mib = (ple_available_mib - ple_ram_mib).max(0.0) + nvme_spill_mib;
+
+    let breakdown = MemoryComponentBreakdown {
+        dense_vram_mib,
+        dense_ram_mib: 0.0,
+        moe_experts_vram_mib,
+        moe_experts_ram_mib,
+        mtp_vram_mib,
+        mtp_ram_mib: 0.0,
+        ple_vram_mib: 0.0,
+        ple_ram_mib,
+        ple_disk_mib,
+        vision_vram_mib,
+        vision_ram_mib: 0.0,
+        kv_cache_vram_mib: kv_vram_mib,
+        kv_cache_ram_mib: 0.0,
+        compute_vram_mib,
+        compute_ram_mib,
+        source: "estimated_strata".to_string(),
+    };
+
+    let weights_vram_mib = dense_vram_mib + moe_experts_vram_mib + mtp_vram_mib + vision_vram_mib;
+    let weights_ram_mib = moe_experts_ram_mib + ple_ram_mib;
+    let total_vram_mib = breakdown.total_vram_mib();
+    let total_ram_mib = breakdown.total_ram_mib();
+
+    let vram_utilization_pct = if avail_vram_mib > 0.0 {
+        (total_vram_mib / avail_vram_mib) * 100.0
+    } else {
+        0.0
+    };
+    let ram_utilization_pct = if avail_ram_mib > 0.0 {
+        (total_ram_mib / avail_ram_mib) * 100.0
+    } else {
+        0.0
+    };
+
+    let fit_verdict = if avail_vram_mib <= 0.0 {
+        FitVerdict::CpuOnly
+    } else if core_vram_mib > avail_vram_mib * 1.02 {
+        FitVerdict::TooLarge
+    } else if moe_experts_ram_mib > 1.0 || nvme_spill_mib > 1.0 {
+        FitVerdict::MoeHybrid
+    } else {
+        FitVerdict::FullGpu
+    };
+
+    // Guardrails check core_vram_mib (required hot VRAM) against available VRAM so large MoEs
+    // whose cold experts reside in host RAM / NVMe are not falsely blocked.
+    let guardrail_warning =
+        evaluate_guardrail_warning(guardrail, &live_ctx, core_vram_mib, total_ram_mib);
+
+    MemoryEstimate {
+        weights_vram_mib,
+        weights_ram_mib,
+        kv_cache_vram_mib: kv_vram_mib,
+        kv_cache_ram_mib: 0.0,
         compute_vram_mib,
         compute_ram_mib,
         total_vram_mib,
@@ -2297,5 +2474,36 @@ mod tests {
             estimate_memory_usage(&meta, &cfg_disk, 24576.0, 65536.0, GuardrailLevel::Balanced);
         assert_eq!(est_disk.breakdown.ple_ram_mib, 0.0);
         assert!((est_disk.breakdown.ple_disk_mib - 14.0 * 1024.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn estimates_strata_three_tier_moe_fit_on_12gb_vram_and_64gb_ram() {
+        let mut meta = sample_moe_meta();
+        meta.architecture = Some("qwen3next".into());
+        meta.name = Some("Qwen3.8-Flash-Next-IQ3_S".into());
+        meta.tensor_summary.non_layer_hot_bytes = 512 * 1024 * 1024;
+        meta.tensor_summary.per_layer_hot_bytes.clear();
+        meta.tensor_summary.per_layer_routed_expert_bytes.clear();
+        for i in 0..48 {
+            meta.tensor_summary
+                .per_layer_hot_bytes
+                .insert(i, 96 * 1024 * 1024); // ~4.5 GiB dense core
+            meta.tensor_summary
+                .per_layer_routed_expert_bytes
+                .insert(i, 900 * 1024 * 1024); // ~42.2 GiB routed experts
+        }
+        meta.tensor_summary.non_layer_mtp_bytes = 256 * 1024 * 1024;
+
+        let mut cfg = LoadConfig::new("Qwen3.8-Flash-Next-IQ3_S.gguf");
+        cfg.engine = Some("strata".into());
+        cfg.ctx_size = 32768;
+
+        let est = estimate_memory_usage(&meta, &cfg, 12288.0, 65536.0, GuardrailLevel::Strict);
+        assert_eq!(est.breakdown.source, "estimated_strata");
+        assert_eq!(est.fit_verdict, FitVerdict::MoeHybrid);
+        assert!(est.guardrail_warning.is_none());
+        assert!(est.breakdown.moe_experts_vram_mib > 0.0);
+        assert!(est.breakdown.moe_experts_ram_mib > 30_000.0);
+        assert!(est.total_vram_mib <= 12288.0);
     }
 }

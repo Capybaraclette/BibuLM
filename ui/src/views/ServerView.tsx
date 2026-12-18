@@ -551,6 +551,34 @@ export const ServerView: React.FC<ServerViewProps> = ({
                                       {liveMetrics.predicted_tok_s.toFixed(1)} tok/s
                                     </span>
                                   )}
+                                {liveMetrics.expert_cache_hit_rate != null && (
+                                  <span
+                                    className="apple-badge apple-badge-teal"
+                                    title="Strata VRAM hot-expert cache hit rate"
+                                  >
+                                    Expert Hit{' '}
+                                    {(
+                                      (liveMetrics.expert_cache_hit_rate <= 1
+                                        ? liveMetrics.expert_cache_hit_rate * 100
+                                        : liveMetrics.expert_cache_hit_rate)
+                                    ).toFixed(0)}
+                                    %
+                                  </span>
+                                )}
+                                {liveMetrics.drafts_accepted_rate != null && (
+                                  <span
+                                    className="apple-badge apple-badge-purple"
+                                    title="Strata speculative/MTP draft token acceptance rate"
+                                  >
+                                    MTP Accept{' '}
+                                    {(
+                                      (liveMetrics.drafts_accepted_rate <= 1
+                                        ? liveMetrics.drafts_accepted_rate * 100
+                                        : liveMetrics.drafts_accepted_rate)
+                                    ).toFixed(0)}
+                                    %
+                                  </span>
+                                )}
                               </div>
                             )}
                           </div>

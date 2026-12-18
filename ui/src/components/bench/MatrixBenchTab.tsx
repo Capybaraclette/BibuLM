@@ -8,7 +8,15 @@ import type {
   LoadedModelInfo,
   LocalModelEntry,
 } from '../../types';
-import { api, formatBytes, getBasaltKvOptions, isBasaltRuntime, isVllmModel, isVllmRuntime } from '../../api';
+import {
+  api,
+  formatBytes,
+  getBasaltKvOptions,
+  isBasaltRuntime,
+  isStrataRuntime,
+  isVllmModel,
+  isVllmRuntime,
+} from '../../api';
 import { fileNameOnly } from '../load-config/FieldPrimitives';
 
 interface MatrixBenchTabProps {
@@ -121,6 +129,16 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
       chosenModel &&
       (chosenModel.format === 'basalt' || chosenModel.path.toLowerCase().endsWith('.basalt')),
   );
+  const activeIsStrata = Boolean(
+    activeModel &&
+      chosenModel &&
+      activeModel.model_id === chosenModel.id &&
+      activeModel.engine === 'strata',
+  );
+  const selectedRuntimeIsStrata = Boolean(
+    !isVllmModelSelected && !isBasaltModel && isStrataRuntime(runtimes.find((r) => r.id === selectedRuntimeId)),
+  );
+  const isStrataSelected = activeIsStrata || selectedRuntimeIsStrata;
 
   const basaltKvMeta = getBasaltKvOptions(chosenModel?.architecture);
 
@@ -145,12 +163,19 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
 
   useEffect(() => {
     if (compatibleRuntimes.length === 0) return;
+    if (activeIsStrata) {
+      const strataRt = compatibleRuntimes.find((r) => isStrataRuntime(r));
+      if (strataRt && !isStrataRuntime(compatibleRuntimes.find((r) => r.id === selectedRuntimeId))) {
+        setSelectedRuntimeId(strataRt.id);
+        return;
+      }
+    }
     if (!compatibleRuntimes.some((r) => r.id === selectedRuntimeId)) {
       const preferred =
         compatibleRuntimes.find((r) => r.bench_exe)?.id ?? compatibleRuntimes[0].id;
       setSelectedRuntimeId(preferred);
     }
-  }, [compatibleRuntimes, selectedRuntimeId]);
+  }, [compatibleRuntimes, selectedRuntimeId, activeIsStrata]);
 
   const chosenRuntime = useMemo(
     () =>
@@ -214,6 +239,7 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
     const parsedMaxCtx = parseInt(basaltMaxCtxRaw.trim(), 10);
     const useVllm = isVllmModelSelected || isVllmRuntime(chosenRuntime);
     const useBasalt = !useVllm && (isBasaltModel || isBasaltRuntime(chosenRuntime));
+    const useStrata = !useVllm && !useBasalt && isStrataRuntime(chosenRuntime);
     const parsedReqRate = parseFloat(vllmRequestRateRaw.trim());
     const parsedMaxConc = parseInt(vllmMaxConcurrencyRaw.trim(), 10);
 
@@ -267,7 +293,25 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                 Number.isFinite(parsedMaxCtx) && parsedMaxCtx > 0 ? parsedMaxCtx : null,
               basalt_gpu: basaltGpuRaw.trim() || null,
             }
-          : {
+          : useStrata
+            ? {
+                model_path: chosenModel.path,
+                model_id: chosenModel.id,
+                runtime_tag: chosenRuntime?.tag ?? 'active',
+                prompt_sizes: [],
+                gen_sizes: [],
+                n_gpu_layers: [],
+                flash_attn: [],
+                cache_types_k: [],
+                cache_types_v: [],
+                threads: null,
+                batch_size: null,
+                ubatch_size: null,
+                repetitions: 1,
+                ple_path: null,
+                extra_args: basaltExtraArgsRaw.trim() ? [basaltExtraArgsRaw.trim()] : [],
+              }
+            : {
               model_path: chosenModel.path,
               model_id: chosenModel.id,
               runtime_tag: chosenRuntime?.tag ?? 'active',
@@ -285,7 +329,7 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
               extra_args: [],
             },
       );
-      setLastRunWasBasalt(useBasalt || useVllm);
+      setLastRunWasBasalt(useBasalt || useVllm || useStrata);
       setRows(result);
     } catch (e) {
       setError(String(e));
@@ -318,7 +362,9 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                   ? 'vllm bench serve Benchmark'
                   : isBasaltModel
                     ? 'basalt-bench Suite'
-                    : 'llama-bench Sweep Matrix'}
+                    : isStrataSelected
+                      ? 'Strata Bench Suite'
+                      : 'llama-bench Sweep Matrix'}
               </span>
             </div>
             <div className="text-[11px] text-[var(--label-secondary)] mt-0.5">
@@ -332,6 +378,11 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                   Runs native <code className="font-mono text-[var(--label-primary)]">basalt-bench -o json</code>{' '}
                   across decode fixtures (<code className="font-mono">conv, struct, prose</code>) and
                   prefill depths with speculative acceptance stats.
+                </>
+              ) : isStrataSelected ? (
+                <>
+                  Runs <code className="font-mono text-[var(--label-primary)]">strata bench run</code>{' '}
+                  against your loaded Strata server instance (requires model loaded via Strata).
                 </>
               ) : (
                 <>
@@ -363,12 +414,16 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                   ? 'Running vllm bench…'
                   : isBasaltModel
                     ? 'Running basalt-bench…'
-                    : 'Running Matrix…'
+                    : isStrataSelected
+                      ? 'Running strata bench…'
+                      : 'Running Matrix…'
                 : isVllmModelSelected
                   ? 'Run vllm bench serve'
                   : isBasaltModel
                     ? 'Run basalt-bench'
-                    : 'Run llama-bench Sweep'}
+                    : isStrataSelected
+                      ? 'Run strata bench'
+                      : 'Run llama-bench Sweep'}
             </span>
           </button>
         </div>
@@ -418,7 +473,9 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                   ? 'vLLM Docker Runtime'
                   : isBasaltModel
                     ? 'Basalt Runtime'
-                    : 'llama.cpp Runtime'}
+                    : isStrataSelected
+                      ? 'Strata CLI Runtime'
+                      : 'llama.cpp / Strata Runtime'}
               </span>
               {chosenRuntime && (
                 <span
@@ -431,7 +488,9 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
                       ? 'vllm bench ready'
                       : isBasaltModel
                         ? 'basalt-bench ready'
-                        : 'llama-bench ready'
+                        : isStrataSelected
+                          ? 'strata bench ready'
+                          : 'llama-bench ready'
                     : 'bench_exe missing'}
                 </span>
               )}
@@ -533,7 +592,24 @@ export const MatrixBenchTab: React.FC<MatrixBenchTabProps> = ({
           );
         })()}
 
-        {isVllmModelSelected ? (
+        {isStrataSelected ? (
+          <div className="space-y-2 text-[12px]">
+            <div className="apple-card-inset p-3 text-[11px] text-[var(--label-secondary)]">
+              <code className="font-mono text-[var(--label-primary)]">strata bench run</code> benchmarks the currently loaded Strata server instance using Strata's benchmark suite and records TTFT, throughput, and MTP acceptance stats.
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-[var(--label-secondary)]">
+                Extra <code className="font-mono">strata bench</code> arguments (optional)
+              </label>
+              <input
+                value={basaltExtraArgsRaw}
+                onChange={(e) => setBasaltExtraArgsRaw(e.target.value)}
+                placeholder="e.g. --suite short"
+                className="w-full bibulm-input font-mono"
+              />
+            </div>
+          </div>
+        ) : isVllmModelSelected ? (
           <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5 text-[12px]">
             <div className="space-y-1">
               <label className="text-[11px] text-[var(--label-secondary)]">Num Prompts</label>

@@ -1,7 +1,10 @@
 use crate::quick_test::{
     BenchError, StreamUsage, drain_complete_sse_lines, post_chat_stream, sse_data_json,
 };
-use bibulm_core::{SamplingParams, apply_sampling_to_openai_body, sanitize_openai_body_for_basalt};
+use bibulm_core::{
+    SamplingParams, apply_sampling_to_openai_body, sanitize_openai_body_for_basalt,
+    sanitize_openai_body_for_strata,
+};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,6 +31,8 @@ pub struct PlaygroundTurnRequest {
     pub tools_json: Option<String>,
     #[serde(default)]
     pub is_basalt: bool,
+    #[serde(default)]
+    pub is_strata: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +143,8 @@ where
         }
         if req.is_basalt {
             sanitize_openai_body_for_basalt(obj);
+        } else if req.is_strata {
+            sanitize_openai_body_for_strata(obj);
         }
     }
 

@@ -519,6 +519,7 @@ mod tests {
             supports_tools: true,
             supports_vision: true,
             is_embedding: false,
+            strata_recommended: true,
             format: "gguf".to_string(),
             has_chat_template: true,
             chat_template_preview: None,

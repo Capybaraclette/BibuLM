@@ -3,6 +3,230 @@ use bibulm_core::{
 };
 use std::path::Path;
 
+/// Deterministically builds `strata launch` CLI arguments from a [`LoadConfig`].
+pub fn build_strata_launch_args(config: &LoadConfig, host: &str, port: u16) -> Vec<String> {
+    build_strata_launch_args_inner(config, Some((host, port)))
+}
+
+/// Builds editable `strata launch` CLI arguments without managed `--host`/`--port`.
+pub fn build_editable_strata_args(config: &LoadConfig) -> Vec<String> {
+    build_strata_launch_args_inner(config, None)
+}
+
+fn append_strata_endpoint_args(args: &mut Vec<String>, host: &str, port: u16) {
+    if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        args.push("--access".to_string());
+        args.push("local".to_string());
+    } else {
+        args.push("--access".to_string());
+        args.push("address".to_string());
+        args.push("--listen".to_string());
+        args.push(host.to_string());
+    }
+    args.push("--port".to_string());
+    args.push(port.to_string());
+}
+
+/// Builds `strata` CLI arguments from a raw custom command line, preserving user flags while
+/// injecting managed `--no-tui`, `--restart`, `--access`/`--listen`, and `--port` when supervised.
+pub fn build_strata_custom_args(raw: &str, endpoint: Option<(&str, u16)>) -> Vec<String> {
+    let parsed = split_extra_args(raw);
+    let mut args = Vec::with_capacity(parsed.len() + 10);
+    let mut iter = parsed.into_iter().peekable();
+
+    if let Some(first) = iter.peek()
+        && !first.starts_with('-')
+        && first.rsplit(['/', '\\']).next().is_some_and(|n| {
+            n.eq_ignore_ascii_case("strata")
+                || n.eq_ignore_ascii_case("strata.exe")
+                || n.eq_ignore_ascii_case("strata.cmd")
+                || n.eq_ignore_ascii_case("strata.bat")
+        })
+    {
+        iter.next();
+    }
+
+    if !iter
+        .peek()
+        .is_some_and(|s| s.eq_ignore_ascii_case("launch") || s.eq_ignore_ascii_case("serve"))
+    {
+        args.push("launch".to_string());
+    }
+
+    let mut has_no_tui = false;
+    let mut has_restart = false;
+    while let Some(tok) = iter.next() {
+        if endpoint.is_some()
+            && (tok == "--host" || tok == "--listen" || tok == "--access" || tok == "--port")
+        {
+            let _ = iter.next();
+            continue;
+        }
+        if endpoint.is_some()
+            && (tok.starts_with("--host=")
+                || tok.starts_with("--listen=")
+                || tok.starts_with("--access=")
+                || tok.starts_with("--port="))
+        {
+            continue;
+        }
+        if tok == "--no-tui" {
+            has_no_tui = true;
+        } else if tok == "--restart" {
+            has_restart = true;
+        }
+        args.push(tok);
+    }
+
+    if let Some((host, port)) = endpoint {
+        if !has_no_tui {
+            args.push("--no-tui".to_string());
+        }
+        if !has_restart {
+            args.push("--restart".to_string());
+        }
+        append_strata_endpoint_args(&mut args, host, port);
+    }
+    args
+}
+
+fn strata_has_user_flag(config: &LoadConfig, flag: &str) -> bool {
+    if config.cli_flags.contains_key(flag) {
+        return true;
+    }
+    let eq_prefix = format!("{flag}=");
+    config
+        .extra_args
+        .iter()
+        .flat_map(|s| split_extra_args(s))
+        .any(|tok| tok == flag || tok.starts_with(&eq_prefix))
+}
+
+fn build_strata_launch_args_inner(
+    config: &LoadConfig,
+    endpoint: Option<(&str, u16)>,
+) -> Vec<String> {
+    if let Some(raw) = &config.custom_cli_args {
+        return build_strata_custom_args(raw, endpoint);
+    }
+
+    let target =
+        crate::strata::resolve_strata_launch_target(&config.model_path, config.ple_path.as_deref());
+    let mut args = vec![
+        "launch".to_string(),
+        "--yes".to_string(),
+        "--no-tui".to_string(),
+        "--restart".to_string(),
+        "--model-path".to_string(),
+        target.model_path.to_string_lossy().into_owned(),
+    ];
+
+    if let Some(model_size) = target.model_size
+        && !strata_has_user_flag(config, "--model")
+    {
+        args.push("--model".to_string());
+        args.push(model_size);
+    }
+
+    if let Some(family) = target.family
+        && !strata_has_user_flag(config, "--family")
+    {
+        args.push("--family".to_string());
+        args.push(family);
+    }
+
+    if !strata_has_user_flag(config, "--vision") {
+        let has_mmproj = config
+            .mmproj_path
+            .as_deref()
+            .is_some_and(|p| !p.as_os_str().is_empty());
+        if !config.enable_vision || !has_mmproj {
+            args.push("--vision".to_string());
+            args.push("off".to_string());
+        } else {
+            args.push("--vision".to_string());
+            args.push("on".to_string());
+        }
+    }
+
+    if let Some((host, port)) = endpoint {
+        append_strata_endpoint_args(&mut args, host, port);
+    }
+
+    if config.ctx_size > 0 && !config.cli_flags.contains_key("--context") {
+        args.push("--context".to_string());
+        args.push(config.ctx_size.to_string());
+    }
+
+    if let Some(kv_val) = config.cli_flags.get("--kv")
+        && let CliFlagValue::Value(v) = kv_val
+    {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+            args.push("--kv".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+
+    let skip_managed = [
+        "--kv",
+        "--context",
+        "--host",
+        "--listen",
+        "--access",
+        "--port",
+        "--model-path",
+        "--no-tui",
+        "--restart",
+        "--yes",
+    ];
+    for (flag, value) in &config.cli_flags {
+        let key = flag.trim();
+        if key.is_empty() || skip_managed.contains(&key) {
+            continue;
+        }
+        match value {
+            CliFlagValue::Flag(true) => args.push(key.to_string()),
+            CliFlagValue::Flag(false) => {}
+            CliFlagValue::Value(v) => {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    args.push(key.to_string());
+                    args.push(trimmed.to_string());
+                }
+            }
+            CliFlagValue::MultiArg(values) => {
+                let cleaned: Vec<String> = values
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !cleaned.is_empty() {
+                    args.push(key.to_string());
+                    args.extend(cleaned);
+                }
+            }
+            CliFlagValue::Repeatable(values) => {
+                for raw in values {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        args.push(key.to_string());
+                        args.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for raw in &config.extra_args {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            args.extend(split_extra_args(trimmed));
+        }
+    }
+    args
+}
+
 /// Deterministically builds `basalt serve` CLI arguments from a [`LoadConfig`].
 pub fn build_basalt_serve_args(config: &LoadConfig, host: &str, port: u16) -> Vec<String> {
     build_basalt_serve_args_inner(config, Some((host, port)))
@@ -1468,5 +1692,96 @@ mod tests {
         assert!(!host_plan.vllm_args.iter().any(|a| a == "--model"));
         assert!(!host_plan.vllm_args.iter().any(|a| a == "9000"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builds_strata_launch_args_with_minimal_controls_and_custom_override() {
+        let mut cfg = LoadConfig::new("C:/models/Qwen3.8-Flash-Next-IQ3_S.gguf");
+        cfg.engine = Some("strata".into());
+        cfg.ctx_size = 32768;
+        cfg.cli_flags
+            .insert("--kv".into(), CliFlagValue::Value("int8".into()));
+        cfg.extra_args = vec!["--vram-reserve-mib 1024".into()];
+
+        let args = build_strata_launch_args(&cfg, "127.0.0.1", 54001);
+        assert_eq!(args[0], "launch");
+        assert!(args.contains(&"--yes".to_string()));
+        assert!(args.contains(&"--no-tui".to_string()));
+        assert!(args.contains(&"--restart".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|w| { w == ["--model-path", "C:/models/Qwen3.8-Flash-Next-IQ3_S.gguf"] })
+        );
+        assert!(args.windows(2).any(|w| w == ["--access", "local"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "54001"]));
+        assert!(args.windows(2).any(|w| w == ["--vision", "off"]));
+        assert!(!args.iter().any(|a| a == "--host"));
+        assert!(args.windows(2).any(|w| w == ["--context", "32768"]));
+        assert!(args.windows(2).any(|w| w == ["--kv", "int8"]));
+        assert!(args.windows(2).any(|w| w == ["--vram-reserve-mib", "1024"]));
+
+        // Qwen4 PLE GGUF resolves parent folder + --model + --family + --vision off
+        let mut ple_cfg = LoadConfig::new(
+            "C:/models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        );
+        ple_cfg.engine = Some("strata".into());
+        ple_cfg.ple_path =
+            Some("C:/models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-ngram-BF16.gguf".into());
+        ple_cfg.ctx_size = 131072;
+        let ple_args = build_strata_launch_args(&ple_cfg, "127.0.0.1", 51000);
+        assert!(
+            ple_args
+                .windows(2)
+                .any(|w| w == ["--model-path", "C:/models/Qwen4-35B-A3B-GSQ-RCO-GGUF"])
+        );
+        assert!(
+            ple_args
+                .windows(2)
+                .any(|w| w == ["--model", "GSQ-RCO-IQ3_XXS"])
+        );
+        assert!(
+            ple_args
+                .windows(2)
+                .any(|w| w == ["--family", "qwen4-35b-a3b"])
+        );
+        assert!(ple_args.windows(2).any(|w| w == ["--vision", "off"]));
+
+        let lan_args = build_strata_launch_args(&cfg, "0.0.0.0", 54003);
+        assert!(lan_args.windows(2).any(|w| w == ["--access", "address"]));
+        assert!(lan_args.windows(2).any(|w| w == ["--listen", "0.0.0.0"]));
+        assert!(lan_args.windows(2).any(|w| w == ["--port", "54003"]));
+
+        // "auto" KV omits --kv so Strata uses its own default
+        cfg.cli_flags
+            .insert("--kv".into(), CliFlagValue::Value("auto".into()));
+        let args_auto = build_strata_launch_args(&cfg, "127.0.0.1", 54001);
+        assert!(!args_auto.iter().any(|a| a == "--kv"));
+
+        let editable = build_editable_strata_args(&cfg);
+        assert!(
+            !editable
+                .iter()
+                .any(|a| a == "--host" || a == "--access" || a == "--listen" || a == "--port")
+        );
+
+        cfg.custom_cli_args =
+            Some(r#"strata.cmd launch --model-path C:\m.gguf --kv k8v4 --port 9999"#.into());
+        let custom = build_strata_launch_args(&cfg, "127.0.0.1", 54002);
+        assert_eq!(
+            custom,
+            vec![
+                "launch",
+                "--model-path",
+                r"C:\m.gguf",
+                "--kv",
+                "k8v4",
+                "--no-tui",
+                "--restart",
+                "--access",
+                "local",
+                "--port",
+                "54002",
+            ]
+        );
     }
 }

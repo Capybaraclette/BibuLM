@@ -10,6 +10,7 @@ pub mod load_params;
 pub mod placement;
 pub mod safetensors;
 pub mod secrets;
+pub mod strata;
 pub mod vllm;
 
 pub use basalt::{
@@ -42,8 +43,8 @@ pub use load_params::{
     CliFlagValue, FlashAttentionMode, KvQuantType, LoadConfig, ModelAliasRule, MoeOffloadMode,
     ReasoningConfig, ReasoningEffort, ReasoningFormat, RopeScalingType, SamplingParams,
     ServerConfig, SplitMode, TensorOverride, apply_sampling_to_openai_body,
-    sanitize_openai_body_for_basalt, sanitize_openai_body_for_vllm, spec_type_is_native_mtp,
-    spec_type_uses_external_draft,
+    sanitize_openai_body_for_basalt, sanitize_openai_body_for_strata,
+    sanitize_openai_body_for_vllm, spec_type_is_native_mtp, spec_type_uses_external_draft,
 };
 pub use placement::{
     BufferAllocation, MemoryComponentBreakdown, MemoryPlacementReport, PlacementStatus,
@@ -51,6 +52,10 @@ pub use placement::{
 pub use safetensors::{
     HfSafetensorsMetadata, SafetensorsError, is_hf_safetensors_dir, parse_hf_config_json,
     parse_hf_model_dir,
+};
+pub use strata::{
+    is_strata_load_config, is_strata_supported_model, strata_default_kv_format,
+    strata_supported_kv_formats,
 };
 pub use vllm::{
     is_valid_hf_repo_id, normalize_hf_repo_id, vllm_default_kv_dtype,

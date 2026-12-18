@@ -938,6 +938,7 @@ impl LinkManager {
         let path = match engine {
             Some("basalt") => "/link/v1/runtimes/releases?engine=basalt",
             Some("vllm") => "/link/v1/runtimes/releases?engine=vllm",
+            Some("strata") => "/link/v1/runtimes/releases?engine=strata",
             _ => "/link/v1/runtimes/releases",
         };
         self.remote_get(&peer, path, "runtime releases").await
@@ -965,6 +966,33 @@ impl LinkManager {
             &peer,
             "/link/v1/runtimes/vllm-prereqs",
             "vllm prerequisites",
+        )
+        .await
+    }
+
+    pub async fn remote_check_strata_prerequisites(
+        &self,
+        peer_id_or_slug: &str,
+    ) -> Result<bibulm_runtime::StrataPrerequisites, String> {
+        let peer = self.require_manageable_peer(peer_id_or_slug).await?;
+        self.remote_get(
+            &peer,
+            "/link/v1/runtimes/strata-prereqs",
+            "strata prerequisites",
+        )
+        .await
+    }
+
+    pub async fn remote_detect_strata_runtime(
+        &self,
+        peer_id_or_slug: &str,
+    ) -> Result<bibulm_core::InstalledRuntimeRecord, String> {
+        let peer = self.require_manageable_peer(peer_id_or_slug).await?;
+        self.remote_post(
+            &peer,
+            "/link/v1/runtimes/strata-detect",
+            &serde_json::json!({}),
+            "detect strata runtime",
         )
         .await
     }

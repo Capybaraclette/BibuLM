@@ -655,6 +655,12 @@ pub fn sanitize_openai_body_for_vllm(obj: &mut serde_json::Map<String, serde_jso
     }
 }
 
+/// Normalizes an OpenAI-compatible JSON request body for Strata (`strata launch`), mapping
+/// `repeat_penalty` -> `repetition_penalty` and stripping `llama.cpp`-only sampling keys.
+pub fn sanitize_openai_body_for_strata(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    sanitize_openai_body_for_vllm(obj);
+}
+
 fn default_true_alias() -> bool {
     true
 }

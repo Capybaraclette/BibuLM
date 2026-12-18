@@ -92,10 +92,17 @@ pub async fn discover_runtime_cli_flags(
             server_exe.display()
         ));
     }
-    let mut cmd = Command::new(server_exe);
-    if crate::github::is_basalt_executable(server_exe) {
-        cmd.arg("serve");
-    }
+    let mut cmd = if crate::strata::is_strata_executable(server_exe) {
+        let mut c = crate::strata::build_strata_command(server_exe);
+        c.arg("launch");
+        c
+    } else {
+        let mut c = Command::new(server_exe);
+        if crate::github::is_basalt_executable(server_exe) {
+            c.arg("serve");
+        }
+        c
+    };
     cmd.arg("--help")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

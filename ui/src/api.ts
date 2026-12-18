@@ -46,6 +46,7 @@ import type {
   RuntimeBackendVariant,
   RuntimeEngine,
   ServerLogEntry,
+  StrataPrerequisites,
   SystemHardwareProfile,
   TelemetrySnapshot,
   VllmPrerequisites,
@@ -168,6 +169,10 @@ export const api = {
     invoke<BasaltPrerequisites>('check_basalt_prerequisites_cmd'),
   checkVllmPrerequisites: () =>
     invoke<VllmPrerequisites>('check_vllm_prerequisites_cmd'),
+  checkStrataPrerequisites: () =>
+    invoke<StrataPrerequisites>('check_strata_prerequisites_cmd'),
+  detectStrataRuntime: () =>
+    invoke<InstalledRuntimeRecord>('detect_strata_runtime_cmd'),
   listInstalledRuntimes: () => invoke<InstalledRuntimeRecord[]>('list_installed_runtimes'),
   installRuntime: (variant: RuntimeBackendVariant, releaseNotes: string | null) =>
     invoke<InstalledRuntimeRecord>('install_runtime', { variant, releaseNotes }),
@@ -272,6 +277,10 @@ export const api = {
     invoke<BasaltPrerequisites>('remote_check_basalt_prerequisites', { peerId }),
   remoteCheckVllmPrerequisites: (peerId: string) =>
     invoke<VllmPrerequisites>('remote_check_vllm_prerequisites', { peerId }),
+  remoteCheckStrataPrerequisites: (peerId: string) =>
+    invoke<StrataPrerequisites>('remote_check_strata_prerequisites', { peerId }),
+  remoteDetectStrataRuntime: (peerId: string) =>
+    invoke<InstalledRuntimeRecord>('remote_detect_strata_runtime', { peerId }),
   remoteDiscoverRuntimeFlags: (peerId: string, runtimeId?: string | null) =>
     invoke<DiscoveredCliFlag[]>('remote_discover_runtime_flags', {
       peerId,
@@ -478,6 +487,47 @@ export function isVllmRuntime(
   );
 }
 
+export function isStrataRuntime(
+  rt?: { backend?: string | null; server_exe?: string | null; id?: string | null } | null,
+): boolean {
+  if (!rt) return false;
+  const backend = (rt.backend ?? '').toLowerCase();
+  const exe = (rt.server_exe ?? '').toLowerCase();
+  const id = (rt.id ?? '').toLowerCase();
+  return (
+    backend.startsWith('strata') ||
+    id.startsWith('strata-') ||
+    exe.endsWith('strata.exe') ||
+    exe.endsWith('strata.cmd') ||
+    exe.endsWith('/strata') ||
+    exe.endsWith('\\strata')
+  );
+}
+
+export function isStrataRecommendedModel(
+  model?: { strata_recommended?: boolean | null; format?: string | null } | null,
+): boolean {
+  if (!model) return false;
+  const fmt = (model.format ?? 'gguf').toLowerCase();
+  return fmt === 'gguf' && Boolean(model.strata_recommended);
+}
+
+export function getStrataKvOptions(): {
+  defaultKv: string;
+  options: { value: string; label: string }[];
+} {
+  return {
+    defaultKv: 'auto',
+    options: [
+      { value: 'auto', label: 'auto (Strata default)' },
+      { value: 'int8', label: 'int8 (recommended)' },
+      { value: 'q4_0', label: 'q4_0 (half memory)' },
+      { value: 'k8v4', label: 'k8v4 (tight VRAM)' },
+      { value: 'fp16', label: 'fp16 (full precision)' },
+    ],
+  };
+}
+
 export function isVllmModel(
   model?: { format?: string | null; path?: string | null } | null,
 ): boolean {
@@ -641,9 +691,15 @@ export function defaultLoadConfigForModel(
   model: LocalModelEntry,
   settings?: AppSettings | null,
   hwProfile?: SystemHardwareProfile | null,
+  availableRuntimes?: Array<{ id: string; backend?: string | null; server_exe?: string | null }>,
 ): LoadConfig {
   const isBasalt = model.format === 'basalt' || model.path.toLowerCase().endsWith('.basalt');
   const isVllm = isVllmModel(model);
+  const useStrataDefault =
+    !isBasalt &&
+    !isVllm &&
+    isStrataRecommendedModel(model) &&
+    Boolean(availableRuntimes?.some((r) => isStrataRuntime(r)));
   const maxCtx = model.max_context_length ?? 32768;
   const arch = (model.architecture ?? '').toLowerCase();
   const vllmFlags: LoadConfig['cli_flags'] = {};
@@ -705,16 +761,25 @@ export function defaultLoadConfigForModel(
       }
     }
   }
+  const firstStrataId = useStrataDefault
+    ? (availableRuntimes?.find((r) => isStrataRuntime(r))?.id ?? null)
+    : null;
   return {
     model_path: model.path,
     model_alias: model.id,
-    engine: isVllm ? 'vllm' : isBasalt ? 'basalt' : null,
-    runtime_id: null,
+    engine: isVllm ? 'vllm' : isBasalt ? 'basalt' : useStrataDefault ? 'strata' : null,
+    runtime_id: firstStrataId,
     enable_vision: isBasalt || isVllm ? model.supports_vision : Boolean(model.mmproj_path),
     mmproj_path: model.mmproj_path,
     offload_mmproj: true,
     ple_path: model.ple_path ?? null,
-    ctx_size: isVllm ? Math.min(65536, maxCtx) : isBasalt ? Math.min(8192, maxCtx) : Math.min(16384, maxCtx),
+    ctx_size: isVllm
+      ? Math.min(65536, maxCtx)
+      : isBasalt
+        ? Math.min(8192, maxCtx)
+        : useStrataDefault
+          ? Math.min(32768, maxCtx)
+          : Math.min(16384, maxCtx),
     batch_size: 2048,
     ubatch_size: 512,
     parallel_slots: isVllm ? 8 : 1,
@@ -734,8 +799,8 @@ export function defaultLoadConfigForModel(
     tensor_split: null,
     offload_kv_cache: settings?.default_offload_kv_cache ?? true,
     flash_attention: 'on',
-    cache_type_k: isBasalt || isVllm ? null : 'q8_0',
-    cache_type_v: isBasalt || isVllm ? null : 'q8_0',
+    cache_type_k: isBasalt || isVllm || useStrataDefault ? null : 'q8_0',
+    cache_type_v: isBasalt || isVllm || useStrataDefault ? null : 'q8_0',
     use_mmap: true,
     use_mlock: false,
     direct_io: false,

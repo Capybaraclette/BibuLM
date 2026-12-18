@@ -382,7 +382,7 @@ export const BenchmarkView: React.FC<BenchmarkViewProps> = ({
             },
             {
               id: 'matrix',
-              label: 'Matrix (llama / basalt-bench)',
+              label: 'Matrix (llama / basalt / strata)',
               icon: <BarChart3 className="w-3.5 h-3.5" />,
             },
             {

@@ -233,6 +233,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         SAFETENSORS · vLLM
                       </span>
                     )}
+                    {m.strata_recommended && (
+                      <span
+                        className="apple-badge apple-badge-green font-mono text-[10px] font-semibold"
+                        title="MoE architecture supported by Strata (recommended for faster RAM+VRAM inference)"
+                      >
+                        STRATA REC.
+                      </span>
+                    )}
                     {m.source && (
                       <span className="apple-badge apple-badge-accent text-[10px]">
                         {m.source}

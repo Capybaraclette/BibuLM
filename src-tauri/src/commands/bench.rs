@@ -1,13 +1,14 @@
 use crate::state::AppState;
 use bibulm_bench::{
     LlamaBenchRequest, LlamaBenchRow, PlaygroundTurnRequest, PlaygroundTurnResult,
-    QuickTestRequest, QuickTestResult, VllmBenchContext, run_basalt_bench, run_llama_bench,
-    run_playground_turn, run_quick_speed_test_against_url, run_vllm_bench,
+    QuickTestRequest, QuickTestResult, StrataBenchContext, VllmBenchContext, run_basalt_bench,
+    run_llama_bench, run_playground_turn, run_quick_speed_test_against_url, run_strata_bench,
+    run_vllm_bench,
 };
 use bibulm_core::{BenchmarkRunRecord, LoadConfig, MemoryPlacementReport};
 use bibulm_runtime::{
-    hf_repo_from_path, is_basalt_runtime, is_hf_repo_path, is_vllm_runtime, resolve_bench_exe,
-    select_runtime_for_model, vllm_image_from_server_exe,
+    hf_repo_from_path, is_basalt_runtime, is_hf_repo_path, is_strata_runtime, is_vllm_runtime,
+    resolve_bench_exe, select_runtime_for_model_with_engine, vllm_image_from_server_exe,
 };
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
@@ -35,6 +36,7 @@ pub async fn run_quick_benchmark(
         };
 
         request.is_basalt = loaded.engine == "basalt";
+        request.is_strata = loaded.engine == "strata";
         let request_model = loaded
             .alias
             .clone()
@@ -116,6 +118,7 @@ pub async fn run_playground_turn_cmd(
     if let Some(loaded) = state.supervisor.resolve_loaded(&model_id).await {
         let url = format!("http://127.0.0.1:{}/v1/chat/completions", loaded.port);
         request.is_basalt = loaded.engine == "basalt";
+        request.is_strata = loaded.engine == "strata";
         let request_model = loaded
             .alias
             .clone()
@@ -176,19 +179,33 @@ pub async fn run_llama_bench_matrix(
             .and_then(|p| p.ple_path);
     }
 
+    let loaded_engine = state
+        .supervisor
+        .resolve_loaded(&request.model_id)
+        .await
+        .map(|m| m.engine);
+    let preset_engine = state
+        .db
+        .get_model_preset(&request.model_id)
+        .ok()
+        .flatten()
+        .and_then(|p| p.engine);
+    let preferred_engine = loaded_engine.or(preset_engine);
+
     let active_rt_id = state.settings.read().await.active_runtime_id.clone();
     let runtimes = state.db.list_runtimes().map_err(|e| e.to_string())?;
-    let runtime = select_runtime_for_model(
+    let runtime = select_runtime_for_model_with_engine(
         &runtimes,
         runtime_id.as_deref(),
         active_rt_id.as_deref(),
         &request.model_path,
+        preferred_engine.as_deref(),
     )
     .map_err(|e| e.to_string())?;
 
     let bench_exe = resolve_bench_exe(runtime).ok_or_else(|| {
         format!(
-            "Benchmark executable (llama-bench / basalt-bench) was not found in runtime '{}' ({}).",
+            "Benchmark executable (llama-bench / basalt-bench / strata) was not found in runtime '{}' ({}).",
             runtime.tag, runtime.install_dir
         )
     })?;
@@ -204,6 +221,8 @@ pub async fn run_llama_bench_matrix(
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("basalt")));
+
+    let is_strata = !is_vllm && !is_basalt && is_strata_runtime(&runtime.backend, &bench_exe);
 
     let rows = if is_vllm {
         let loaded = state
@@ -266,6 +285,30 @@ pub async fn run_llama_bench_matrix(
         run_basalt_bench(&bench_exe, &request)
             .await
             .map_err(|e| e.to_string())?
+    } else if is_strata {
+        let loaded = state
+            .supervisor
+            .resolve_loaded(&request.model_id)
+            .await
+            .filter(|m| m.engine == "strata")
+            .ok_or_else(|| {
+                "Load this model with the Strata engine in BibuLM before running `strata bench`."
+                    .to_string()
+            })?;
+        let served_model_name = loaded
+            .alias
+            .clone()
+            .unwrap_or_else(|| loaded.display_name.clone());
+        let bench_ctx = StrataBenchContext {
+            strata_exe: &bench_exe,
+            upstream_host: &loaded.upstream_host,
+            port: loaded.port,
+            model_path: &request.model_path,
+            served_model_name: &served_model_name,
+        };
+        run_strata_bench(&bench_ctx, &request)
+            .await
+            .map_err(|e| e.to_string())?
     } else {
         run_llama_bench(&bench_exe, &request)
             .await
@@ -292,6 +335,8 @@ pub async fn run_llama_bench_matrix(
                 "vllm bench serve"
             } else if is_basalt {
                 "basalt-bench"
+            } else if is_strata {
+                "strata bench"
             } else {
                 "llama-bench matrix"
             },
@@ -306,6 +351,8 @@ pub async fn run_llama_bench_matrix(
                 "vllm_bench".to_string()
             } else if is_basalt {
                 "basalt_bench".to_string()
+            } else if is_strata {
+                "strata_bench".to_string()
             } else {
                 "llama_bench".to_string()
             },

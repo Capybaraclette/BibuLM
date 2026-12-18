@@ -27,6 +27,12 @@ pub struct LlamaServerMetrics {
     pub predicted_tok_s: Option<f64>,
     pub requests_processing: Option<u64>,
     pub requests_deferred: Option<u64>,
+    #[serde(default)]
+    pub expert_cache_hit_rate: Option<f64>,
+    #[serde(default)]
+    pub pcie_share: Option<f64>,
+    #[serde(default)]
+    pub drafts_accepted_rate: Option<f64>,
     pub slots: Vec<LlamaSlotInfo>,
 }
 
@@ -40,6 +46,9 @@ pub struct ParsedPrometheusMetrics {
     pub predicted_tok_s: Option<f64>,
     pub requests_processing: Option<u64>,
     pub requests_deferred: Option<u64>,
+    pub expert_cache_hit_rate: Option<f64>,
+    pub pcie_share: Option<f64>,
+    pub drafts_accepted_rate: Option<f64>,
 }
 
 /// Fetches `/slots` and `/metrics` from a running `llama-server` instance on `127.0.0.1:{port}`.
@@ -119,7 +128,13 @@ pub async fn fetch_runtime_server_metrics(
         && let Ok(text) = resp.text().await
     {
         got_any = true;
-        let parsed = parse_prometheus_metrics(&text);
+        let parsed = if text.trim_start().starts_with('{')
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            parse_strata_json_metrics(&val)
+        } else {
+            parse_prometheus_metrics(&text)
+        };
         out.kv_cache_usage_ratio = parsed.kv_cache_usage_ratio;
         out.kv_cache_tokens = parsed.kv_cache_tokens;
         out.prompt_tokens_total = parsed.prompt_tokens_total;
@@ -128,6 +143,9 @@ pub async fn fetch_runtime_server_metrics(
         out.predicted_tok_s = parsed.predicted_tok_s;
         out.requests_processing = parsed.requests_processing;
         out.requests_deferred = parsed.requests_deferred;
+        out.expert_cache_hit_rate = parsed.expert_cache_hit_rate;
+        out.pcie_share = parsed.pcie_share;
+        out.drafts_accepted_rate = parsed.drafts_accepted_rate;
         if out.slots_total == 0
             && let Some(running) = parsed.requests_processing
         {
@@ -165,7 +183,8 @@ pub fn parse_prometheus_metrics(text: &str) -> ParsedPrometheusMetrics {
         match key {
             "llamacpp:kv_cache_usage_ratio"
             | "vllm:kv_cache_usage_perc"
-            | "vllm:gpu_cache_usage_perc" => m.kv_cache_usage_ratio = Some(val),
+            | "vllm:gpu_cache_usage_perc"
+            | "strata:kv_cache_usage_ratio" => m.kv_cache_usage_ratio = Some(val),
             "llamacpp:kv_cache_tokens" => m.kv_cache_tokens = Some(val.max(0.0) as u64),
             "llamacpp:prompt_tokens_total" | "vllm:prompt_tokens_total" => {
                 m.prompt_tokens_total = Some(val.max(0.0) as u64);
@@ -173,10 +192,15 @@ pub fn parse_prometheus_metrics(text: &str) -> ParsedPrometheusMetrics {
             "llamacpp:tokens_predicted_total" | "vllm:generation_tokens_total" => {
                 m.predicted_tokens_total = Some(val.max(0.0) as u64);
             }
-            "llamacpp:prompt_tokens_seconds" | "vllm:avg_prompt_throughput_toks_per_s" => {
+            "llamacpp:prompt_tokens_seconds"
+            | "vllm:avg_prompt_throughput_toks_per_s"
+            | "strata:prompt_tok_s" => {
                 m.prompt_tok_s = Some(val);
             }
-            "llamacpp:predicted_tokens_seconds" | "vllm:avg_generation_throughput_toks_per_s" => {
+            "llamacpp:predicted_tokens_seconds"
+            | "vllm:avg_generation_throughput_toks_per_s"
+            | "strata:live_tok_s"
+            | "strata:gen_tok_s" => {
                 m.predicted_tok_s = Some(val);
             }
             "llamacpp:requests_processing" | "vllm:num_requests_running" => {
@@ -185,10 +209,47 @@ pub fn parse_prometheus_metrics(text: &str) -> ParsedPrometheusMetrics {
             "llamacpp:requests_deferred" | "vllm:num_requests_waiting" => {
                 m.requests_deferred = Some(val.max(0.0) as u64);
             }
+            "strata:expert_cache_hit_rate" | "strata:hit_rate" => {
+                m.expert_cache_hit_rate = Some(val);
+            }
+            "strata:pcie_share" => m.pcie_share = Some(val),
             _ => {}
         }
     }
     m
+}
+
+/// Parses Strata's JSON `GET /metrics` payload into [`ParsedPrometheusMetrics`].
+pub fn parse_strata_json_metrics(val: &serde_json::Value) -> ParsedPrometheusMetrics {
+    let f64_at = |keys: &[&str]| -> Option<f64> {
+        keys.iter()
+            .find_map(|k| val.get(*k).and_then(|v| v.as_f64()))
+    };
+    let u64_at = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|k| val.get(*k).and_then(|v| v.as_u64()))
+    };
+
+    let drafts_offered = f64_at(&["drafts_offered"]);
+    let drafts_accepted = f64_at(&["drafts_accepted"]);
+    let drafts_accepted_rate = match (drafts_offered, drafts_accepted) {
+        (Some(off), Some(acc)) if off > 0.0 => Some((acc / off).clamp(0.0, 1.0)),
+        _ => None,
+    };
+
+    ParsedPrometheusMetrics {
+        kv_cache_usage_ratio: f64_at(&["kv_cache_usage_ratio", "kv_usage"]),
+        kv_cache_tokens: u64_at(&["kv_cache_tokens"]),
+        prompt_tokens_total: u64_at(&["prompt_tokens_total"]),
+        predicted_tokens_total: u64_at(&["predicted_tokens_total", "generated_tokens_total"]),
+        prompt_tok_s: f64_at(&["prompt_tok_s", "prefill_tok_s"]),
+        predicted_tok_s: f64_at(&["live_tok_s", "gen_tok_s", "predicted_tok_s"]),
+        requests_processing: u64_at(&["requests_processing", "active_slots"]),
+        requests_deferred: u64_at(&["requests_deferred", "queued_requests"]),
+        expert_cache_hit_rate: f64_at(&["hit_rate", "expert_cache_hit_rate"]),
+        pcie_share: f64_at(&["pcie_share"]),
+        drafts_accepted_rate,
+    }
 }
 
 #[cfg(test)]
@@ -239,5 +300,32 @@ vllm:avg_generation_throughput_toks_per_s{engine="0"} 112.4
         assert_eq!(parsed.predicted_tokens_total, Some(2048));
         assert_eq!(parsed.prompt_tok_s, Some(3400.5));
         assert_eq!(parsed.predicted_tok_s, Some(112.4));
+    }
+
+    #[test]
+    fn parses_strata_json_and_prometheus_metrics() {
+        let json_val = serde_json::json!({
+            "hit_rate": 0.915,
+            "pcie_share": 0.08,
+            "drafts_offered": 100,
+            "drafts_accepted": 72,
+            "live_tok_s": 44.8,
+            "prompt_tok_s": 620.0,
+            "kv_cache_usage_ratio": 0.42
+        });
+        let parsed_json = parse_strata_json_metrics(&json_val);
+        assert_eq!(parsed_json.expert_cache_hit_rate, Some(0.915));
+        assert_eq!(parsed_json.pcie_share, Some(0.08));
+        assert!((parsed_json.drafts_accepted_rate.unwrap() - 0.72).abs() < 1e-6);
+        assert_eq!(parsed_json.predicted_tok_s, Some(44.8));
+        assert_eq!(parsed_json.prompt_tok_s, Some(620.0));
+        assert_eq!(parsed_json.kv_cache_usage_ratio, Some(0.42));
+
+        let prom =
+            "strata:live_tok_s 48.2\nstrata:expert_cache_hit_rate 0.89\nstrata:pcie_share 0.11\n";
+        let parsed_prom = parse_prometheus_metrics(prom);
+        assert_eq!(parsed_prom.predicted_tok_s, Some(48.2));
+        assert_eq!(parsed_prom.expert_cache_hit_rate, Some(0.89));
+        assert_eq!(parsed_prom.pcie_share, Some(0.11));
     }
 }

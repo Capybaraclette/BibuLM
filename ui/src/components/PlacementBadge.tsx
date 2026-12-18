@@ -112,6 +112,11 @@ export const MemorySourceBadge: React.FC<{ source?: string | null }> = ({ source
       cls: 'apple-badge-purple',
       title: 'Estimated natively from HuggingFace config.json / Safetensors headers and vLLM memory rules',
     },
+    estimated_strata: {
+      label: 'Estimated (Strata)',
+      cls: 'apple-badge-green',
+      title: 'Estimated 3-tier MoE placement (hot VRAM core + adaptive expert cache, host RAM pool, NVMe spill)',
+    },
   };
   const item = map[source];
   if (!item) return null;

@@ -13,9 +13,10 @@ use bibulm_models::{
 };
 use bibulm_runtime::{
     build_basalt_serve_args, build_editable_basalt_args, build_editable_llama_args,
-    build_editable_vllm_args, build_llama_server_args, build_vllm_docker_run_plan,
-    detect_docker_execution_context, format_cli_args, format_cli_preview, is_basalt_runtime,
-    is_hf_repo_path, is_vllm_runtime, select_runtime_for_model, vllm_image_from_server_exe,
+    build_editable_strata_args, build_editable_vllm_args, build_llama_server_args,
+    build_strata_launch_args, build_vllm_docker_run_plan, detect_docker_execution_context,
+    format_cli_args, format_cli_preview, is_basalt_runtime, is_hf_repo_path, is_strata_runtime,
+    is_vllm_runtime, select_runtime_for_model_with_engine, vllm_image_from_server_exe,
 };
 use std::path::PathBuf;
 use tauri::State;
@@ -153,11 +154,12 @@ pub async fn preview_llama_cli(
         .ok()
         .and_then(|s| s.active_runtime_id.clone());
     let runtimes = state.db.list_runtimes().unwrap_or_default();
-    let matched_rt = select_runtime_for_model(
+    let matched_rt = select_runtime_for_model_with_engine(
         &runtimes,
         config.runtime_id.as_deref(),
         active_rt_id.as_deref(),
         &config.model_path,
+        config.engine.as_deref(),
     )
     .ok();
     let is_vllm = config.engine.as_deref() == Some("vllm")
@@ -202,20 +204,32 @@ pub async fn preview_llama_cli(
         .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
         || matched_rt
             .is_some_and(|r| is_basalt_runtime(&r.backend, std::path::Path::new(&r.server_exe)));
+    let is_strata = !is_basalt
+        && (config
+            .engine
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case("strata"))
+            || matched_rt.is_some_and(|r| {
+                is_strata_runtime(&r.backend, std::path::Path::new(&r.server_exe))
+            }));
 
     let server_exe = matched_rt
         .map(|r| PathBuf::from(&r.server_exe))
         .unwrap_or_else(|| {
-            PathBuf::from(match (is_basalt, cfg!(windows)) {
-                (true, true) => "basalt.exe",
-                (true, false) => "basalt",
-                (false, true) => "llama-server.exe",
-                (false, false) => "llama-server",
+            PathBuf::from(match (is_basalt, is_strata, cfg!(windows)) {
+                (true, _, true) => "basalt.exe",
+                (true, _, false) => "basalt",
+                (false, true, true) => "strata.exe",
+                (false, true, false) => "strata",
+                (false, false, true) => "llama-server.exe",
+                (false, false, false) => "llama-server",
             })
         });
 
     let args = if is_basalt {
         build_basalt_serve_args(&config, "127.0.0.1", 51000)
+    } else if is_strata {
+        build_strata_launch_args(&config, "127.0.0.1", 51000)
     } else {
         build_llama_server_args(&config, "127.0.0.1", 51000)
     };
@@ -236,11 +250,12 @@ pub async fn format_llama_cli_args(
         .ok()
         .and_then(|s| s.active_runtime_id.clone());
     let runtimes = state.db.list_runtimes().unwrap_or_default();
-    let matched_rt = select_runtime_for_model(
+    let matched_rt = select_runtime_for_model_with_engine(
         &runtimes,
         config.runtime_id.as_deref(),
         active_rt_id.as_deref(),
         &config.model_path,
+        config.engine.as_deref(),
     )
     .ok();
     let is_vllm = config.engine.as_deref() == Some("vllm")
@@ -258,9 +273,19 @@ pub async fn format_llama_cli_args(
         .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
         || matched_rt
             .is_some_and(|r| is_basalt_runtime(&r.backend, std::path::Path::new(&r.server_exe)));
+    let is_strata = !is_basalt
+        && (config
+            .engine
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case("strata"))
+            || matched_rt.is_some_and(|r| {
+                is_strata_runtime(&r.backend, std::path::Path::new(&r.server_exe))
+            }));
 
     let args = if is_basalt {
         build_editable_basalt_args(&config)
+    } else if is_strata {
+        build_editable_strata_args(&config)
     } else {
         build_editable_llama_args(&config)
     };

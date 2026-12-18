@@ -522,6 +522,9 @@ export interface LlamaServerMetrics {
   predicted_tok_s: number | null;
   requests_processing: number | null;
   requests_deferred: number | null;
+  expert_cache_hit_rate?: number | null;
+  pcie_share?: number | null;
+  drafts_accepted_rate?: number | null;
   slots: LlamaSlotInfo[];
 }
 
@@ -585,8 +588,21 @@ export interface AppUpdateProgress {
   message: string;
 }
 
-export type RuntimeEngine = 'llama.cpp' | 'basalt' | 'vllm';
+export type RuntimeEngine = 'llama.cpp' | 'basalt' | 'vllm' | 'strata';
 export type HfModelFormat = 'gguf' | 'basalt' | 'safetensors' | 'all';
+
+export interface StrataPrerequisites {
+  os: string;
+  arch: string;
+  os_supported: boolean;
+  cli_found: boolean;
+  cli_path: string | null;
+  cli_version: string | null;
+  gpu_backend_hint: string;
+  has_supported_gpu: boolean;
+  installer_available: boolean;
+  detail: string | null;
+}
 
 export interface LocalModelEntry {
   id: string;
@@ -620,6 +636,7 @@ export interface LocalModelEntry {
   supports_tools: boolean;
   supports_vision: boolean;
   is_embedding: boolean;
+  strata_recommended?: boolean;
   has_chat_template: boolean;
   chat_template_preview: string | null;
   gguf: GgufMetadata | null;

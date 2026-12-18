@@ -7,12 +7,13 @@ use bibulm_core::{
 use bibulm_models::{DownloadJobState, inspect_hf_repo_for_vllm};
 use bibulm_runtime::{
     BasaltPrerequisites, DiscoveredCliFlag, LlamaRelease, LlamaServerMetrics, LoadedModelInfo,
-    RuntimeBackendVariant, ServerLogEntry, VllmPrerequisites, check_basalt_prerequisites,
-    check_vllm_prerequisites, discover_runtime_cli_flags, fetch_basalt_releases,
-    fetch_llama_cpp_releases, fetch_runtime_server_metrics, fetch_vllm_releases,
-    install_runtime_variant, is_basalt_backend, is_hf_repo_path, is_vllm_backend,
-    prune_old_runtimes, register_custom_runtime, register_custom_vllm_image,
-    select_runtime_for_model, uninstall_runtime,
+    RuntimeBackendVariant, ServerLogEntry, StrataPrerequisites, VllmPrerequisites,
+    check_basalt_prerequisites, check_strata_prerequisites, check_vllm_prerequisites,
+    discover_runtime_cli_flags, fetch_basalt_releases, fetch_llama_cpp_releases,
+    fetch_runtime_server_metrics, fetch_strata_releases, fetch_vllm_releases,
+    install_runtime_variant, is_basalt_backend, is_hf_repo_path, is_strata_backend,
+    is_vllm_backend, prune_old_runtimes, register_custom_runtime, register_custom_vllm_image,
+    register_detected_strata_runtime, select_runtime_for_model_with_engine, uninstall_runtime,
 };
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
@@ -36,11 +37,46 @@ pub async fn fetch_github_releases(
         fetch_vllm_releases(token.as_deref(), &hw_ctx)
             .await
             .map_err(|e| e.to_string())
+    } else if engine.as_deref() == Some("strata") {
+        fetch_strata_releases(token.as_deref(), &hw_ctx)
+            .await
+            .map_err(|e| e.to_string())
     } else {
         fetch_llama_cpp_releases(token.as_deref(), &hw_ctx)
             .await
             .map_err(|e| e.to_string())
     }
+}
+
+#[tauri::command]
+pub async fn check_strata_prerequisites_cmd(
+    state: State<'_, AppState>,
+) -> Result<StrataPrerequisites, String> {
+    let hw_ctx = state
+        .link_hw_snapshot
+        .read()
+        .await
+        .to_runtime_match_context();
+    tokio::task::spawn_blocking(move || check_strata_prerequisites(&hw_ctx))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn detect_strata_runtime_cmd(
+    state: State<'_, AppState>,
+) -> Result<InstalledRuntimeRecord, String> {
+    let db = state.db.clone();
+    let rec = tokio::task::spawn_blocking(move || register_detected_strata_runtime(&db))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let mut s = state.settings.write().await;
+    if s.active_runtime_id.is_none() {
+        s.active_runtime_id = Some(rec.id.clone());
+        let _ = state.db.save_settings(&s);
+    }
+    Ok(rec)
 }
 
 #[tauri::command]
@@ -90,6 +126,8 @@ pub async fn install_runtime(
         "Basalt"
     } else if is_vllm_backend(&variant.backend) {
         "vLLM (Docker)"
+    } else if is_strata_backend(&variant.backend) {
+        "Strata"
     } else {
         "llama.cpp"
     };
@@ -107,6 +145,8 @@ pub async fn install_runtime(
         "vllm/vllm-openai".to_string()
     } else if is_basalt_backend(&variant.backend) {
         "jesdga95/basalt".to_string()
+    } else if is_strata_backend(&variant.backend) {
+        "Niko1221/Strata".to_string()
     } else {
         "ggml-org/llama.cpp".to_string()
     });
@@ -171,7 +211,9 @@ pub async fn install_runtime(
     let keep_old = {
         let mut s = state.settings.write().await;
         if s.active_runtime_id.is_none()
-            || (!is_basalt_backend(&rec.backend) && !is_vllm_backend(&rec.backend))
+            || (!is_basalt_backend(&rec.backend)
+                && !is_vllm_backend(&rec.backend)
+                && !is_strata_backend(&rec.backend))
         {
             s.active_runtime_id = Some(rec.id.clone());
             let _ = state.db.save_settings(&s);
@@ -196,8 +238,14 @@ pub async fn register_custom_runtime_cmd(
     let rec = register_custom_runtime(&state.db, display_name, &PathBuf::from(path))
         .map_err(|e| e.to_string())?;
     let mut s = state.settings.write().await;
-    s.active_runtime_id = Some(rec.id.clone());
-    let _ = state.db.save_settings(&s);
+    if s.active_runtime_id.is_none()
+        || (!is_basalt_backend(&rec.backend)
+            && !is_vllm_backend(&rec.backend)
+            && !is_strata_backend(&rec.backend))
+    {
+        s.active_runtime_id = Some(rec.id.clone());
+        let _ = state.db.save_settings(&s);
+    }
     Ok(rec)
 }
 
@@ -299,11 +347,12 @@ pub async fn load_model_cmd(
 
     let settings = state.settings.read().await.clone();
     let runtimes = state.db.list_runtimes().map_err(|e| e.to_string())?;
-    let runtime = select_runtime_for_model(
+    let runtime = select_runtime_for_model_with_engine(
         &runtimes,
         config.runtime_id.as_deref(),
         settings.active_runtime_id.as_deref(),
         &config.model_path,
+        config.engine.as_deref(),
     )?
     .clone();
 

@@ -31,6 +31,7 @@ import type {
   RemoteRuntimesResponse,
   RuntimeBackendVariant,
   RuntimeEngine,
+  StrataPrerequisites,
   SystemHardwareProfile,
   VllmPrerequisites,
 } from '../types';
@@ -40,6 +41,7 @@ import {
   formatRelativeDate,
   hasBlackwellSm12x,
   isBasaltRuntime,
+  isStrataRuntime,
   isVllmRuntime,
 } from '../api';
 import { Toggle } from '../components/Toggle';
@@ -114,6 +116,8 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [basaltPrereqs, setBasaltPrereqs] = useState<BasaltPrerequisites | null>(null);
   const [vllmPrereqs, setVllmPrereqs] = useState<VllmPrerequisites | null>(null);
+  const [strataPrereqs, setStrataPrereqs] = useState<StrataPrerequisites | null>(null);
+  const [detectingStrata, setDetectingStrata] = useState(false);
   const [loadingPrereqs, setLoadingPrereqs] = useState(false);
   const [showPrereqGuide, setShowPrereqGuide] = useState(false);
   const [customVllmImage, setCustomVllmImage] = useState('');
@@ -185,13 +189,31 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
     }
   }, [engineTab, selectedPeer?.node_id, selectedPeer?.allow_remote_manage]);
 
+  const refreshStrataPrereqs = useCallback(async () => {
+    if (engineTab !== 'strata') return;
+    if (selectedPeer && !selectedPeer.allow_remote_manage) return;
+    setLoadingPrereqs(true);
+    try {
+      const res = selectedPeer
+        ? await api.remoteCheckStrataPrerequisites(selectedPeer.node_id)
+        : await api.checkStrataPrerequisites();
+      setStrataPrereqs(res);
+    } catch {
+      setStrataPrereqs(null);
+    } finally {
+      setLoadingPrereqs(false);
+    }
+  }, [engineTab, selectedPeer?.node_id, selectedPeer?.allow_remote_manage]);
+
   useEffect(() => {
     if (engineTab === 'basalt') {
       refreshBasaltPrereqs();
     } else if (engineTab === 'vllm') {
       refreshVllmPrereqs();
+    } else if (engineTab === 'strata') {
+      refreshStrataPrereqs();
     }
-  }, [engineTab, refreshBasaltPrereqs, refreshVllmPrereqs]);
+  }, [engineTab, refreshBasaltPrereqs, refreshVllmPrereqs, refreshStrataPrereqs]);
 
   const loadDataForTarget = useCallback(async () => {
     setInstallError(null);
@@ -304,7 +326,9 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
       } else {
         const rec = await api.installRuntime(variant, selectedRelease?.release_notes ?? null);
         await onRefreshInstalled();
-        await onSetActiveRuntime(rec.id);
+        if (!isBasaltRuntime(rec) && !isVllmRuntime(rec) && !isStrataRuntime(rec)) {
+          await onSetActiveRuntime(rec.id);
+        }
       }
     } catch (e) {
       setInstallError(String(e));
@@ -352,22 +376,50 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
     const selected = await open({
       multiple: false,
       title: isWindows
-        ? 'Select custom llama-server.exe or basalt.exe'
-        : 'Select custom llama-server or basalt binary',
-      ...(isWindows ? { filters: [{ name: 'Executable', extensions: ['exe'] }] } : {}),
+        ? 'Select custom llama-server.exe, basalt.exe, or strata.exe'
+        : 'Select custom llama-server, basalt, or strata binary',
+      ...(isWindows ? { filters: [{ name: 'Executable', extensions: ['exe', 'cmd', 'bat'] }] } : {}),
     });
     if (typeof selected === 'string') {
       try {
-        const isBasalt = selected.toLowerCase().endsWith('basalt.exe') || selected.toLowerCase().endsWith('/basalt');
+        const low = selected.toLowerCase();
+        const isBasalt = low.endsWith('basalt.exe') || low.endsWith('/basalt') || low.endsWith('\\basalt');
+        const isStrata =
+          low.endsWith('strata.exe') ||
+          low.endsWith('strata.cmd') ||
+          low.endsWith('/strata') ||
+          low.endsWith('\\strata');
         const rec = await api.registerCustomRuntime(
-          isBasalt ? 'Custom Basalt' : 'Custom llama.cpp',
+          isBasalt ? 'Custom Basalt' : isStrata ? 'Custom Strata' : 'Custom llama.cpp',
           selected,
         );
         await onRefreshInstalled();
-        await onSetActiveRuntime(rec.id);
+        if (!isBasalt && !isStrata) {
+          await onSetActiveRuntime(rec.id);
+        }
       } catch (e) {
         setInstallError(String(e));
       }
+    }
+  };
+
+  const handleDetectStrata = async () => {
+    setDetectingStrata(true);
+    setInstallError(null);
+    try {
+      if (selectedPeer) {
+        await api.remoteDetectStrataRuntime(selectedPeer.node_id);
+        const fresh = await api.remoteListRuntimes(selectedPeer.node_id);
+        setRemoteData(fresh);
+        onRefreshPeers();
+      } else {
+        await api.detectStrataRuntime();
+        await onRefreshInstalled();
+      }
+    } catch (e) {
+      setInstallError(String(e));
+    } finally {
+      setDetectingStrata(false);
     }
   };
 
@@ -616,7 +668,7 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                               </span>
                               <span
                                 className={`apple-badge font-mono text-[10px] ${
-                                  isBasaltRuntime(rt) || isVllmRuntime(rt)
+                                  isBasaltRuntime(rt) || isVllmRuntime(rt) || isStrataRuntime(rt)
                                     ? 'apple-badge-accent'
                                     : ''
                                 }`}
@@ -625,7 +677,9 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                                   ? 'vllm'
                                   : isBasaltRuntime(rt)
                                     ? 'basalt'
-                                    : 'llama.cpp'}
+                                    : isStrataRuntime(rt)
+                                      ? 'strata'
+                                      : 'llama.cpp'}
                               </span>
                               <span className="apple-badge font-mono text-[10px]">{rt.tag}</span>
                               {rt.is_custom && (
@@ -644,7 +698,7 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
-                            {!isActive && (
+                            {!isActive && !isStrataRuntime(rt) && !isBasaltRuntime(rt) && !isVllmRuntime(rt) && (
                               <button
                                 type="button"
                                 onClick={() => handleSetActive(rt.id)}
@@ -721,6 +775,15 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                       >
                         <span>vLLM (Docker · Safetensors)</span>
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setEngineTab('strata')}
+                        className={`apple-segmented-item ${
+                          engineTab === 'strata' ? 'apple-segmented-item-active' : ''
+                        }`}
+                      >
+                        <span>Strata (MoE GGUF)</span>
+                      </button>
                     </div>
                   </div>
                   {!isRemote && blackwell.matched && engineTab === 'basalt' && (
@@ -729,6 +792,129 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                     </span>
                   )}
                 </div>
+
+                {engineTab === 'strata' && (
+                  <div className="bibulm-card p-3.5 space-y-3 text-[12px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Terminal className="w-4 h-4 text-[var(--accent-text)]" />
+                        <span className="font-semibold text-[var(--label-primary)]">
+                          Strata CLI Prerequisites ({selectedPeer ? selectedPeer.device_name : 'This Machine'})
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {strataPrereqs?.cli_found &&
+                          !effectiveInstalled.some((r) => isStrataRuntime(r)) && (
+                            <button
+                              type="button"
+                              onClick={handleDetectStrata}
+                              disabled={detectingStrata}
+                              className="bibulm-btn-primary h-7 px-2.5 text-[11px] font-semibold"
+                            >
+                              {detectingStrata ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Check className="w-3 h-3" />
+                              )}
+                              <span>Detect &amp; Register Existing CLI</span>
+                            </button>
+                          )}
+                        <button
+                          type="button"
+                          onClick={refreshStrataPrereqs}
+                          disabled={loadingPrereqs}
+                          className="bibulm-btn-secondary h-7 px-2.5 text-[11px]"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${loadingPrereqs ? 'animate-spin' : ''}`} />
+                          <span>Re-check</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {strataPrereqs ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {strataPrereqs.os_supported ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-[var(--signal-red)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">OS Platform</div>
+                            <div className="text-[var(--label-secondary)] font-mono truncate">
+                              {strataPrereqs.os} / {strataPrereqs.arch}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {strataPrereqs.cli_found ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5 text-[var(--signal-amber)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">Strata CLI</div>
+                            <div className="text-[var(--label-secondary)] font-mono truncate">
+                              {strataPrereqs.cli_found
+                                ? strataPrereqs.cli_version ?? 'Detected'
+                                : 'Not installed'}
+                            </div>
+                            {strataPrereqs.cli_path && (
+                              <div
+                                className="text-[10px] text-[var(--label-tertiary)] font-mono truncate"
+                                title={strataPrereqs.cli_path}
+                              >
+                                {strataPrereqs.cli_path}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {strataPrereqs.has_supported_gpu ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5 text-[var(--signal-amber)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">Accelerator</div>
+                            <div className="text-[var(--label-secondary)] truncate">
+                              {strataPrereqs.gpu_backend_hint}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="apple-card-inset p-2.5 flex items-start gap-2">
+                          {strataPrereqs.installer_available ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-green)] shrink-0 mt-0.5" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-[var(--signal-red)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[var(--label-primary)]">CLI Installer</div>
+                            <div className="text-[var(--label-secondary)] truncate">
+                              {strataPrereqs.installer_available
+                                ? 'Headless script ready (no GUI)'
+                                : 'Shell/PowerShell missing'}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : loadingPrereqs ? (
+                      <div className="text-[11px] text-[var(--label-secondary)] flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Probing Strata CLI &amp; hardware…</span>
+                      </div>
+                    ) : null}
+
+                    {strataPrereqs?.detail && (
+                      <div className="text-[11px] text-[var(--label-secondary)]">
+                        {strataPrereqs.detail}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {engineTab === 'vllm' && (
                   <div className="bibulm-card p-3.5 space-y-3 text-[12px]">
@@ -1119,7 +1305,9 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                         ? 'vllm-project/vllm'
                         : engineTab === 'basalt'
                           ? 'github.com/jesdga95/basalt'
-                          : 'github.com/ggml-org/llama.cpp'}
+                          : engineTab === 'strata'
+                            ? 'github.com/Niko1221/Strata'
+                            : 'github.com/ggml-org/llama.cpp'}
                       …
                     </span>
                   </div>
@@ -1243,7 +1431,9 @@ export const RuntimeView: React.FC<RuntimeViewProps> = ({
                         ? 'vLLM'
                         : engineTab === 'basalt'
                           ? 'Basalt'
-                          : 'llama.cpp'}{' '}
+                          : engineTab === 'strata'
+                            ? 'Strata'
+                            : 'llama.cpp'}{' '}
                       releases found from GitHub.
                     </div>
                     <button

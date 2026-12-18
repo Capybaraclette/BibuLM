@@ -558,6 +558,10 @@ pub async fn cmd_runtime(
                 bibulm_runtime::fetch_vllm_releases(settings.github_token.as_deref(), &hw)
                     .await
                     .map_err(|e| anyhow!(e.to_string()))?
+            } else if engine.eq_ignore_ascii_case("strata") {
+                bibulm_runtime::fetch_strata_releases(settings.github_token.as_deref(), &hw)
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?
             } else {
                 bibulm_runtime::fetch_llama_cpp_releases(settings.github_token.as_deref(), &hw)
                     .await
@@ -700,6 +704,35 @@ pub async fn cmd_runtime(
                 }
             }
         }
+        RuntimeCmd::CheckStrata => {
+            let hw = node.hardware_match_context().await;
+            let prereqs = tokio::task::spawn_blocking(move || {
+                bibulm_runtime::check_strata_prerequisites(&hw)
+            })
+            .await
+            .context("Strata prerequisite check failed")?;
+            if json_out {
+                print_json(&prereqs);
+            } else {
+                println!("Strata prerequisites ({}/{}):", prereqs.os, prereqs.arch);
+                println!(
+                    "  OS supported   : {}",
+                    if prereqs.os_supported { "OK" } else { "NO" }
+                );
+                println!(
+                    "  Strata CLI     : {} ({})",
+                    if prereqs.cli_found { "OK" } else { "not found" },
+                    prereqs.cli_version.as_deref().unwrap_or("—")
+                );
+                if let Some(ref p) = prereqs.cli_path {
+                    println!("  CLI Path       : {p}");
+                }
+                println!("  GPU Backend    : {}", prereqs.gpu_backend_hint);
+                if let Some(ref d) = prereqs.detail {
+                    println!("  Detail         : {d}");
+                }
+            }
+        }
         RuntimeCmd::Install {
             engine,
             tag,
@@ -708,12 +741,17 @@ pub async fn cmd_runtime(
             let hw = node.hardware_match_context().await;
             let is_basalt = engine.eq_ignore_ascii_case("basalt");
             let is_vllm = engine.eq_ignore_ascii_case("vllm");
+            let is_strata = engine.eq_ignore_ascii_case("strata");
             let releases = if is_basalt {
                 bibulm_runtime::fetch_basalt_releases(settings.github_token.as_deref(), &hw)
                     .await
                     .map_err(|e| anyhow!(e.to_string()))?
             } else if is_vllm {
                 bibulm_runtime::fetch_vllm_releases(settings.github_token.as_deref(), &hw)
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?
+            } else if is_strata {
+                bibulm_runtime::fetch_strata_releases(settings.github_token.as_deref(), &hw)
                     .await
                     .map_err(|e| anyhow!(e.to_string()))?
             } else {
@@ -794,7 +832,8 @@ pub async fn cmd_runtime(
                 let mut s = node.settings.write().await;
                 if s.active_runtime_id.is_none()
                     || (!bibulm_runtime::is_basalt_backend(&rec.backend)
-                        && !bibulm_runtime::is_vllm_backend(&rec.backend))
+                        && !bibulm_runtime::is_vllm_backend(&rec.backend)
+                        && !bibulm_runtime::is_strata_backend(&rec.backend))
                 {
                     s.active_runtime_id = Some(rec.id.clone());
                     save_settings(node, &s).await?;
@@ -811,6 +850,7 @@ pub async fn cmd_runtime(
                 rec.id,
                 if bibulm_runtime::is_basalt_backend(&rec.backend)
                     || bibulm_runtime::is_vllm_backend(&rec.backend)
+                    || bibulm_runtime::is_strata_backend(&rec.backend)
                 {
                     ""
                 } else {

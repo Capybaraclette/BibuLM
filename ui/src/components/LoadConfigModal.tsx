@@ -36,8 +36,11 @@ import {
   formatBytes,
   formatMiB,
   getBasaltKvOptions,
+  getStrataKvOptions,
   getVllmKvOptions,
   isBasaltRuntime,
+  isStrataRecommendedModel,
+  isStrataRuntime,
   isVllmModel,
   isVllmRuntime,
   supportsVllmFp8Kv,
@@ -91,13 +94,20 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
 
   const [config, setConfig] = useState<LoadConfig>(() => {
     if (remoteTarget) {
-      const defaults = defaultLoadConfigForModel(model, {
-        ...settings,
-        default_offload_kv_cache: remoteTarget.inspect.default_offload_kv_cache,
-      });
+      const defaults = defaultLoadConfigForModel(
+        model,
+        {
+          ...settings,
+          default_offload_kv_cache: remoteTarget.inspect.default_offload_kv_cache,
+        },
+        null,
+        remoteTarget.inspect.runtimes,
+      );
       const base =
         remoteTarget.inspect.active_load_config ?? remoteTarget.inspect.saved_preset;
       if (base) {
+        const upgradeLegacyToStrata =
+          defaults.engine === 'strata' && !base.engine;
         return {
           ...defaults,
           ...base,
@@ -108,12 +118,18 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
             typeof base.enable_vision === 'boolean'
               ? base.enable_vision
               : Boolean(base.mmproj_path ?? defaults.mmproj_path),
+          engine: upgradeLegacyToStrata ? 'strata' : (base.engine ?? defaults.engine),
+          runtime_id: upgradeLegacyToStrata
+            ? defaults.runtime_id
+            : (base.runtime_id ?? defaults.runtime_id),
+          cache_type_k: upgradeLegacyToStrata ? null : base.cache_type_k,
+          cache_type_v: upgradeLegacyToStrata ? null : base.cache_type_v,
           cli_flags: { ...(base.cli_flags ?? {}) },
         };
       }
       return defaults;
     }
-    return defaultLoadConfigForModel(model, settings, hwProfile);
+    return defaultLoadConfigForModel(model, settings, hwProfile, runtimes);
   });
   const [rememberPreset, setRememberPreset] = useState(true);
   const [forceOverride, setForceOverride] = useState(false);
@@ -145,7 +161,9 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
     let active = true;
     api.getModelPreset(model.id).then((saved) => {
       if (!active || !saved) return;
-      const defaults = defaultLoadConfigForModel(model, settings, hwProfile);
+      const defaults = defaultLoadConfigForModel(model, settings, hwProfile, effectiveRuntimes);
+      const upgradeLegacyToStrata =
+        defaults.engine === 'strata' && !saved.engine;
       const merged: LoadConfig = {
         ...defaults,
         ...saved,
@@ -156,6 +174,12 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
           typeof saved.enable_vision === 'boolean'
             ? saved.enable_vision
             : Boolean(saved.mmproj_path ?? defaults.mmproj_path),
+        engine: upgradeLegacyToStrata ? 'strata' : (saved.engine ?? defaults.engine),
+        runtime_id: upgradeLegacyToStrata
+          ? defaults.runtime_id
+          : (saved.runtime_id ?? defaults.runtime_id),
+        cache_type_k: upgradeLegacyToStrata ? null : saved.cache_type_k,
+        cache_type_v: upgradeLegacyToStrata ? null : saved.cache_type_v,
         cli_flags: { ...(saved.cli_flags ?? {}) },
       };
       setConfig(merged);
@@ -284,10 +308,23 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
   const isVllmEngine =
     isVllmModelEntry || config.engine === 'vllm' || isVllmRuntime(selectedRuntime);
   const isBasaltEngine = !isVllmEngine && (isBasaltModel || isBasaltRuntime(selectedRuntime));
+  const isStrataEngine =
+    !isVllmEngine &&
+    !isBasaltEngine &&
+    (config.engine === 'strata' || isStrataRuntime(selectedRuntime));
+  const strataRecommended = isStrataRecommendedModel(model);
+  const hasStrataRuntime = effectiveRuntimes.some((r) => isStrataRuntime(r));
   const vllmRuntimeMissing =
     isVllmModelEntry && !effectiveRuntimes.some((r) => isVllmRuntime(r));
   const basaltRuntimeMissing =
     isBasaltModel && !effectiveRuntimes.some((r) => isBasaltRuntime(r));
+  const strataRuntimeMissing = isStrataEngine && !hasStrataRuntime;
+  const strataKvMeta = getStrataKvOptions();
+  const rawStrataKv =
+    config.cli_flags?.['--kv']?.kind === 'value' ? config.cli_flags['--kv'].value : 'auto';
+  const strataKvValue = strataKvMeta.options.some((o) => o.value === rawStrataKv)
+    ? rawStrataKv
+    : 'auto';
   const vllmKvMeta = getVllmKvOptions(model.architecture, remoteTarget ? null : hwProfile);
   const qwen4OptimalKv = !remoteTarget && supportsVllmNvfp4Kv(hwProfile)
     ? 'nvfp4'
@@ -493,6 +530,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
           config={config}
           isBasalt={isBasaltEngine}
           isVllm={isVllmEngine}
+          isStrata={isStrataEngine}
           guardrailLevel={effectiveGuardrail}
           limitDedicatedVram={settings.limit_offload_to_dedicated_vram}
           forceOverride={forceOverride}
@@ -504,6 +542,85 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
 
         {/* Scrollable Config Body */}
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden modal-scroll-body px-5 py-4 space-y-4 text-[12px] bg-[var(--bg-surface)]">
+          {!isBasaltModel && !isVllmModelEntry && (
+            <div className="apple-card-inset p-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <span className="font-semibold text-[var(--label-primary)]">Inference Engine</span>
+                <div className="text-[11px] text-[var(--label-secondary)]">
+                  {strataRecommended
+                    ? 'Strata is recommended for this MoE architecture (faster VRAM + RAM tiering).'
+                    : 'Choose llama.cpp (universal GGUF) or Strata (specialized MoE tiering).'}
+                </div>
+              </div>
+              <div className="apple-segmented">
+                <button
+                  type="button"
+                  aria-pressed={!isStrataEngine}
+                  onClick={() => {
+                    const llamaRt =
+                      effectiveRuntimes.find((r) => r.id === settings.active_runtime_id && !isStrataRuntime(r) && !isBasaltRuntime(r) && !isVllmRuntime(r)) ??
+                      effectiveRuntimes.find((r) => !isStrataRuntime(r) && !isBasaltRuntime(r) && !isVllmRuntime(r));
+                    const nextFlags = { ...(config.cli_flags ?? {}) };
+                    delete nextFlags['--kv'];
+                    patch({
+                      engine: 'llama.cpp',
+                      runtime_id: llamaRt?.id ?? null,
+                      cache_type_k: config.cache_type_k ?? 'q8_0',
+                      cache_type_v: config.cache_type_v ?? 'q8_0',
+                      cli_flags: nextFlags,
+                    });
+                  }}
+                  className={`apple-segmented-item ${
+                    !isStrataEngine
+                      ? 'bg-[var(--accent)] text-white shadow-sm hover:!text-white'
+                      : 'text-[var(--label-secondary)] hover:text-[var(--label-primary)]'
+                  }`}
+                >
+                  {!isStrataEngine && <Check className="w-3.5 h-3.5" />}
+                  <span>llama.cpp</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={isStrataEngine}
+                  onClick={() => {
+                    const strataRt = effectiveRuntimes.find((r) => isStrataRuntime(r));
+                    patch({
+                      engine: 'strata',
+                      runtime_id: strataRt?.id ?? null,
+                      cache_type_k: null,
+                      cache_type_v: null,
+                    });
+                  }}
+                  className={`apple-segmented-item ${
+                    isStrataEngine
+                      ? 'bg-[var(--accent)] text-white shadow-sm hover:!text-white'
+                      : 'text-[var(--label-secondary)] hover:text-[var(--label-primary)]'
+                  }`}
+                >
+                  {isStrataEngine && <Check className="w-3.5 h-3.5" />}
+                  <span>Strata</span>
+                  {strataRecommended && (
+                    <span
+                      className={`text-[10px] py-0 px-1.5 ml-1 rounded-md border font-medium ${
+                        isStrataEngine
+                          ? 'bg-white/20 text-white border-white/25'
+                          : 'apple-badge apple-badge-green'
+                      }`}
+                    >
+                      Recommandé
+                    </span>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {strataRecommended && !hasStrataRuntime && !isStrataEngine && (
+            <div className="rounded-xl bg-[var(--signal-green-soft)] border border-[var(--signal-green-border)] px-3.5 py-2 text-[11px] text-[var(--signal-green)]">
+              Ce modèle MoE est supporté par <strong>Strata</strong>. Installe ou détecte Strata dans l'onglet <strong>Runtime</strong> pour obtenir de meilleures performances VRAM + RAM.
+            </div>
+          )}
+
           {vllmRuntimeMissing && (
             <div className="rounded-xl bg-[var(--signal-amber-soft)] border border-[var(--signal-amber-border)] px-3.5 py-2.5 text-[12px] text-[var(--signal-amber)]">
               No vLLM Docker runtime is registered yet. Open the <strong>Runtime</strong> tab and select or register a <strong>vLLM (Docker)</strong> image (e.g. <code>vllm/vllm-openai:qwen4</code> or <code>latest</code>).
@@ -512,6 +629,16 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
           {basaltRuntimeMissing && (
             <div className="rounded-xl bg-[var(--signal-amber-soft)] border border-[var(--signal-amber-border)] px-3.5 py-2.5 text-[12px] text-[var(--signal-amber)]">
               No Basalt runtime is installed yet. Open the <strong>Runtime</strong> tab and install <strong>Basalt (.basalt · sm120/121)</strong> before loading this model.
+            </div>
+          )}
+          {strataRuntimeMissing && (
+            <div className="rounded-xl bg-[var(--signal-amber-soft)] border border-[var(--signal-amber-border)] px-3.5 py-2.5 text-[12px] text-[var(--signal-amber)]">
+              No Strata runtime is registered yet. Open the <strong>Runtime → Strata</strong> tab to install or detect the Strata CLI before loading with Strata.
+            </div>
+          )}
+          {isStrataEngine && !strataRecommended && (
+            <div className="rounded-xl bg-[var(--signal-amber-soft)] border border-[var(--signal-amber-border)] px-3.5 py-2 text-[11px] text-[var(--signal-amber)]">
+              Strata is specialized for supported MoE architectures (Qwen MoE, DeepSeek MoE, Inkling, Ornith, Hy4 Flash) and may reject dense or unsupported GGUF models.
             </div>
           )}
 
@@ -1288,6 +1415,139 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                 />
               </div>
             </div>
+          ) : isStrataEngine ? (
+            <div className="space-y-4">
+              <div className="apple-card-inset p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--label-primary)]">
+                    Strata Engine Configuration
+                  </span>
+                  <span className="apple-badge apple-badge-green font-mono text-[10px]">
+                    Auto-Tuned 3-Tier MoE
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">Strata CLI Runtime</span>
+                    <select
+                      value={config.runtime_id ?? ''}
+                      onChange={(e) =>
+                        patch({ runtime_id: e.target.value || null, engine: 'strata' })
+                      }
+                      className="w-48 apple-select h-7 font-mono text-[11px]"
+                    >
+                      <option value="">Auto-match Strata</option>
+                      {effectiveRuntimes
+                        .filter((r) => isStrataRuntime(r))
+                        .map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.display_name} ({r.tag})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--label-secondary)]">KV Cache (--kv)</span>
+                    <select
+                      value={strataKvValue}
+                      onChange={(e) => {
+                        const nextFlags = { ...(config.cli_flags ?? {}) };
+                        if (!e.target.value || e.target.value === 'auto') {
+                          delete nextFlags['--kv'];
+                        } else {
+                          nextFlags['--kv'] = { kind: 'value', value: e.target.value };
+                        }
+                        patch({
+                          cli_flags: nextFlags,
+                          cache_type_k: null,
+                          cache_type_v: null,
+                        });
+                      }}
+                      className="w-44 apple-select h-7 font-mono"
+                    >
+                      {strataKvMeta.options.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="text-[11px] text-[var(--label-secondary)]">
+                  Expert caching, VRAM reserve, and speculative decoding (MTP) are managed automatically by Strata's auto-tuner.
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="font-semibold text-[var(--label-primary)]">
+                      Context Length (--context)
+                    </span>
+                    <span className="ml-2 text-[11px] text-[var(--label-tertiary)]">
+                      Model supports up to{' '}
+                      <code className="text-[var(--label-secondary)]">{maxCtx}</code>
+                    </span>
+                  </div>
+                  <input
+                    type="number"
+                    min={512}
+                    max={maxCtx}
+                    step={512}
+                    value={config.ctx_size}
+                    onChange={(e) =>
+                      patch({ ctx_size: Math.max(512, parseInt(e.target.value || '32768', 10)) })
+                    }
+                    className="w-28 bibulm-input h-7 text-right font-mono tabular-nums"
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={512}
+                  max={maxCtx}
+                  step={512}
+                  value={config.ctx_size}
+                  onChange={(e) => patch({ ctx_size: parseInt(e.target.value, 10) })}
+                  className="w-full"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {ctxPresets.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => patch({ ctx_size: c })}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums transition-colors cursor-pointer ${
+                        config.ctx_size === c
+                          ? 'bg-[var(--accent)] text-white font-medium'
+                          : 'bg-[var(--bg-control)] text-[var(--label-secondary)] hover:text-[var(--label-primary)]'
+                      }`}
+                    >
+                      {c >= 1024 ? `${c / 1024}K` : c}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <span className="text-[var(--label-secondary)]">
+                  Extra Strata CLI Arguments (e.g. <code className="font-mono">--vram-reserve-mib 1024 --parallel 2</code>)
+                </span>
+                <input
+                  value={extraArgsText}
+                  onChange={(e) => {
+                    setExtraArgsText(e.target.value);
+                    patch({
+                      extra_args: e.target.value.trim() ? [e.target.value.trim()] : [],
+                    });
+                  }}
+                  placeholder="e.g. --vram-reserve-mib 1024 --spec 3"
+                  className="w-full bibulm-input h-7 font-mono"
+                />
+              </div>
+            </div>
           ) : (
             <>
           {model.is_moe && (
@@ -1971,8 +2231,8 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                 <Terminal className="w-3.5 h-3.5 text-[#409cff]" />
                 <span>
                   {config.custom_cli_args != null
-                    ? `Manual ${isVllmEngine ? 'vllm serve (Docker)' : isBasaltEngine ? 'basalt serve' : 'llama-server'} Launch Arguments`
-                    : `Generated ${isVllmEngine ? 'docker run vLLM' : isBasaltEngine ? 'basalt serve' : 'llama-server'} Command Preview`}
+                    ? `Manual ${isVllmEngine ? 'vllm serve (Docker)' : isBasaltEngine ? 'basalt serve' : isStrataEngine ? 'strata launch' : 'llama-server'} Launch Arguments`
+                    : `Generated ${isVllmEngine ? 'docker run vLLM' : isBasaltEngine ? 'basalt serve' : isStrataEngine ? 'strata launch' : 'llama-server'} Command Preview`}
                 </span>
                 {config.custom_cli_args != null && (
                   <span className="apple-badge apple-badge-amber text-[10px] py-0 px-1.5">
@@ -2074,7 +2334,8 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
             <div className="flex items-center gap-2 text-[12px] text-[var(--label-secondary)]">
               <Toggle size="sm" checked={showAdvanced} onChange={setShowAdvanced} />
               <span>
-                Show advanced settings &amp; all {isVllmEngine ? 'vLLM' : 'llama.cpp'} flags
+                Show advanced settings &amp; all{' '}
+                {isVllmEngine ? 'vLLM' : isStrataEngine ? 'Strata' : 'llama.cpp'} flags
               </span>
               {Object.keys(config.cli_flags ?? {}).length > 0 && (
                 <span className="apple-badge apple-badge-accent font-mono text-[10px]">
@@ -2090,14 +2351,20 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
             </button>
             <button
               type="button"
-              disabled={blockedByGuardrail}
+              disabled={blockedByGuardrail || strataRuntimeMissing || basaltRuntimeMissing || vllmRuntimeMissing}
               onClick={() => onConfirmLoad(config, rememberPreset, forceOverride)}
               className="bibulm-btn-primary h-9 px-4 font-semibold"
             >
               <span>
                 {remoteTarget
                   ? `${remoteInspect?.active_load_config ? 'Reload' : 'Load'} on ${remoteTarget.peer.device_name}`
-                  : 'Load Model'}
+                  : isStrataEngine
+                    ? 'Load with Strata'
+                    : isVllmEngine
+                      ? 'Load with vLLM'
+                      : isBasaltEngine
+                        ? 'Load with Basalt'
+                        : 'Load with llama.cpp'}
               </span>
               <span className="text-[10px] opacity-85 font-mono">⌃↵</span>
             </button>

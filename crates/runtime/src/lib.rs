@@ -6,13 +6,15 @@ pub mod github;
 pub mod help_parser;
 pub mod installer;
 pub mod placement_parser;
+pub mod strata;
 pub mod supervisor;
 pub mod telemetry;
 pub mod vllm_docker;
 
 pub use cli_builder::{
     build_basalt_serve_args, build_editable_basalt_args, build_editable_llama_args,
-    build_editable_vllm_args, build_llama_server_args, build_vllm_custom_args,
+    build_editable_strata_args, build_editable_vllm_args, build_llama_server_args,
+    build_strata_custom_args, build_strata_launch_args, build_vllm_custom_args,
     build_vllm_serve_args, build_vllm_serve_args_with_remap, format_cli_args, format_cli_preview,
     resolve_vllm_served_model_name, split_extra_args,
 };
@@ -28,9 +30,18 @@ pub use help_parser::{
 pub use installer::{
     BasaltPrerequisites, InstallProgress, InstallerError, check_basalt_prerequisites,
     install_runtime_variant, prune_old_runtimes, register_custom_runtime, resolve_bench_exe,
-    runtime_family, select_runtime_for_model, uninstall_runtime,
+    runtime_family, select_runtime_for_model, select_runtime_for_model_with_engine,
+    uninstall_runtime,
 };
 pub use placement_parser::{parse_placement_line, parse_placement_logs};
+pub use strata::{
+    STRATA_GITHUB_RELEASES_URL, STRATA_INSTALL_PS1_URL, STRATA_INSTALL_SH_URL, StrataLaunchTarget,
+    StrataPrerequisites, build_strata_command, build_strata_std_command,
+    check_strata_prerequisites, detect_local_strata_executable, fetch_strata_releases,
+    infer_strata_model_and_family, install_strata_variant, is_strata_backend, is_strata_executable,
+    is_strata_runtime, probe_strata_version, register_detected_strata_runtime,
+    resolve_strata_launch_target, stop_strata_server, stop_strata_server_sync,
+};
 pub use supervisor::{
     LoadedModelInfo, ModelSupervisor, ServerLogEntry, SupervisorError, configure_runtime_command,
 };

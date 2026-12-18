@@ -260,6 +260,22 @@ pub async fn remote_check_vllm_prerequisites(
 }
 
 #[tauri::command]
+pub async fn remote_check_strata_prerequisites(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<bibulm_runtime::StrataPrerequisites, String> {
+    state.link.remote_check_strata_prerequisites(&peer_id).await
+}
+
+#[tauri::command]
+pub async fn remote_detect_strata_runtime(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<bibulm_core::InstalledRuntimeRecord, String> {
+    state.link.remote_detect_strata_runtime(&peer_id).await
+}
+
+#[tauri::command]
 pub async fn remote_discover_runtime_flags(
     state: State<'_, AppState>,
     peer_id: String,

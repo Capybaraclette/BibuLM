@@ -13,6 +13,7 @@
     --bg-popover-body: rgba(255, 255, 255, 0.84);
     --bg-control: rgba(0, 0, 0, 0.05);
     --bg-control-hover: rgba(0, 0, 0, 0.085);
+    --bg-segmented-active: #ffffff;
     --bg-glass: rgba(246, 246, 248, 0.80);
     --bg-sidebar: rgba(238, 238, 241, 0.82);
     --bg-terminal: #18181b;
@@ -78,6 +79,7 @@
       --bg-popover-body: rgba(35, 35, 38, 0.84);
       --bg-control: rgba(255, 255, 255, 0.075);
       --bg-control-hover: rgba(255, 255, 255, 0.12);
+      --bg-segmented-active: rgba(255, 255, 255, 0.16);
       --bg-glass: rgba(28, 28, 30, 0.80);
       --bg-sidebar: rgba(24, 24, 27, 0.82);
       --bg-terminal: #141417;
@@ -485,9 +487,9 @@
   }
 
   .apple-segmented-item-active {
-    background-color: var(--bg-surface);
+    background-color: var(--bg-segmented-active);
     color: var(--label-primary);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.10), 0 0 0 0.5px var(--border-hairline);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14), 0 0 0 0.5px var(--border-strong);
   }
 
   .apple-badge {

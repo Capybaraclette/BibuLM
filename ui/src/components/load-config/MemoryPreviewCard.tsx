@@ -9,6 +9,7 @@ interface MemoryPreviewCardProps {
   config: LoadConfig;
   isBasalt?: boolean;
   isVllm?: boolean;
+  isStrata?: boolean;
   guardrailLevel: GuardrailLevel;
   limitDedicatedVram: boolean;
   forceOverride: boolean;
@@ -23,6 +24,7 @@ export const MemoryPreviewCard: React.FC<MemoryPreviewCardProps> = ({
   config,
   isBasalt = false,
   isVllm = false,
+  isStrata = false,
   guardrailLevel,
   limitDedicatedVram,
   forceOverride,
@@ -55,6 +57,11 @@ export const MemoryPreviewCard: React.FC<MemoryPreviewCardProps> = ({
           {isVllm && (
             <span className="apple-badge apple-badge-accent font-mono text-[10px]">
               vLLM · PagedAttention
+            </span>
+          )}
+          {isStrata && (
+            <span className="apple-badge apple-badge-green font-mono text-[10px]">
+              Strata · 3-Tier MoE
             </span>
           )}
         </div>

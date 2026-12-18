@@ -303,6 +303,17 @@ where
         return crate::vllm_docker::install_vllm_variant(db, variant, release_notes, on_progress)
             .await;
     }
+    if crate::strata::is_strata_backend(&variant.backend) {
+        return crate::strata::install_strata_variant(
+            db,
+            runtimes_dir,
+            variant,
+            release_notes,
+            github_token,
+            on_progress,
+        )
+        .await;
+    }
     fs::create_dir_all(runtimes_dir)?;
     let install_dir = runtimes_dir.join(sanitize_folder_name(&variant.id));
     fs::create_dir_all(&install_dir)?;
@@ -462,7 +473,7 @@ where
     Ok(record)
 }
 
-/// Registers a user-provided local `llama-server` or `basalt` binary (or folder containing it).
+/// Registers a user-provided local `llama-server`, `basalt`, or `strata` binary (or folder containing it).
 pub fn register_custom_runtime(
     db: &Database,
     display_name: String,
@@ -473,11 +484,20 @@ pub fn register_custom_runtime(
     } else if path.is_dir() {
         find_executable(
             path,
-            &["llama-server.exe", "llama-server", "basalt.exe", "basalt"],
+            &[
+                "llama-server.exe",
+                "llama-server",
+                "basalt.exe",
+                "basalt",
+                "strata.exe",
+                "strata.cmd",
+                "strata.bat",
+                "strata",
+            ],
         )
         .ok_or_else(|| {
             InstallerError::InvalidCustomPath(format!(
-                "No llama-server or basalt executable found in {}",
+                "No llama-server, basalt, or strata executable found in {}",
                 path.display()
             ))
         })?
@@ -488,26 +508,37 @@ pub fn register_custom_runtime(
     };
 
     let is_basalt = crate::github::is_basalt_executable(&server_exe);
+    let is_strata = !is_basalt && crate::strata::is_strata_executable(&server_exe);
     let install_dir = server_exe
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     ensure_executable_permissions(&server_exe);
     clear_macos_quarantine(&server_exe, false);
-    let bench_candidates: &[&str] = if is_basalt {
-        &["basalt-bench.exe", "basalt-bench"]
+    let bench_exe = if is_strata {
+        Some(server_exe.to_string_lossy().into_owned())
     } else {
-        &["llama-bench.exe", "llama-bench"]
+        let bench_candidates: &[&str] = if is_basalt {
+            &["basalt-bench.exe", "basalt-bench"]
+        } else {
+            &["llama-bench.exe", "llama-bench"]
+        };
+        find_executable(&install_dir, bench_candidates).map(|p| {
+            ensure_executable_permissions(&p);
+            clear_macos_quarantine(&p, false);
+            p.to_string_lossy().into_owned()
+        })
     };
-    let bench_exe = find_executable(&install_dir, bench_candidates).map(|p| {
-        ensure_executable_permissions(&p);
-        clear_macos_quarantine(&p, false);
-        p.to_string_lossy().into_owned()
-    });
     clear_macos_quarantine_dylibs(&install_dir);
     let id = format!(
         "{}-{}",
-        if is_basalt { "basalt-custom" } else { "custom" },
+        if is_basalt {
+            "basalt-custom"
+        } else if is_strata {
+            "strata-custom"
+        } else {
+            "custom"
+        },
         &Uuid::new_v4().to_string()[..8]
     );
 
@@ -516,13 +547,21 @@ pub fn register_custom_runtime(
         tag: "custom".to_string(),
         backend: if is_basalt {
             "basalt-custom".to_string()
+        } else if is_strata {
+            "strata-custom".to_string()
         } else {
             "custom".to_string()
         },
         display_name: if display_name.trim().is_empty() {
             format!(
                 "{} ({})",
-                if is_basalt { "Custom Basalt" } else { "Custom" },
+                if is_basalt {
+                    "Custom Basalt"
+                } else if is_strata {
+                    "Custom Strata"
+                } else {
+                    "Custom"
+                },
                 install_dir
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -543,10 +582,12 @@ pub fn register_custom_runtime(
     Ok(record)
 }
 
-/// Resolves `llama-bench` / `basalt-bench` executable path for an installed runtime record, falling back to
+/// Resolves `llama-bench` / `basalt-bench` / `strata` executable path for an installed runtime record, falling back to
 /// scanning `install_dir` / `server_exe` parent for runtimes installed before `bench_exe` discovery.
 pub fn resolve_bench_exe(rec: &InstalledRuntimeRecord) -> Option<PathBuf> {
-    if crate::vllm_docker::is_vllm_runtime(&rec.backend, Path::new(&rec.server_exe)) {
+    if crate::vllm_docker::is_vllm_runtime(&rec.backend, Path::new(&rec.server_exe))
+        || crate::strata::is_strata_runtime(&rec.backend, Path::new(&rec.server_exe))
+    {
         return Some(PathBuf::from(&rec.server_exe));
     }
     if let Some(ref b) = rec.bench_exe {
@@ -580,6 +621,18 @@ pub fn select_runtime_for_model<'a>(
     active_id: Option<&str>,
     model_path: &Path,
 ) -> Result<&'a InstalledRuntimeRecord, String> {
+    select_runtime_for_model_with_engine(runtimes, explicit_id, active_id, model_path, None)
+}
+
+/// Selects the best installed runtime matching `model_path` and optional `preferred_engine`
+/// (`"strata"` vs `"llama.cpp"` for `.gguf`, `.basalt` -> Basalt, dir/`hf://` -> vLLM).
+pub fn select_runtime_for_model_with_engine<'a>(
+    runtimes: &'a [InstalledRuntimeRecord],
+    explicit_id: Option<&str>,
+    active_id: Option<&str>,
+    model_path: &Path,
+    preferred_engine: Option<&str>,
+) -> Result<&'a InstalledRuntimeRecord, String> {
     if let Some(id) = explicit_id
         && let Some(rt) = runtimes.iter().find(|r| r.id == id)
     {
@@ -591,18 +644,28 @@ pub fn select_runtime_for_model<'a>(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
     let model_is_vllm = crate::vllm_docker::is_hf_repo_path(model_path) || model_path.is_dir();
+    let wants_strata = !model_is_basalt
+        && !model_is_vllm
+        && preferred_engine
+            .map(str::trim)
+            .is_some_and(|e| e.eq_ignore_ascii_case("strata"));
 
     let matching: Vec<&InstalledRuntimeRecord> = runtimes
         .iter()
         .filter(|r| {
             let is_b = crate::github::is_basalt_runtime(&r.backend, Path::new(&r.server_exe));
             let is_v = crate::vllm_docker::is_vllm_runtime(&r.backend, Path::new(&r.server_exe));
+            let is_s = !is_b
+                && !is_v
+                && crate::strata::is_strata_runtime(&r.backend, Path::new(&r.server_exe));
             if model_is_basalt {
                 is_b
             } else if model_is_vllm {
                 is_v
+            } else if wants_strata {
+                is_s
             } else {
-                !is_b && !is_v
+                !is_b && !is_v && !is_s
             }
         })
         .collect();
@@ -620,6 +683,8 @@ pub fn select_runtime_for_model<'a>(
         Err("No Basalt runtime installed. Open the Runtime tab to install Basalt (recommended for NVIDIA Blackwell sm120/121 GPUs) or add a custom basalt binary.".to_string())
     } else if model_is_vllm {
         Err("No vLLM (Docker) runtime installed. Open the Runtime tab -> vLLM (Docker) and pull an official vllm/vllm-openai image.".to_string())
+    } else if wants_strata {
+        Err("No Strata runtime installed. Open the Runtime tab -> Strata to install or detect the Strata CLI.".to_string())
     } else {
         Err("No llama.cpp runtime installed. Open the Runtime tab to download an official ggml-org/llama.cpp build or add a custom llama-server binary.".to_string())
     }
@@ -633,6 +698,8 @@ pub fn runtime_family(backend: &str) -> &str {
         "basalt"
     } else if crate::vllm_docker::is_vllm_backend(b) {
         "vllm"
+    } else if crate::strata::is_strata_backend(b) {
+        "strata"
     } else if b.eq_ignore_ascii_case("cuda")
         || b.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("cuda-"))
     {
@@ -714,7 +781,8 @@ pub fn uninstall_runtime(db: &Database, id: &str) -> Result<(), InstallerError> 
     let vllm_image_to_remove = unreferenced_vllm_image_for_uninstall(&runtimes, id);
     if let Some(rt) = runtimes.into_iter().find(|r| r.id == id) {
         let is_vllm = crate::vllm_docker::is_vllm_runtime(&rt.backend, Path::new(&rt.server_exe));
-        if !rt.is_custom && !is_vllm {
+        let is_strata = crate::strata::is_strata_runtime(&rt.backend, Path::new(&rt.server_exe));
+        if !rt.is_custom && !is_vllm && !is_strata {
             let dir = PathBuf::from(&rt.install_dir);
             if dir.is_dir() {
                 let _ = fs::remove_dir_all(&dir);
@@ -1407,10 +1475,72 @@ mod tests {
         .unwrap();
         assert_eq!(picked_gguf.id, llama_rt.id);
 
-        let err =
-            select_runtime_for_model(&[llama_rt], None, None, Path::new("C:/models/Qwen4.basalt"))
-                .unwrap_err();
+        let err = select_runtime_for_model(
+            std::slice::from_ref(&llama_rt),
+            None,
+            None,
+            Path::new("C:/models/Qwen4.basalt"),
+        )
+        .unwrap_err();
         assert!(err.contains("No Basalt runtime installed"));
+
+        let strata_rt = InstalledRuntimeRecord {
+            id: "strata-v0.5.0-cli".into(),
+            tag: "v0.5.0".into(),
+            backend: "strata-cli".into(),
+            display_name: "Strata CLI".into(),
+            install_dir: tmp.join("strata").to_string_lossy().into_owned(),
+            server_exe: tmp.join("strata/strata.exe").to_string_lossy().into_owned(),
+            bench_exe: Some(tmp.join("strata/strata.exe").to_string_lossy().into_owned()),
+            is_custom: false,
+            installed_at: "2026-01-03T00:00:00Z".into(),
+            release_notes: None,
+            size_bytes: 100,
+        };
+        let all_rts = vec![llama_rt.clone(), basalt_rt.clone(), strata_rt.clone()];
+
+        // Default .gguf picks llama.cpp even when strata is present
+        let default_gguf = select_runtime_for_model_with_engine(
+            &all_rts,
+            None,
+            None,
+            Path::new("C:/models/Qwen3.8.gguf"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(default_gguf.id, llama_rt.id);
+
+        // Preferred engine "strata" picks Strata for .gguf
+        let picked_strata = select_runtime_for_model_with_engine(
+            &all_rts,
+            None,
+            Some(&llama_rt.id),
+            Path::new("C:/models/Qwen3.8.gguf"),
+            Some("strata"),
+        )
+        .unwrap();
+        assert_eq!(picked_strata.id, strata_rt.id);
+
+        // Explicit runtime_id overrides engine
+        let picked_explicit = select_runtime_for_model_with_engine(
+            &all_rts,
+            Some(&llama_rt.id),
+            None,
+            Path::new("C:/models/Qwen3.8.gguf"),
+            Some("strata"),
+        )
+        .unwrap();
+        assert_eq!(picked_explicit.id, llama_rt.id);
+
+        let strata_err = select_runtime_for_model_with_engine(
+            &[llama_rt],
+            None,
+            None,
+            Path::new("C:/models/Qwen3.8.gguf"),
+            Some("strata"),
+        )
+        .unwrap_err();
+        assert!(strata_err.contains("No Strata runtime installed"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

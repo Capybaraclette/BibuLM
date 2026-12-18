@@ -137,7 +137,76 @@ pub fn parse_placement_line(report: &mut MemoryPlacementReport, raw_line: &str) 
         changed = true;
     }
 
+    // 5d. Strata placement lines:
+    //     e.g. `strata: VRAM budget 10.2 GiB | RAM arena 42.5 GiB | KV cache 1.5 GiB`
+    if parse_strata_placement_line(report, line, &lower) {
+        changed = true;
+    }
+
     changed
+}
+
+fn parse_strata_placement_line(
+    report: &mut MemoryPlacementReport,
+    line: &str,
+    lower: &str,
+) -> bool {
+    if !lower.contains("strata")
+        && !lower.contains("expert")
+        && !lower.contains("arena")
+        && !lower.contains("vram")
+    {
+        return false;
+    }
+    let mut updated = false;
+    if (lower.contains("vram") || lower.contains("cuda"))
+        && (lower.contains("expert") || lower.contains("weights") || lower.contains("cache"))
+        && let Some(mib) = parse_labelled_mib(line, "vram:")
+            .or_else(|| parse_labelled_mib(line, "vram budget"))
+            .or_else(|| parse_labelled_mib(line, "gpu:"))
+        && mib > 0.0
+    {
+        updated |= upsert_buffer(
+            &mut report.model_buffers,
+            BufferAllocation {
+                backend: "STRATA_GPU".to_string(),
+                is_gpu: true,
+                size_mib: mib,
+            },
+        );
+    }
+    if (lower.contains("ram arena") || lower.contains("host arena") || lower.contains("pinned ram"))
+        && let Some(mib) = parse_labelled_mib(line, "ram arena")
+            .or_else(|| parse_labelled_mib(line, "host arena"))
+            .or_else(|| parse_labelled_mib(line, "pinned ram"))
+            .or_else(|| parse_labelled_mib(line, "ram:"))
+        && mib > 0.0
+    {
+        updated |= upsert_buffer(
+            &mut report.model_buffers,
+            BufferAllocation {
+                backend: "STRATA_RAM".to_string(),
+                is_gpu: false,
+                size_mib: mib,
+            },
+        );
+    }
+    if lower.contains("kv cache")
+        && !lower.contains("available kv cache memory:")
+        && let Some(mib) =
+            parse_labelled_mib(line, "kv cache:").or_else(|| parse_labelled_mib(line, "kv cache"))
+        && mib > 0.0
+    {
+        updated |= upsert_buffer(
+            &mut report.kv_buffers,
+            BufferAllocation {
+                backend: "STRATA_KV".to_string(),
+                is_gpu: true,
+                size_mib: mib,
+            },
+        );
+    }
+    updated
 }
 
 fn parse_vllm_placement_line(report: &mut MemoryPlacementReport, line: &str, lower: &str) -> bool {
@@ -527,5 +596,19 @@ INFO 12-14 08:12:08 model_runner.py:1430] Graph capturing finished in 3 secs, to
         assert!((report.gpu_kv_mib() - 5.50 * 1024.0).abs() < 0.5);
         assert!((report.gpu_compute_mib() - 0.75 * 1024.0).abs() < 0.5);
         assert_eq!(report.status(), PlacementStatus::GpuOnly);
+    }
+
+    #[test]
+    fn parses_strata_vram_and_ram_arena_lines() {
+        let log = "\
+strata: VRAM budget 10.50 GiB for weights & expert cache
+strata: RAM arena 42.00 GiB pinned for cold experts
+strata: KV cache 1.25 GiB (int8)
+";
+        let report = parse_placement_logs(log);
+        assert!((report.gpu_model_mib() - 10.5 * 1024.0).abs() < 1.0);
+        assert!((report.cpu_model_mib() - 42.0 * 1024.0).abs() < 1.0);
+        assert!((report.gpu_kv_mib() - 1.25 * 1024.0).abs() < 1.0);
+        assert_eq!(report.status(), PlacementStatus::HybridGpuCpu);
     }
 }

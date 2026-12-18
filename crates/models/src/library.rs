@@ -53,6 +53,8 @@ pub struct LocalModelEntry {
     pub supports_tools: bool,
     pub supports_vision: bool,
     pub is_embedding: bool,
+    #[serde(default)]
+    pub strata_recommended: bool,
     pub has_chat_template: bool,
     pub chat_template_preview: Option<String>,
     pub gguf: Option<GgufMetadata>,
@@ -144,7 +146,12 @@ fn scan_gguf_dir(
         if entry.file_type().is_dir() {
             if entry.depth() > 0
                 && let Some(name) = entry.file_name().to_str()
-                && (name == ".git" || name == "node_modules" || name == "blobs")
+                && (name == ".git"
+                    || name == "node_modules"
+                    || name == "blobs"
+                    || name.eq_ignore_ascii_case("conversation-spill")
+                    || path.join(".strata-prepared.json").is_file()
+                    || path.join(".strata-drafter-source.json").is_file())
             {
                 it.skip_current_dir();
                 continue;
@@ -181,11 +188,12 @@ fn scan_gguf_dir(
         if !is_gguf && !is_basalt {
             continue;
         }
-        // Skip vision projectors, companion PLE/ngram tables, and secondary split shards.
+        // Skip vision projectors, companion PLE/ngram tables, secondary split shards, and Strata prepared trunks.
         if is_gguf
             && (lower.contains("mmproj")
                 || is_secondary_split_shard(file_name)
-                || is_ple_companion_path(&path.to_string_lossy()))
+                || is_ple_companion_path(&path.to_string_lossy())
+                || is_strata_prepared_artifact(path, &lower))
         {
             continue;
         }
@@ -231,6 +239,24 @@ fn scan_gguf_dir(
             entries.push(model_entry);
         }
     }
+}
+
+fn is_strata_prepared_artifact(path: &Path, lower_file_name: &str) -> bool {
+    let mut prepared_sidecar = path.as_os_str().to_os_string();
+    prepared_sidecar.push(".prepared.json");
+    if Path::new(&prepared_sidecar).is_file() {
+        return true;
+    }
+    if (lower_file_name.starts_with("trunk") || lower_file_name.starts_with("mtp"))
+        && path
+            .ancestors()
+            .skip(1)
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()))
+            .any(|name| name.eq_ignore_ascii_case("prepared"))
+    {
+        return true;
+    }
+    false
 }
 
 fn build_entry_from_safetensors(
@@ -290,6 +316,7 @@ fn build_entry_from_safetensors(
                 supports_tools: meta.supports_tools,
                 supports_vision: meta.has_vision,
                 is_embedding: meta.is_embedding,
+                strata_recommended: false,
                 has_chat_template: meta.chat_template.is_some(),
                 chat_template_preview,
                 gguf: Some(gguf_meta),
@@ -335,6 +362,7 @@ fn build_entry_from_safetensors(
                 supports_tools: false,
                 supports_vision: false,
                 is_embedding: false,
+                strata_recommended: false,
                 has_chat_template: false,
                 chat_template_preview: None,
                 gguf: None,
@@ -538,6 +566,7 @@ fn build_entry_from_basalt(
                 supports_tools: meta.supports_tools,
                 supports_vision: meta.has_vision,
                 is_embedding: false,
+                strata_recommended: false,
                 has_chat_template: meta.chat_template.is_some(),
                 chat_template_preview,
                 gguf: Some(gguf_meta),
@@ -580,6 +609,7 @@ fn build_entry_from_basalt(
                 supports_tools: false,
                 supports_vision: false,
                 is_embedding: false,
+                strata_recommended: false,
                 has_chat_template: false,
                 chat_template_preview: None,
                 gguf: None,
@@ -669,6 +699,7 @@ fn build_entry_from_gguf(
                 supports_tools: false,
                 supports_vision: mmproj_path.is_some(),
                 is_embedding: false,
+                strata_recommended: false,
                 has_chat_template: false,
                 chat_template_preview: None,
                 gguf: None,
@@ -699,6 +730,14 @@ fn build_entry_from_parsed_gguf(
         .nextn_predict_layers
         .unwrap_or_else(|| meta.tensor_summary.mtp_layer_count());
     let mtp_bytes = meta.tensor_summary.total_mtp_bytes();
+
+    let strata_recommended = bibulm_core::is_strata_supported_model(
+        meta.architecture.as_deref(),
+        &display_name,
+        meta.is_moe,
+        meta.expert_count,
+        "gguf",
+    );
 
     LocalModelEntry {
         id,
@@ -733,6 +772,7 @@ fn build_entry_from_parsed_gguf(
         supports_tools: meta.supports_tools,
         supports_vision,
         is_embedding: meta.is_embedding,
+        strata_recommended,
         has_chat_template: meta.chat_template.is_some(),
         chat_template_preview,
         gguf: Some(meta),
@@ -1223,6 +1263,50 @@ mod tests {
 
         let results = scan_local_models(std::slice::from_ref(&tmp));
         assert!(results.iter().all(|e| e.path != tmp));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skips_strata_prepared_trunks_and_packs_while_keeping_source_gguf() {
+        let tmp = std::env::temp_dir().join(format!("bibulm_strata_skip_{}", uuid::Uuid::new_v4()));
+        let orig_dir = tmp.join("ISTA-DASLab").join("Qwen4-35B-A3B-GSQ-RCO-GGUF");
+        let prep_dir = tmp
+            .join("ISTA-DASLab")
+            .join("models")
+            .join("qwen4-35b-a3b")
+            .join("prepared")
+            .join("GSQ-RCO-IQ3_XXS");
+        let pack_dir = tmp
+            .join("ISTA-DASLab")
+            .join("packs")
+            .join("qwen4-35b-a3b-gsq-rco-iq3_xxs");
+        fs::create_dir_all(&orig_dir).unwrap();
+        fs::create_dir_all(&prep_dir).unwrap();
+        fs::create_dir_all(&pack_dir).unwrap();
+
+        let real_gguf = orig_dir.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+        fs::write(&real_gguf, minimal_gguf_bytes()).unwrap();
+        fs::write(
+            orig_dir.join("Qwen4-35B-A3B-ngram-BF16.gguf"),
+            minimal_gguf_bytes(),
+        )
+        .unwrap();
+
+        let trunk_gguf = prep_dir.join("trunk40-GSQ-RCO-IQ3_XXS.gguf");
+        fs::write(&trunk_gguf, minimal_gguf_bytes()).unwrap();
+        fs::write(
+            prep_dir.join("trunk40-GSQ-RCO-IQ3_XXS.gguf.prepared.json"),
+            b"{}",
+        )
+        .unwrap();
+
+        fs::write(pack_dir.join(".strata-prepared.json"), b"{}").unwrap();
+        fs::write(pack_dir.join("extra.gguf"), minimal_gguf_bytes()).unwrap();
+
+        let results = scan_local_models(std::slice::from_ref(&tmp));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, real_gguf);
 
         let _ = fs::remove_dir_all(&tmp);
     }

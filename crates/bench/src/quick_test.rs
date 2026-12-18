@@ -1,6 +1,7 @@
 use bibulm_core::{
     BenchmarkRunRecord, LoadConfig, MemoryPlacementReport, SamplingParams,
     apply_sampling_to_openai_body, sanitize_openai_body_for_basalt,
+    sanitize_openai_body_for_strata,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,8 @@ pub struct QuickTestRequest {
     pub sampling: Option<SamplingParams>,
     #[serde(default)]
     pub is_basalt: bool,
+    #[serde(default)]
+    pub is_strata: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +175,8 @@ where
         }
         if req.is_basalt {
             sanitize_openai_body_for_basalt(obj);
+        } else if req.is_strata {
+            sanitize_openai_body_for_strata(obj);
         }
     }
 

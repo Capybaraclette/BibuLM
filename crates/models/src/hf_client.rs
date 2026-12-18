@@ -519,6 +519,7 @@ pub async fn inspect_hf_repo_for_vllm(
         supports_tools: meta.supports_tools,
         supports_vision: meta.has_vision,
         is_embedding: meta.is_embedding,
+        strata_recommended: false,
         has_chat_template: meta.chat_template.is_some(),
         chat_template_preview,
         gguf: Some(gguf_meta),
