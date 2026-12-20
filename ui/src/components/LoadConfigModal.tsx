@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type {
   AppSettings,
+  CliFlagValue,
   DiscoveredCliFlag,
   FlashAttentionMode,
   InstalledRuntimeRecord,
@@ -61,6 +62,43 @@ import { MoeOffloadSection, TensorOverridesEditor } from './load-config/MoeOfflo
 import { SpeculativeSection } from './load-config/SpeculativeSection';
 import { ReasoningSection } from './load-config/ReasoningSection';
 
+const STRATA_SUPPORTED_CLI_FLAGS = new Set([
+  '--kv',
+  '--context',
+  '--model',
+  '--family',
+  '--vision',
+  '--parallel',
+  '--tune',
+  '--preset',
+  '--save-preset',
+  '--set',
+  '--no-api-key',
+  '--plan',
+  '--vram-reserve-mib',
+  '--spec',
+]);
+
+function filterStrataCliFlags(
+  flags?: Record<string, CliFlagValue>,
+): Record<string, CliFlagValue> {
+  const out: Record<string, CliFlagValue> = {};
+  if (!flags) return out;
+  for (const [rawKey, value] of Object.entries(flags)) {
+    const key = rawKey.trim();
+    if (STRATA_SUPPORTED_CLI_FLAGS.has(key)) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+type EngineCliOverrides = {
+  cli_flags: Record<string, CliFlagValue>;
+  extra_args: string[];
+  custom_cli_args: string | null;
+};
+
 interface LoadConfigModalProps {
   model: LocalModelEntry;
   localModels: LocalModelEntry[];
@@ -91,6 +129,9 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
   const [remoteInspect, setRemoteInspect] = useState<RemoteModelInspectResponse | null>(
     remoteTarget?.inspect ?? null,
   );
+  const engineCliStashRef = useRef<Partial<Record<'llama.cpp' | 'strata', EngineCliOverrides>>>(
+    {},
+  );
 
   const [config, setConfig] = useState<LoadConfig>(() => {
     if (remoteTarget) {
@@ -108,6 +149,16 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
       if (base) {
         const upgradeLegacyToStrata =
           defaults.engine === 'strata' && !base.engine;
+        const resolvedEngine = upgradeLegacyToStrata
+          ? 'strata'
+          : (base.engine ?? defaults.engine);
+        if (upgradeLegacyToStrata) {
+          engineCliStashRef.current['llama.cpp'] = {
+            cli_flags: { ...(base.cli_flags ?? {}) },
+            extra_args: [...(base.extra_args ?? [])],
+            custom_cli_args: base.custom_cli_args ?? null,
+          };
+        }
         return {
           ...defaults,
           ...base,
@@ -118,13 +169,19 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
             typeof base.enable_vision === 'boolean'
               ? base.enable_vision
               : Boolean(base.mmproj_path ?? defaults.mmproj_path),
-          engine: upgradeLegacyToStrata ? 'strata' : (base.engine ?? defaults.engine),
+          engine: resolvedEngine,
           runtime_id: upgradeLegacyToStrata
             ? defaults.runtime_id
             : (base.runtime_id ?? defaults.runtime_id),
           cache_type_k: upgradeLegacyToStrata ? null : base.cache_type_k,
           cache_type_v: upgradeLegacyToStrata ? null : base.cache_type_v,
-          cli_flags: { ...(base.cli_flags ?? {}) },
+          cli_flags: upgradeLegacyToStrata
+            ? {}
+            : resolvedEngine === 'strata'
+              ? filterStrataCliFlags(base.cli_flags)
+              : { ...(base.cli_flags ?? {}) },
+          extra_args: upgradeLegacyToStrata ? [] : [...(base.extra_args ?? [])],
+          custom_cli_args: upgradeLegacyToStrata ? null : (base.custom_cli_args ?? null),
         };
       }
       return defaults;
@@ -143,10 +200,7 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
   const hasInitialEstimateRef = useRef(false);
   const remotePeerId = remoteTarget?.peer.node_id ?? null;
   const [extraArgsText, setExtraArgsText] = useState(() =>
-    (
-      (remoteTarget?.inspect.active_load_config ?? remoteTarget?.inspect.saved_preset)
-        ?.extra_args ?? []
-    ).join(' '),
+    (config.extra_args ?? []).join(' '),
   );
 
   useEffect(() => {
@@ -164,6 +218,16 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
       const defaults = defaultLoadConfigForModel(model, settings, hwProfile, effectiveRuntimes);
       const upgradeLegacyToStrata =
         defaults.engine === 'strata' && !saved.engine;
+      const resolvedEngine = upgradeLegacyToStrata
+        ? 'strata'
+        : (saved.engine ?? defaults.engine);
+      if (upgradeLegacyToStrata) {
+        engineCliStashRef.current['llama.cpp'] = {
+          cli_flags: { ...(saved.cli_flags ?? {}) },
+          extra_args: [...(saved.extra_args ?? [])],
+          custom_cli_args: saved.custom_cli_args ?? null,
+        };
+      }
       const merged: LoadConfig = {
         ...defaults,
         ...saved,
@@ -174,13 +238,19 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
           typeof saved.enable_vision === 'boolean'
             ? saved.enable_vision
             : Boolean(saved.mmproj_path ?? defaults.mmproj_path),
-        engine: upgradeLegacyToStrata ? 'strata' : (saved.engine ?? defaults.engine),
+        engine: resolvedEngine,
         runtime_id: upgradeLegacyToStrata
           ? defaults.runtime_id
           : (saved.runtime_id ?? defaults.runtime_id),
         cache_type_k: upgradeLegacyToStrata ? null : saved.cache_type_k,
         cache_type_v: upgradeLegacyToStrata ? null : saved.cache_type_v,
-        cli_flags: { ...(saved.cli_flags ?? {}) },
+        cli_flags: upgradeLegacyToStrata
+          ? {}
+          : resolvedEngine === 'strata'
+            ? filterStrataCliFlags(saved.cli_flags)
+            : { ...(saved.cli_flags ?? {}) },
+        extra_args: upgradeLegacyToStrata ? [] : [...(saved.extra_args ?? [])],
+        custom_cli_args: upgradeLegacyToStrata ? null : (saved.custom_cli_args ?? null),
       };
       setConfig(merged);
       setExtraArgsText((merged.extra_args ?? []).join(' '));
@@ -298,11 +368,13 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
   const selectedRuntime =
     effectiveRuntimes.find((r) => r.id === config.runtime_id) ??
     effectiveRuntimes.find((r) =>
-      isVllmModelEntry
+      isVllmModelEntry || config.engine === 'vllm'
         ? isVllmRuntime(r)
-        : isBasaltModel
+        : isBasaltModel || config.engine === 'basalt'
           ? isBasaltRuntime(r)
-          : !isBasaltRuntime(r) && !isVllmRuntime(r),
+          : config.engine === 'strata'
+            ? isStrataRuntime(r)
+            : !isBasaltRuntime(r) && !isVllmRuntime(r) && !isStrataRuntime(r),
     ) ??
     null;
   const isVllmEngine =
@@ -557,17 +629,31 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                   type="button"
                   aria-pressed={!isStrataEngine}
                   onClick={() => {
+                    if (!isStrataEngine) return;
+                    engineCliStashRef.current.strata = {
+                      cli_flags: { ...(config.cli_flags ?? {}) },
+                      extra_args: [...(config.extra_args ?? [])],
+                      custom_cli_args: config.custom_cli_args ?? null,
+                    };
+                    const restored = engineCliStashRef.current['llama.cpp'] ?? {
+                      cli_flags: {},
+                      extra_args: [],
+                      custom_cli_args: null,
+                    };
                     const llamaRt =
                       effectiveRuntimes.find((r) => r.id === settings.active_runtime_id && !isStrataRuntime(r) && !isBasaltRuntime(r) && !isVllmRuntime(r)) ??
                       effectiveRuntimes.find((r) => !isStrataRuntime(r) && !isBasaltRuntime(r) && !isVllmRuntime(r));
-                    const nextFlags = { ...(config.cli_flags ?? {}) };
+                    const nextFlags = { ...restored.cli_flags };
                     delete nextFlags['--kv'];
+                    setExtraArgsText(restored.extra_args.join(' '));
                     patch({
                       engine: 'llama.cpp',
                       runtime_id: llamaRt?.id ?? null,
                       cache_type_k: config.cache_type_k ?? 'q8_0',
                       cache_type_v: config.cache_type_v ?? 'q8_0',
                       cli_flags: nextFlags,
+                      extra_args: [...restored.extra_args],
+                      custom_cli_args: restored.custom_cli_args,
                     });
                   }}
                   className={`apple-segmented-item ${
@@ -583,12 +669,27 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                   type="button"
                   aria-pressed={isStrataEngine}
                   onClick={() => {
+                    if (isStrataEngine) return;
+                    engineCliStashRef.current['llama.cpp'] = {
+                      cli_flags: { ...(config.cli_flags ?? {}) },
+                      extra_args: [...(config.extra_args ?? [])],
+                      custom_cli_args: config.custom_cli_args ?? null,
+                    };
+                    const restored = engineCliStashRef.current.strata ?? {
+                      cli_flags: {},
+                      extra_args: [],
+                      custom_cli_args: null,
+                    };
                     const strataRt = effectiveRuntimes.find((r) => isStrataRuntime(r));
+                    setExtraArgsText(restored.extra_args.join(' '));
                     patch({
                       engine: 'strata',
                       runtime_id: strataRt?.id ?? null,
                       cache_type_k: null,
                       cache_type_v: null,
+                      cli_flags: filterStrataCliFlags(restored.cli_flags),
+                      extra_args: [...restored.extra_args],
+                      custom_cli_args: restored.custom_cli_args,
                     });
                   }}
                   className={`apple-segmented-item ${
@@ -2000,7 +2101,9 @@ export const LoadConfigModal: React.FC<LoadConfigModalProps> = ({
                     className="w-44 apple-select h-7"
                   >
                     <option value="">Active Default Runtime</option>
-                    {effectiveRuntimes.map((r) => (
+                    {effectiveRuntimes
+                      .filter((r) => !isStrataRuntime(r) && !isBasaltRuntime(r) && !isVllmRuntime(r))
+                      .map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.tag} ({r.backend})
                       </option>

@@ -90,16 +90,40 @@ pub fn build_strata_custom_args(raw: &str, endpoint: Option<(&str, u16)>) -> Vec
     args
 }
 
-fn strata_has_user_flag(config: &LoadConfig, flag: &str) -> bool {
-    if config.cli_flags.contains_key(flag) {
-        return true;
-    }
+fn strata_extra_has_flag(config: &LoadConfig, flag: &str) -> bool {
     let eq_prefix = format!("{flag}=");
     config
         .extra_args
         .iter()
         .flat_map(|s| split_extra_args(s))
         .any(|tok| tok == flag || tok.starts_with(&eq_prefix))
+}
+
+/// Allowlist of structured `strata launch` flags accepted from the shared [`LoadConfig::cli_flags`]
+/// map (which is primarily populated by the `llama.cpp` and `vLLM` catalogs).
+/// `config.extra_args` and `config.custom_cli_args` remain open escape hatches for arbitrary/new Strata flags.
+fn is_supported_strata_cli_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--kv"
+            | "--context"
+            | "--model"
+            | "--family"
+            | "--vision"
+            | "--parallel"
+            | "--tune"
+            | "--preset"
+            | "--save-preset"
+            | "--set"
+            | "--no-api-key"
+            | "--plan"
+            | "--vram-reserve-mib"
+            | "--spec"
+    )
+}
+
+fn strata_has_user_flag(config: &LoadConfig, flag: &str) -> bool {
+    config.cli_flags.contains_key(flag) || strata_extra_has_flag(config, flag)
 }
 
 fn build_strata_launch_args_inner(
@@ -153,7 +177,12 @@ fn build_strata_launch_args_inner(
         append_strata_endpoint_args(&mut args, host, port);
     }
 
-    if config.ctx_size > 0 && !config.cli_flags.contains_key("--context") {
+    if let Some(CliFlagValue::Value(v)) = config.cli_flags.get("--context")
+        && !v.trim().is_empty()
+    {
+        args.push("--context".to_string());
+        args.push(v.trim().to_string());
+    } else if config.ctx_size > 0 && !strata_extra_has_flag(config, "--context") {
         args.push("--context".to_string());
         args.push(config.ctx_size.to_string());
     }
@@ -182,7 +211,7 @@ fn build_strata_launch_args_inner(
     ];
     for (flag, value) in &config.cli_flags {
         let key = flag.trim();
-        if key.is_empty() || skip_managed.contains(&key) {
+        if key.is_empty() || skip_managed.contains(&key) || !is_supported_strata_cli_flag(key) {
             continue;
         }
         match value {
@@ -1783,5 +1812,81 @@ mod tests {
                 "54002",
             ]
         );
+    }
+
+    #[test]
+    fn strata_filters_foreign_cli_flags_and_preserves_supported_and_extra_args() {
+        let mut cfg = LoadConfig::new("C:/models/Qwen3.8-Flash-Next-IQ3_S.gguf");
+        cfg.engine = Some("strata".into());
+        cfg.ctx_size = 32768;
+
+        // Foreign llama.cpp and vLLM flags should be ignored.
+        cfg.cli_flags
+            .insert("--swa-full".into(), CliFlagValue::Flag(true));
+        cfg.cli_flags
+            .insert("--no-warmup".into(), CliFlagValue::Flag(true));
+        cfg.cli_flags
+            .insert("--prio".into(), CliFlagValue::Value("2".into()));
+        cfg.cli_flags
+            .insert("--load-mode".into(), CliFlagValue::Value("mmap".into()));
+        cfg.cli_flags
+            .insert("--moe-cache-mib".into(), CliFlagValue::Value("4096".into()));
+        cfg.cli_flags.insert(
+            "--chat-template-kwargs".into(),
+            CliFlagValue::Value("{\"enable_thinking\":false}".into()),
+        );
+        cfg.cli_flags.insert(
+            "--gpu-memory-utilization".into(),
+            CliFlagValue::Value("0.90".into()),
+        );
+
+        // Supported Strata flags should be forwarded.
+        cfg.cli_flags
+            .insert("--kv".into(), CliFlagValue::Value("int8".into()));
+        cfg.cli_flags.insert(
+            "--vram-reserve-mib".into(),
+            CliFlagValue::Value("1024".into()),
+        );
+        cfg.cli_flags
+            .insert("--parallel".into(), CliFlagValue::Value("2".into()));
+        cfg.cli_flags
+            .insert("--set".into(), CliFlagValue::Value("prefill=65536".into()));
+        cfg.cli_flags
+            .insert("--context".into(), CliFlagValue::Value("65536".into()));
+
+        // Arbitrary extra_args remain an open escape hatch.
+        cfg.extra_args = vec!["--custom-strata-flag bar".into()];
+
+        let check = |args: &[String]| {
+            for foreign in [
+                "--swa-full",
+                "--no-warmup",
+                "--prio",
+                "--load-mode",
+                "--moe-cache-mib",
+                "--chat-template-kwargs",
+                "--gpu-memory-utilization",
+            ] {
+                assert!(
+                    !args.iter().any(|a| a == foreign),
+                    "expected foreign flag {foreign} to be stripped from {args:?}"
+                );
+            }
+            assert!(args.windows(2).any(|w| w == ["--kv", "int8"]));
+            assert!(args.windows(2).any(|w| w == ["--vram-reserve-mib", "1024"]));
+            assert!(args.windows(2).any(|w| w == ["--parallel", "2"]));
+            assert!(args.windows(2).any(|w| w == ["--set", "prefill=65536"]));
+            assert!(args.windows(2).any(|w| w == ["--context", "65536"]));
+            assert_eq!(args.iter().filter(|a| *a == "--context").count(), 1);
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["--custom-strata-flag", "bar"])
+            );
+        };
+
+        let launch_args = build_strata_launch_args(&cfg, "127.0.0.1", 54001);
+        check(&launch_args);
+        let editable_args = build_editable_strata_args(&cfg);
+        check(&editable_args);
     }
 }
