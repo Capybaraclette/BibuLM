@@ -518,14 +518,26 @@ async fn list_models_handler(
     let is_link_inbound = is_inbound_peer_request(&ctx, &headers);
     let loaded = ctx.supervisor.list_loaded().await;
     let settings = ctx.settings.read().await.clone();
+    let locals = if settings.server.jit_loading {
+        ctx.cached_local_models().await
+    } else {
+        Vec::new()
+    };
     let now = bibulm_core::utc_now_unix_secs();
 
     let mut seen = BTreeSet::new();
+    let mut loaded_paths = BTreeSet::new();
     let mut data = Vec::new();
 
     for m in &loaded {
         let id = m.alias.clone().unwrap_or_else(|| m.model_id.clone());
-        if seen.insert(id.clone()) {
+        let matched_local = crate::model_catalog::find_matching_local(m, &locals);
+        if crate::model_catalog::record_loaded_model_keys(
+            m,
+            matched_local,
+            &mut seen,
+            &mut loaded_paths,
+        ) {
             data.push(json!({
                 "id": id,
                 "object": "model",
@@ -539,7 +551,10 @@ async fn list_models_handler(
     }
 
     if settings.server.jit_loading {
-        for local in ctx.cached_local_models().await {
+        for local in &locals {
+            if loaded_paths.contains(&local.path) {
+                continue;
+            }
             if seen.insert(local.id.clone()) {
                 data.push(json!({
                     "id": local.id,

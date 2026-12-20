@@ -7,6 +7,7 @@ use bibulm_models::LocalModelEntry;
 use bibulm_runtime::LoadedModelInfo;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const DEFAULT_OUTPUT_LIMIT_CAP: u32 = 32_768;
@@ -139,6 +140,26 @@ pub(crate) fn find_matching_local<'a>(
             || loaded.alias.as_deref() == Some(l.id.as_str())
             || l.path == loaded.load_config.model_path
     })
+}
+
+/// Records all identifiers and file paths for a loaded model so its matching
+/// unloaded catalog entry is not emitted a second time.
+/// Returns `true` if the loaded entry's primary ID was newly inserted.
+pub(crate) fn record_loaded_model_keys(
+    loaded: &LoadedModelInfo,
+    matched_local: Option<&LocalModelEntry>,
+    seen_ids: &mut BTreeSet<String>,
+    loaded_paths: &mut BTreeSet<PathBuf>,
+) -> bool {
+    let primary_id = loaded.alias.as_deref().unwrap_or(loaded.model_id.as_str());
+    let inserted = seen_ids.insert(primary_id.to_string());
+    seen_ids.insert(loaded.model_id.clone());
+    if let Some(local) = matched_local {
+        seen_ids.insert(local.id.clone());
+        loaded_paths.insert(local.path.clone());
+    }
+    loaded_paths.insert(loaded.load_config.model_path.clone());
+    inserted
 }
 
 struct BibulmModelSpec {
@@ -412,18 +433,22 @@ pub(crate) async fn list_bibulm_models_handler(
     let now = bibulm_core::utc_now_unix_secs();
 
     let mut seen = BTreeSet::new();
+    let mut loaded_paths = BTreeSet::new();
     let mut data = Vec::new();
 
     for m in &loaded {
         let matched_local = find_matching_local(m, &locals);
         let spec = BibulmModelSpec::from_loaded(m, matched_local, global_max_tokens);
-        if seen.insert(spec.id.clone()) {
+        if record_loaded_model_keys(m, matched_local, &mut seen, &mut loaded_paths) {
             data.push(spec.to_json(now));
         }
     }
 
     if settings.server.jit_loading {
         for local in &locals {
+            if loaded_paths.contains(&local.path) {
+                continue;
+            }
             if seen.insert(local.id.clone()) {
                 let preset = presets.get(&local.id);
                 let spec = BibulmModelSpec::from_local(local, preset, global_max_tokens);
@@ -740,5 +765,49 @@ mod tests {
             json!(["minimal", "low", "medium", "high", "xhigh", "max"])
         );
         assert_eq!(m["modalities"]["input"], json!(["text", "image"]));
+    }
+
+    #[test]
+    fn record_loaded_model_keys_deduplicates_alias_and_local_path() {
+        let mut local = sample_local_model("unsloth/qwen4-35b-a3b-gguf/qwen4-35b-a3b-ud-q4_k_xl");
+        local.path = PathBuf::from("C:/models/qwen4-35b-a3b-ud-q4_k_xl.gguf");
+
+        let loaded = LoadedModelInfo {
+            model_id: "qwen4-35b-a3b-ud-q4_k_xl".to_string(),
+            display_name: "Qwen4-35B-A3B".to_string(),
+            alias: Some("qwen4-alias".to_string()),
+            engine: "strata".to_string(),
+            runtime_id: "rt-1".to_string(),
+            runtime_tag: "latest".to_string(),
+            upstream_host: "127.0.0.1".to_string(),
+            port: 8081,
+            pid: Some(1234),
+            is_jit: false,
+            loaded_at: "2026-12-20T00:00:00Z".to_string(),
+            last_used_at: "2026-12-20T00:00:00Z".to_string(),
+            idle_seconds: 0,
+            active_requests: 0,
+            placement: bibulm_core::MemoryPlacementReport::default(),
+            placement_status: bibulm_core::PlacementStatus::HybridGpuCpu,
+            breakdown: bibulm_core::MemoryComponentBreakdown::default(),
+            load_config: LoadConfig::new(&local.path),
+            cli_args: Vec::new(),
+        };
+
+        let matched = find_matching_local(&loaded, std::slice::from_ref(&local));
+        assert_eq!(matched.map(|m| m.id.as_str()), Some(local.id.as_str()));
+
+        let mut seen = BTreeSet::new();
+        let mut loaded_paths = BTreeSet::new();
+        assert!(record_loaded_model_keys(
+            &loaded,
+            matched,
+            &mut seen,
+            &mut loaded_paths
+        ));
+        assert!(seen.contains("qwen4-alias"));
+        assert!(seen.contains("qwen4-35b-a3b-ud-q4_k_xl"));
+        assert!(seen.contains("unsloth/qwen4-35b-a3b-gguf/qwen4-35b-a3b-ud-q4_k_xl"));
+        assert!(loaded_paths.contains(&local.path));
     }
 }
