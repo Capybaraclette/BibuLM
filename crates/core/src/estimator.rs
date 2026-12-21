@@ -1299,8 +1299,16 @@ fn estimate_strata_memory_usage(
     let moe_experts_vram_mib = total_moe_mib.min(expert_vram_budget);
     let remaining_moe_mib = (total_moe_mib - moe_experts_vram_mib).max(0.0);
 
+    const LAZY_AUTO_THRESHOLD_MIB: f64 = 4096.0;
     let ple_available_mib = meta.tensor_summary.per_layer_embd_bytes as f64 / MIB;
-    let ple_ram_mib = ple_available_mib.min(avail_ram_mib.max(0.0));
+    let (ple_ram_mib, ple_lazy_disk_mib) = if ple_available_mib > LAZY_AUTO_THRESHOLD_MIB {
+        // Large Per-Layer / Engram lookup tables stay lazily mapped on SSD/disk rather than
+        // consuming host RAM or GPU VRAM.
+        (0.0, ple_available_mib)
+    } else {
+        let in_ram = ple_available_mib.min(avail_ram_mib.max(0.0));
+        (in_ram, (ple_available_mib - in_ram).max(0.0))
+    };
     let rem_ram_for_experts = (avail_ram_mib - ple_ram_mib - compute_ram_mib).max(0.0);
     let moe_experts_ram_mib = if avail_ram_mib > 0.0 {
         remaining_moe_mib.min(rem_ram_for_experts)
@@ -1308,7 +1316,7 @@ fn estimate_strata_memory_usage(
         remaining_moe_mib
     };
     let nvme_spill_mib = (remaining_moe_mib - moe_experts_ram_mib).max(0.0);
-    let ple_disk_mib = (ple_available_mib - ple_ram_mib).max(0.0) + nvme_spill_mib;
+    let ple_disk_mib = ple_lazy_disk_mib + nvme_spill_mib;
 
     let breakdown = MemoryComponentBreakdown {
         dense_vram_mib,
@@ -2505,5 +2513,36 @@ mod tests {
         assert!(est.breakdown.moe_experts_vram_mib > 0.0);
         assert!(est.breakdown.moe_experts_ram_mib > 30_000.0);
         assert!(est.total_vram_mib <= 12288.0);
+    }
+
+    #[test]
+    fn strata_keeps_large_engram_table_on_ssd_not_ram_or_vram() {
+        let mut meta = sample_moe_meta();
+        meta.architecture = Some("qwen4exp".into());
+        meta.name = Some("Qwen4-35B-A3B-GSQ-RCO".into());
+        meta.has_per_layer_embd = true;
+        meta.tensor_summary.non_layer_hot_bytes = 512 * 1024 * 1024;
+        meta.tensor_summary.per_layer_hot_bytes.clear();
+        meta.tensor_summary.per_layer_routed_expert_bytes.clear();
+        for i in 0..40 {
+            meta.tensor_summary
+                .per_layer_hot_bytes
+                .insert(i, 56 * 1024 * 1024);
+            meta.tensor_summary
+                .per_layer_routed_expert_bytes
+                .insert(i, 280 * 1024 * 1024);
+        }
+        // 38 GiB Engram / PLE table (> 4 GiB lazy threshold)
+        meta.tensor_summary.per_layer_embd_bytes = 38 * 1024 * 1024 * 1024;
+
+        let mut cfg = LoadConfig::new("Qwen4-35B-A3B-GSQ-RCO.gguf");
+        cfg.engine = Some("strata".into());
+        cfg.ctx_size = 131072;
+
+        let est = estimate_memory_usage(&meta, &cfg, 14_000.0, 20_000.0, GuardrailLevel::Off);
+        assert_eq!(est.breakdown.source, "estimated_strata");
+        assert_eq!(est.breakdown.ple_vram_mib, 0.0);
+        assert_eq!(est.breakdown.ple_ram_mib, 0.0);
+        assert!((est.breakdown.ple_disk_mib - 38.0 * 1024.0).abs() < 1.0);
     }
 }

@@ -12,6 +12,8 @@ ignore = [
     { id = "RUSTSEC-2026-0372", reason = "Transitive via tauri-plugin-opener -> zbus v5 -> zvariant_derive (Linux uniquement, zbus v6 non adopté par Tauri)" },
     { id = "RUSTSEC-2024-0429", reason = "Transitive via tauri -> gtk/glib v0.18 (Linux uniquement, VariantStrIter non utilisé par BibuLM, pas de mise à jour Tauri v2 disponible)" },
     { id = "RUSTSEC-2026-0543", reason = "Transitive (chrono unmaintained) non utilisée directement par BibuLM (qui utilise time)" },
+    { id = "RUSTSEC-2024-0436", reason = "Transitive (paste unmaintained) via gpui/gpui-component, no upstream replacement yet" },
+    { id = "RUSTSEC-2026-0192", reason = "Transitive (ttf-parser unmaintained) via gpui/cosmic-text, no upstream replacement yet" },
 ]
 
 [licenses]
@@ -24,6 +26,10 @@ allow = [
     "MPL-2.0",
     "Unicode-3.0",
     "Zlib",
+    "BSD-2-Clause",
+    "0BSD",
+    "CC0-1.0",
+    "BSL-1.0",
 ]
 confidence-threshold = 0.8
 

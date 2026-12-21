@@ -9,11 +9,12 @@ members = [
     "crates/server",
     "crates/bench",
     "crates/cli",
+    "crates/gpui-app",
     "src-tauri",
 ]
 
 [workspace.package]
-version = "1.2.1"
+version = "1.3.0"
 edition = "2024"
 license = "MIT"
 

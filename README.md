@@ -7,7 +7,7 @@
 <h3 align="center">Full llama.cpp, Strata, Basalt &amp; vLLM control. Native, fast, and open source.</h3>
 
 <p align="center">
-  A lightweight, native <b>Rust + WebView</b> (Tauri v2) desktop workbench and <b>BibuLM-server</b> for running, benchmarking, and serving local LLMs directly on upstream <code>llama.cpp</code>, <code>Strata</code> (MoE GGUF), <code>Basalt</code>, and <code>vLLM</code> (Docker).
+  A lightweight, GPU-accelerated native <b>Rust + GPUI</b> desktop workbench (Direct3D 11 / Metal / Vulkan, zero WebView2/Electron overhead — alongside legacy Tauri v2 installers) and <b>BibuLM-server</b> for running, benchmarking, and serving local LLMs directly on upstream <code>llama.cpp</code>, <code>Strata</code> (MoE GGUF), <code>Basalt</code>, and <code>vLLM</code> (Docker).
   <br><b>No black-box wrappers, no telemetry, no lock-in.</b>
 </p>
 
@@ -58,7 +58,7 @@ Use **BibuLM Link** to connect your laptop, desktop, and **BibuLM-server** GPU n
 
 ### Native &amp; lightweight
 
-Built with Rust, Preact, and Tauri v2 instead of Electron — keeping idle RAM low on Windows across UI, backend, and Link (with lazy-loaded views, sandboxed single-renderer WebView2, and a stripped Tailscale userspace engine) so your memory stays free for models and KV cache, alongside live VRAM/RAM spillover verification and built-in `llama-bench`, `strata bench run`, `basalt-bench`, and `vllm bench serve` matrices.
+Built with Rust and **GPUI** (Direct3D 11 / Metal / Vulkan GPU-accelerated rendering) instead of Electron or WebView2 — running as a **single native process** instead of 7 WebView2 processes, cutting active Windows Working Set by **~95%** (~5 MB active, ~1–5 MB tray-only), threads by **66%**, and handles by **77%**, so your RAM and VRAM stay free for models and KV cache, alongside live VRAM/RAM spillover verification and built-in `llama-bench`, `strata bench run`, `basalt-bench`, and `vllm bench serve` matrices.
 
 </td>
 </tr>
@@ -66,7 +66,7 @@ Built with Rust, Preact, and Tauri v2 instead of Electron — keeping idle RAM l
 
 ## Quick start
 
-1. **Install BibuLM** — Download the latest installer for your platform from [GitHub Releases](https://github.com/Capybaraclette/Bibulm/releases) (`.exe` / `.msi` on Windows, `.dmg` on macOS Apple Silicon, `.deb` / `.rpm` / `.AppImage` on Linux) and launch the app.
+1. **Install BibuLM** — Download the latest package for your platform from [GitHub Releases](https://github.com/Capybaraclette/Bibulm/releases): the native GPU-accelerated GPUI desktop build (`BibuLM-GPUI-windows-x86_64.zip`, `BibuLM-GPUI-linux-x86_64.tar.gz`, `BibuLM-GPUI-macos-aarch64.tar.gz`) or the platform Tauri installers (`.exe` / `.msi` on Windows, `.dmg` on macOS Apple Silicon, `.deb` / `.rpm` / `.AppImage` on Linux) and launch the app.
 
 2. **Download or configure a runtime** — Open **Runtime** (`Ctrl + Shift + R`) in the sidebar. BibuLM detects your hardware and highlights the recommended official `ggml-org/llama.cpp` build (CUDA + CUDART, Vulkan, ROCm/HIP, OpenVINO, or CPU), **Strata (MoE GGUF)** via `Detect & Register` or the headless CLI installer, `jesdga95/basalt` on NVIDIA Blackwell (`sm_120`/`sm_121`) GPUs, or **vLLM (Docker · Safetensors)** images (`vllm/vllm-openai` CUDA / ROCm or custom Docker image). Click **Install** / **Pull Docker Image** to activate it.
 
@@ -126,7 +126,7 @@ Built with Rust, Preact, and Tauri v2 instead of Electron — keeping idle RAM l
 | **Models &amp; Library** | Search HuggingFace `GGUF`, `.basalt`, and `Safetensors` repos with capability badges (Vision, Reasoning, MoE, MTP) and sanitized READMEs · grouped quantizations with live VRAM fit verdicts · persistent pause/resume HTTP Range downloads with SHA-256 verification · recursive local library scanning including Safetensors directories, auto-paired `ngram` PLE shards (skipping Strata internal prepared caches), &amp; direct `hf://org/model` inspection for vLLM |
 | **API Gateway** | Local `axum` reverse-proxy gateway on `http://127.0.0.1:1234` · OpenAI endpoints (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`) · **Anthropic `/v1/messages` &amp; `/v1/messages/count_tokens`** with `x-api-key` auth for Claude Code · exact &amp; glob Model Alias Routing + fallback · SSE streaming, CORS, LAN toggle, JIT model loading (with Strata auto-selection when recommended), idle TTL auto-unload, SHA-256 API keys, and rotating logs |
 | **Benchmark &amp; Telemetry** | Interactive multi-turn API Playground (Vision upload, Tools JSON + `tool_calls`, Structured JSON Schema, KV prefix cache telemetry) · multi-config `llama-bench`, `strata bench run`, `basalt-bench`, and `vllm bench serve` (TTFT, TPOT, Req/s) sweeps · SQLite benchmark history with CSV/JSON export · live Prometheus `/metrics` &amp; `/slots` + Strata JSON metrics telemetry and GPU VRAM vs. RAM / WDDM spillover verification |
-| **Desktop App** | Native Rust + Preact + Tauri v2 app · low idle RAM footprint on Windows (lazy-loaded views, sandboxed single-renderer WebView2 with opt-in `BIBULM_WEBVIEW_UNSAFE_SINGLE_PROCESS=1`, focus-aware memory target &amp; telemetry throttling, working-set trimming) · automatic Windows updates with `SHA256SUMS.txt` verification · OS process cleanup (`Job Objects` / `PR_SET_PDEATHSIG` + `strata launch --stop` + Docker container cleanup) · OS-encrypted tokens (Windows DPAPI) · system tray and keyboard shortcuts |
+| **Desktop App** | Native GPU-accelerated **Rust + GPUI** app (`bibulm-gpui`) with Direct3D 11 / Metal / Vulkan rendering and embedded icon &amp; system tray (single process vs 7 WebView2 processes, ~95% lower Working Set, −66% threads, −77% handles on Windows, ~1–5 MB tray-only) · legacy Tauri v2 installers also shipped · automatic Windows updates with `SHA256SUMS.txt` verification · OS process cleanup (`Job Objects` / `PR_SET_PDEATHSIG` + `strata launch --stop` + Docker container cleanup) · OS-encrypted tokens (Windows DPAPI) · keyboard shortcuts |
 | **BibuLM Link** | BYO Tailscale / Headscale mesh via a stripped embedded Tailscale userspace engine (`ipnlocal` + WireGuard + gVisor `netstack`, ~1–5 MB resident RAM) plus Direct URL connections — discover your remote GPUs, stream remote models through your local API gateway, and trigger remote loads (including Strata &amp; vLLM Docker), unloads, runtime installs, and model downloads |
 | **BibuLM-server** | Docker-ready remote GPU server (`capybaraclette/bibulm:latest`) with bundled Docker CLI for dynamic sibling `vllm/vllm-openai` container orchestration — runs the inference gateway on port `7429`, joins your BibuLM Link tailnet or accepts direct LAN/VPN connections, and lets BibuLM Desktop &amp; CLI manage runtimes and models remotely |
 

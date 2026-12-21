@@ -1,6 +1,6 @@
 # AGENTS.md
 
-BibuLM is a Rust 2024 workspace (9 crates: `core`, `hardware`, `runtime`, `models`, `link`, `server`, `bench`, `cli`, `src-tauri`) with a Tauri v2 desktop shell, a Vite/TypeScript frontend (`ui/`), and an optional Go sidecar (`sidecars/`), primarily targeting Windows (`x86_64-pc-windows-msvc`).
+BibuLM is a Rust 2024 workspace (10 crates: `core`, `hardware`, `runtime`, `models`, `link`, `server`, `bench`, `cli`, `gpui-app`, `src-tauri`) with a native GPU-accelerated GPUI desktop app (`crates/gpui-app/`), a legacy Tauri v2 desktop shell + Vite/TypeScript frontend (`src-tauri/`, `ui/`), and an optional Go sidecar (`sidecars/`), primarily targeting Windows (`x86_64-pc-windows-msvc`).
 
 ## Dev Toolchain (`astral-dev-toolchain`)
 

@@ -100,7 +100,13 @@ jobs:
             patchelf \
             libssl-dev \
             pkg-config \
-            rpm
+            rpm \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libvulkan-dev
 
       - name: Install frontend dependencies & build UI
         run: |
@@ -145,6 +151,9 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config src-tauri/tauri.bundle-link.conf.json
 
+      - name: Build native GPUI desktop binary (${{ matrix.name }})
+        run: cargo build --release --target ${{ matrix.target }} -p bibulm-gpui
+
       - name: Collect Windows artifacts
         if: runner.os == 'Windows'
         shell: pwsh
@@ -153,26 +162,40 @@ jobs:
           $base = "target/${{ matrix.target }}/release/bundle"
           Get-ChildItem -Path "$base/nsis/*.exe" -ErrorAction SilentlyContinue | Copy-Item -Destination release-assets/
           Get-ChildItem -Path "$base/msi/*.msi" -ErrorAction SilentlyContinue | Copy-Item -Destination release-assets/
+          $gpuiStage = "target/gpui-stage"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $gpuiStage
+          New-Item -ItemType Directory -Force -Path $gpuiStage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/bibulm-gpui.exe" -Destination "$gpuiStage/bibulm-gpui.exe"
+          Copy-Item "src-tauri/binaries/bibulm-linkd-${{ matrix.target }}.exe" -Destination "$gpuiStage/bibulm-linkd.exe"
+          Compress-Archive -Path "$gpuiStage/*" -DestinationPath "release-assets/BibuLM-GPUI-windows-x86_64.zip" -Force
           Get-ChildItem release-assets
 
       - name: Collect Linux artifacts
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          mkdir -p release-assets
+          mkdir -p release-assets target/gpui-stage
           BASE="target/${{ matrix.target }}/release/bundle"
           cp "$BASE"/deb/*.deb release-assets/ 2>/dev/null || true
           cp "$BASE"/rpm/*.rpm release-assets/ 2>/dev/null || true
           cp "$BASE"/appimage/*.AppImage release-assets/ 2>/dev/null || true
+          cp "target/${{ matrix.target }}/release/bibulm-gpui" target/gpui-stage/bibulm-gpui
+          cp "src-tauri/binaries/bibulm-linkd-${{ matrix.target }}" target/gpui-stage/bibulm-linkd
+          chmod +x target/gpui-stage/bibulm-gpui target/gpui-stage/bibulm-linkd
+          tar -czf release-assets/BibuLM-GPUI-linux-x86_64.tar.gz -C target/gpui-stage bibulm-gpui bibulm-linkd
           ls -la release-assets
 
       - name: Collect macOS artifacts
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          mkdir -p release-assets
+          mkdir -p release-assets target/gpui-stage
           BASE="target/${{ matrix.target }}/release/bundle"
           cp "$BASE"/dmg/*.dmg release-assets/ 2>/dev/null || true
+          cp "target/${{ matrix.target }}/release/bibulm-gpui" target/gpui-stage/bibulm-gpui
+          cp "src-tauri/binaries/bibulm-linkd-${{ matrix.target }}" target/gpui-stage/bibulm-linkd
+          chmod +x target/gpui-stage/bibulm-gpui target/gpui-stage/bibulm-linkd
+          tar -czf release-assets/BibuLM-GPUI-macos-aarch64.tar.gz -C target/gpui-stage bibulm-gpui bibulm-linkd
           ls -la release-assets
 
       - name: Upload platform artifacts

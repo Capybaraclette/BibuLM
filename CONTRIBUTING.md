@@ -47,12 +47,14 @@ For larger changes, **open an issue first** to align on scope before writing cod
 | `git` | recent | Version control |
 | Docker + Compose | *(optional)* | Only needed if working on the headless server container |
 
-On **Linux**, Tauri v2 also requires WebKitGTK and system libraries:
+On **Linux**, building the desktop apps (GPUI + Tauri v2) requires WebKitGTK, XKB/Wayland/Vulkan, and system libraries:
 
 ```bash
 sudo apt-get install -y \
   libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-  librsvg2-dev libxdo-dev patchelf libssl-dev pkg-config
+  librsvg2-dev libxdo-dev patchelf libssl-dev pkg-config \
+  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+  libfontconfig1-dev libwayland-dev libvulkan-dev
 ```
 
 ---
@@ -75,7 +77,10 @@ npm --prefix ui run build
 ### Desktop app
 
 ```bash
-# Run the desktop app using the built ui/dist bundle
+# Run the native GPU-accelerated GPUI desktop app (recommended)
+cargo run -p bibulm-gpui
+
+# Run the legacy Tauri v2 desktop app using the built ui/dist bundle
 cargo run -p bibulm-app
 ```
 
