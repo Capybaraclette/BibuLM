@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
 $SidecarDir = Join-Path $Root "sidecars\bibulm-linkd"
-$OutDir = Join-Path $Root "src-tauri\binaries"
+$OutDir = Join-Path $Root "binaries"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $OutFile = Join-Path $OutDir "bibulm-linkd-$TargetTriple.exe"

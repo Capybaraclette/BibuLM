@@ -39,16 +39,6 @@ stages = ["pre-commit", "pre-push"]
 priority = 20
 
 [[repos.hooks]]
-id = "ui-build"
-name = "UI Typecheck & Build"
-entry = "npm --prefix ui run build"
-language = "system"
-files = '^ui/'
-pass_filenames = false
-stages = ["pre-push"]
-priority = 25
-
-[[repos.hooks]]
 id = "cargo-clippy"
 name = "Cargo Clippy"
 entry = "cargo clippy --workspace --all-targets -- -D warnings"

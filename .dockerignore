@@ -1,10 +1,7 @@
 target/
-ui/node_modules/
-ui/dist/
+binaries/
 graphify-out/
 .git/
 .github/
 .agents/
-src-tauri/binaries/
-src-tauri/gen/
 *.db

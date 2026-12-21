@@ -2,14 +2,8 @@
 /target/
 **/*.rs.bk
 
-# Frontend / Node / Tauri
-node_modules/
-ui/dist/
-ui/.vite/
-ui/tsconfig.tsbuildinfo
-src-tauri/target/
-src-tauri/gen/
-src-tauri/binaries/
+# Sidecar binaries
+binaries/
 
 # Local runtime data, downloaded models & logs
 /data/

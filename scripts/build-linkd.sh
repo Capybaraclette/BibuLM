@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SIDECAR_DIR="$ROOT_DIR/sidecars/bibulm-linkd"
-OUT_DIR="$ROOT_DIR/src-tauri/binaries"
+OUT_DIR="$ROOT_DIR/binaries"
 mkdir -p "$OUT_DIR"
 
 HOST_TRIPLE="$(rustc -vV | awk '/host:/ { print $2 }')"

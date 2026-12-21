@@ -41,18 +41,17 @@ For larger changes, **open an issue first** to align on scope before writing cod
 
 | Tool | Minimum version | Purpose |
 | --- | --- | --- |
-| [Rust](https://rustup.rs/) | stable (edition 2024) | Core workspace, Tauri backend, and headless CLI |
-| [Node.js](https://nodejs.org/) + npm | 22.x | Frontend build (`ui/` — Vite + Preact/React-compat + TypeScript) |
+| [Rust](https://rustup.rs/) | stable (edition 2024) | Core workspace, native GPUI desktop app, and headless CLI |
 | [Go](https://go.dev/) | 1.27.4+ *(optional)* | Only needed to build the `bibulm-linkd` Tailscale sidecar |
 | `git` | recent | Version control |
 | Docker + Compose | *(optional)* | Only needed if working on the headless server container |
 
-On **Linux**, building the desktop apps (GPUI + Tauri v2) requires WebKitGTK, XKB/Wayland/Vulkan, and system libraries:
+On **Linux**, building the native GPUI desktop app requires GTK (tray/dialogs), XKB/Wayland/Vulkan, and font libraries:
 
 ```bash
 sudo apt-get install -y \
-  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-  librsvg2-dev libxdo-dev patchelf libssl-dev pkg-config \
+  libgtk-3-dev libayatana-appindicator3-dev \
+  librsvg2-dev libxdo-dev libssl-dev pkg-config \
   libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
   libfontconfig1-dev libwayland-dev libvulkan-dev
 ```
@@ -68,30 +67,13 @@ cd Bibulm
 
 # 2. Add upstream so you can keep your fork up to date
 git remote add upstream https://github.com/Capybaraclette/Bibulm.git
-
-# 3. Install frontend dependencies and build the UI bundle
-npm --prefix ui install
-npm --prefix ui run build
 ```
 
 ### Desktop app
 
 ```bash
-# Run the native GPU-accelerated GPUI desktop app (recommended)
+# Run the native GPU-accelerated GPUI desktop app
 cargo run -p bibulm-gpui
-
-# Run the legacy Tauri v2 desktop app using the built ui/dist bundle
-cargo run -p bibulm-app
-```
-
-For **hot-reload development**, run Vite in one terminal and Tauri in another:
-
-```bash
-# Terminal 1 — Vite dev server on http://127.0.0.1:1420
-npm --prefix ui run dev
-
-# Terminal 2 — Desktop shell connected to Vite HMR
-cargo run -p bibulm-app --no-default-features
 ```
 
 ### BibuLM Link sidecar (optional)

@@ -10,7 +10,6 @@ members = [
     "crates/bench",
     "crates/cli",
     "crates/gpui-app",
-    "src-tauri",
 ]
 
 [workspace.package]
@@ -45,10 +44,6 @@ zeroize = "1"
 walkdir = "2"
 axum = "0.8"
 tower = "0.5"
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-build = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
-tauri-plugin-opener = "2"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security",

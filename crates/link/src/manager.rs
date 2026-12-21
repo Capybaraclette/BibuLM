@@ -1657,7 +1657,6 @@ pub fn locate_sidecar_binary() -> Option<PathBuf> {
     }
     search_dirs.push(default_data_dir().join("link").join("bin"));
     if let Ok(cwd) = std::env::current_dir() {
-        search_dirs.push(cwd.join("src-tauri").join("binaries"));
         search_dirs.push(cwd.join("binaries"));
     }
 

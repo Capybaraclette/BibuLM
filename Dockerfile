@@ -10,11 +10,8 @@ RUN CGO_ENABLED=0 go build -trimpath -tags="ts_omit_ace,ts_omit_acme,ts_omit_adv
 
 FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
-# The workspace lists src-tauri as a member, so its sources must exist for manifest resolution.
-# `cargo build -p bibulm-cli` never compiles it, so no WebKit/GTK packages are needed.
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
-COPY src-tauri ./src-tauri
 RUN cargo build --release -p bibulm-cli \
     && mkdir -p /out && cp target/release/bibulm /out/bibulm
 

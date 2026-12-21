@@ -385,7 +385,7 @@ fn build_windows_update_script(
             "    try {{\n\
         $reg = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\BibuLM' -ErrorAction SilentlyContinue\n\
         if ($reg -and $reg.InstallLocation) {{\n\
-            $regExe = Join-Path ($reg.InstallLocation.Trim().Trim('\"')) 'bibulm-app.exe'\n\
+            $regExe = Join-Path ($reg.InstallLocation.Trim().Trim('\"')) 'bibulm-gpui.exe'\n\
             if (Test-Path $regExe) {{ $launchExe = $regExe }}\n\
         }}\n\
     }} catch {{}}\n\
@@ -446,7 +446,7 @@ fn spawn_windows_updater_and_relaunch(installer_path: &std::path::Path) -> Resul
     let current_pid = std::process::id();
     let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::new());
     let default_nsis_exe = std::env::var_os("LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join("BibuLM").join("bibulm-app.exe"))
+        .map(|d| PathBuf::from(d).join("BibuLM").join("bibulm-gpui.exe"))
         .unwrap_or_default();
 
     let script_path = installer_path
@@ -684,7 +684,7 @@ async fn install_and_relaunch(installer_path: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(installer_path);
     let relaunch_exe = current_exe
         .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("bibulm-app"));
+        .unwrap_or_else(|| PathBuf::from("bibulm-gpui"));
     spawn_posix_relaunch(&relaunch_exe, false)
 }
 

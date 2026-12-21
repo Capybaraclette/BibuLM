@@ -5,13 +5,10 @@ all-features = false
 
 [advisories]
 ignore = [
-    # Dépendances transitives Linux (GTK / D-Bus) tirées par Tauri v2 sans correctif amont disponible :
-    { id = "RUSTSEC-2024-0370", reason = "Transitive via tauri -> gtk/glib-macros v0.18 (Linux uniquement, pas de mise à jour Tauri v2 disponible)" },
-    { id = "RUSTSEC-2026-0370", reason = "Transitive via tauri-plugin-opener -> zbus v5 -> zvariant (Linux uniquement, zbus v6 non adopté par Tauri)" },
-    { id = "RUSTSEC-2026-0371", reason = "Transitive via tauri-plugin-opener -> zbus v5 -> zbus_names (Linux uniquement, zbus v6 non adopté par Tauri)" },
-    { id = "RUSTSEC-2026-0372", reason = "Transitive via tauri-plugin-opener -> zbus v5 -> zvariant_derive (Linux uniquement, zbus v6 non adopté par Tauri)" },
-    { id = "RUSTSEC-2024-0429", reason = "Transitive via tauri -> gtk/glib v0.18 (Linux uniquement, VariantStrIter non utilisé par BibuLM, pas de mise à jour Tauri v2 disponible)" },
-    { id = "RUSTSEC-2026-0543", reason = "Transitive (chrono unmaintained) non utilisée directement par BibuLM (qui utilise time)" },
+    # Dépendances transitives Linux (D-Bus / ashpd) tirées par gpui sur Linux sans correctif amont :
+    { id = "RUSTSEC-2026-0370", reason = "Transitive via gpui/ashpd -> zbus v5 -> zvariant (Linux uniquement)" },
+    { id = "RUSTSEC-2026-0371", reason = "Transitive via gpui/ashpd -> zbus v5 -> zbus_names (Linux uniquement)" },
+    { id = "RUSTSEC-2026-0372", reason = "Transitive via gpui/ashpd -> zbus v5 -> zvariant_derive (Linux uniquement)" },
     { id = "RUSTSEC-2024-0436", reason = "Transitive (paste unmaintained) via gpui/gpui-component, no upstream replacement yet" },
     { id = "RUSTSEC-2026-0192", reason = "Transitive (ttf-parser unmaintained) via gpui/cosmic-text, no upstream replacement yet" },
 ]
