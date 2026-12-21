@@ -95,18 +95,34 @@ pub struct BibuTheme {
 impl BibuTheme {
     /// Light palette (`:root` defaults in `ui/src/index.css`).
     pub fn light() -> Self {
-        let mut theme = Self {
+        Self {
             bg_window: c_hex(0xececee),
             bg_canvas: c_hex(0xf5f5f7),
             bg_surface: c_hex(0xffffff),
             bg_surface_inset: c_hex(0xf2f2f7),
-            bg_surface_elevated: c_rgba(255, 255, 255, 0.88),
-            bg_popover_body: c_rgba(255, 255, 255, 0.84),
+            bg_surface_elevated: if cfg!(windows) {
+                c_hex(0xffffff)
+            } else {
+                c_rgba(255, 255, 255, 0.88)
+            },
+            bg_popover_body: if cfg!(windows) {
+                c_hex(0xffffff)
+            } else {
+                c_rgba(255, 255, 255, 0.84)
+            },
             bg_control: c_rgba(0, 0, 0, 0.05),
             bg_control_hover: c_rgba(0, 0, 0, 0.085),
             bg_segmented_active: c_hex(0xffffff),
-            bg_glass: c_rgba(246, 246, 248, 0.80),
-            bg_sidebar: c_rgba(238, 238, 241, 0.82),
+            bg_glass: if cfg!(windows) {
+                c_hex(0xf2f2f5)
+            } else {
+                c_rgba(246, 246, 248, 0.80)
+            },
+            bg_sidebar: if cfg!(windows) {
+                c_hex(0xebebef)
+            } else {
+                c_rgba(238, 238, 241, 0.82)
+            },
             bg_terminal: c_hex(0x18181b),
             border_hairline: c_rgba(0, 0, 0, 0.09),
             border_strong: c_rgba(0, 0, 0, 0.16),
@@ -145,34 +161,39 @@ impl BibuTheme {
             scrollbar_thumb: c_rgba(0, 0, 0, 0.20),
             scrollbar_thumb_hover: c_rgba(0, 0, 0, 0.34),
             is_dark: false,
-        };
-
-        #[cfg(windows)]
-        {
-            // `:root.platform-windows` overrides (ui/src/index.css lines 174-180).
-            theme.bg_glass = c_hex(0xf2f2f5);
-            theme.bg_sidebar = c_hex(0xebebef);
-            theme.bg_surface_elevated = c_hex(0xffffff);
-            theme.bg_popover_body = theme.bg_surface; // var(--bg-surface)
         }
-
-        theme
     }
 
     /// Dark palette (`prefers-color-scheme: dark` in `ui/src/index.css`).
     pub fn dark() -> Self {
-        let mut theme = Self {
+        Self {
             bg_window: c_hex(0x1c1c1e),
             bg_canvas: c_hex(0x161618),
             bg_surface: c_hex(0x232326),
             bg_surface_inset: c_hex(0x1c1c1f),
-            bg_surface_elevated: c_rgba(38, 38, 42, 0.88),
-            bg_popover_body: c_rgba(35, 35, 38, 0.84),
+            bg_surface_elevated: if cfg!(windows) {
+                c_hex(0x26262a)
+            } else {
+                c_rgba(38, 38, 42, 0.88)
+            },
+            bg_popover_body: if cfg!(windows) {
+                c_hex(0x232326)
+            } else {
+                c_rgba(35, 35, 38, 0.84)
+            },
             bg_control: c_rgba(255, 255, 255, 0.075),
             bg_control_hover: c_rgba(255, 255, 255, 0.12),
             bg_segmented_active: c_rgba(255, 255, 255, 0.16),
-            bg_glass: c_rgba(28, 28, 30, 0.80),
-            bg_sidebar: c_rgba(24, 24, 27, 0.82),
+            bg_glass: if cfg!(windows) {
+                c_hex(0x1e1e21)
+            } else {
+                c_rgba(28, 28, 30, 0.80)
+            },
+            bg_sidebar: if cfg!(windows) {
+                c_hex(0x18181b)
+            } else {
+                c_rgba(24, 24, 27, 0.82)
+            },
             bg_terminal: c_hex(0x141417),
             border_hairline: c_rgba(255, 255, 255, 0.09),
             border_strong: c_rgba(255, 255, 255, 0.16),
@@ -211,18 +232,7 @@ impl BibuTheme {
             scrollbar_thumb: c_rgba(255, 255, 255, 0.22),
             scrollbar_thumb_hover: c_rgba(255, 255, 255, 0.36),
             is_dark: true,
-        };
-
-        #[cfg(windows)]
-        {
-            // `:root.platform-windows` dark overrides (lines 182-190).
-            theme.bg_glass = c_hex(0x1e1e21);
-            theme.bg_sidebar = c_hex(0x18181b);
-            theme.bg_surface_elevated = c_hex(0x26262a);
-            theme.bg_popover_body = theme.bg_surface; // var(--bg-surface)
         }
-
-        theme
     }
 
     /// Pick the palette matching a window appearance.
