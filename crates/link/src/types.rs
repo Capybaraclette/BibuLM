@@ -166,6 +166,8 @@ pub struct RemoteLoadRequest {
     pub config: Option<bibulm_core::LoadConfig>,
     #[serde(default)]
     pub remember_preset: bool,
+    #[serde(default)]
+    pub force_override: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +211,14 @@ pub struct RemoteModelInspectResponse {
     pub cpu_logical_cores: u32,
     pub live_memory: bibulm_core::LiveMemoryContext,
     pub draft_models: Vec<RemoteDraftCandidate>,
+    #[serde(default)]
+    pub has_nvidia: bool,
+    #[serde(default)]
+    pub nvidia_sm_major: Option<u32>,
+    #[serde(default)]
+    pub nvidia_sm_minor: Option<u32>,
+    #[serde(default)]
+    pub limit_offload_to_dedicated_vram: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1007,6 +1007,7 @@ impl BibuApp {
                             inspect.model,
                             config.clone(),
                             *remember,
+                            *force_override,
                             cx,
                         );
                     } else {
@@ -1121,6 +1122,7 @@ impl BibuApp {
                             inspect.model,
                             config.clone(),
                             *remember,
+                            *force_override,
                             cx,
                         );
                     } else {
@@ -1185,6 +1187,7 @@ impl BibuApp {
         model: LocalModelEntry,
         config: LoadConfig,
         remember: bool,
+        force_override: bool,
         cx: &mut Context<Self>,
     ) {
         self.is_loading_model = true;
@@ -1203,6 +1206,7 @@ impl BibuApp {
                     model_id,
                     Some(config),
                     Some(remember),
+                    Some(force_override),
                 )
                 .await
             },

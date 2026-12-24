@@ -875,6 +875,7 @@ impl LinkManager {
         model_id: &str,
         config: Option<LoadConfig>,
         remember_preset: bool,
+        force_override: bool,
     ) -> Result<RemoteLoadResponse, String> {
         let peer = self
             .require_peer(
@@ -887,6 +888,7 @@ impl LinkManager {
             model_id: model_id.to_string(),
             config,
             remember_preset,
+            force_override,
         };
         let parsed = self
             .remote_post(&peer, "/link/v1/models/load", &req, "load")
@@ -912,6 +914,7 @@ impl LinkManager {
             model_id: model_id.to_string(),
             config: None,
             remember_preset: false,
+            force_override: false,
         };
         let parsed = self
             .remote_post(&peer, "/link/v1/models/unload", &req, "unload")

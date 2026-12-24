@@ -509,7 +509,7 @@ impl GatewayContext {
                             "--disable-flashinfer-autotune".to_string(),
                             CliFlagValue::Flag(true),
                         );
-                        if !is_link_inbound {
+                        if !is_link_inbound || is_privileged_remote_peer(&cfg_snap) {
                             c.cli_flags.insert(
                                 "--trust-remote-code".to_string(),
                                 CliFlagValue::Flag(true),
@@ -628,12 +628,14 @@ impl GatewayContext {
 
     /// Loads (or reloads) a local model with an explicit `LoadConfig` supplied by a Link peer.
     /// Sanitizes local filesystem paths against discovered library models before spawning `llama-server` / `vllm`.
+    /// Returns the loaded model info along with any remote flags/arguments that were stripped.
     pub async fn load_local_with_config(
         &self,
         model_id: &str,
         mut load_cfg: LoadConfig,
         remember_preset: bool,
-    ) -> Result<LoadedModelInfo, (StatusCode, String)> {
+        force_override: bool,
+    ) -> Result<(LoadedModelInfo, Vec<String>), (StatusCode, String)> {
         let cfg_snap_pre = self.settings.read().await.clone();
         let local = if let Some(found) = self.find_local_model(model_id).await {
             found
@@ -720,39 +722,67 @@ impl GatewayContext {
             load_cfg.chat_template_file = None;
         }
 
-        // Security: never allow arbitrary raw CLI args or unsafe flags from remote Link peers.
-        if !load_cfg.extra_args.is_empty() || load_cfg.custom_cli_args.is_some() {
+        let privileged = is_privileged_remote_peer(&cfg_snap);
+        let mut stripped_flags = Vec::new();
+
+        // Security: never allow arbitrary raw command overrides from remote Link peers.
+        if load_cfg.custom_cli_args.is_some() {
             self.supervisor
                 .push_log(
                     "WARN",
                     "LINK",
-                    "Stripped raw CLI args from remote Link load request.",
+                    "Stripped custom_cli_args from remote Link load request.",
                 )
                 .await;
-            load_cfg.extra_args.clear();
             load_cfg.custom_cli_args = None;
+            stripped_flags.push("custom_cli_args".to_string());
+        }
+        if !load_cfg.extra_args.is_empty() {
+            let (kept_extra, extra_stripped) =
+                sanitize_remote_extra_args(&load_cfg.extra_args, privileged);
+            if !extra_stripped.is_empty() {
+                self.supervisor
+                    .push_log(
+                        "WARN",
+                        "LINK",
+                        format!(
+                            "Stripped disallowed remote extra_args: {}",
+                            extra_stripped.join(", ")
+                        ),
+                    )
+                    .await;
+                stripped_flags.extend(extra_stripped);
+            }
+            load_cfg.extra_args = if kept_extra.is_empty() {
+                Vec::new()
+            } else {
+                vec![bibulm_runtime::format_cli_args(&kept_extra)]
+            };
         }
         load_cfg.devices.retain(|d| is_safe_remote_device_spec(d));
-        let mut stripped_flags = Vec::new();
+        let mut cli_stripped = Vec::new();
         load_cfg.cli_flags.retain(|flag, val| {
-            if is_safe_remote_cli_flag(flag) && is_safe_remote_cli_flag_value(flag, val) {
+            if is_allowed_remote_cli_flag(flag, privileged)
+                && is_safe_remote_cli_flag_value(flag, val)
+            {
                 true
             } else {
-                stripped_flags.push(flag.clone());
+                cli_stripped.push(flag.clone());
                 false
             }
         });
-        if !stripped_flags.is_empty() {
+        if !cli_stripped.is_empty() {
             self.supervisor
                 .push_log(
                     "WARN",
                     "LINK",
                     format!(
                         "Stripped disallowed remote cli_flags: {}",
-                        stripped_flags.join(", ")
+                        cli_stripped.join(", ")
                     ),
                 )
                 .await;
+            stripped_flags.extend(cli_stripped);
         }
 
         if load_cfg.model_alias.is_none() {
@@ -760,7 +790,10 @@ impl GatewayContext {
         }
 
         if remember_preset {
-            let _ = self.db.save_model_preset(&local.id, &load_cfg);
+            let has_existing = self.db.get_model_preset(&local.id).ok().flatten().is_some();
+            if stripped_flags.is_empty() || !has_existing {
+                let _ = self.db.save_model_preset(&local.id, &load_cfg);
+            }
         }
 
         let runtimes = self
@@ -799,7 +832,9 @@ impl GatewayContext {
                 None,
             )
         });
-        if let Some(ref est) = estimate {
+        if !(force_override && privileged)
+            && let Some(ref est) = estimate
+        {
             if cfg_snap.guardrail_level == bibulm_core::GuardrailLevel::Strict
                 && let Some(ref warn_msg) = est.guardrail_warning
             {
@@ -845,8 +880,81 @@ impl GatewayContext {
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Remote load failed: {e}")))?;
 
-        Ok(loaded)
+        Ok((loaded, stripped_flags))
     }
+}
+
+fn is_privileged_remote_peer(cfg: &AppSettings) -> bool {
+    cfg.link.allow_remote_manage
+        || cfg.link.access_policy == bibulm_core::LinkAccessPolicy::SelfOnly
+}
+
+fn is_valid_remote_flag_name(flag: &str) -> bool {
+    let t = flag.trim();
+    t.len() >= 2
+        && t.len() <= 96
+        && t.starts_with('-')
+        && t != "--"
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_denied_remote_cli_flag(flag: &str) -> bool {
+    matches!(
+        flag.trim(),
+        "--host"
+            | "--port"
+            | "-h"
+            | "--help"
+            | "--ssl-keyfile"
+            | "--ssl-certfile"
+            | "--ssl-ca-certs"
+            | "--ssl-cert-reqs"
+            | "--ssl-ciphers"
+            | "--api-key"
+            | "--otlp-traces-endpoint"
+            | "--uds"
+            | "--root-path"
+            | "--middleware"
+            | "--lora-modules"
+            | "--chat-template"
+            | "--chat-template-file"
+            | "--log-file"
+            | "--model"
+            | "-m"
+            | "--mmproj"
+            | "--ple"
+            | "--model-draft"
+            | "-md"
+            | "--quantization-param-path"
+            | "--download-dir"
+            | "--hf-token"
+    )
+}
+
+fn is_allowed_remote_cli_flag(flag: &str, privileged: bool) -> bool {
+    if is_denied_remote_cli_flag(flag) {
+        return false;
+    }
+    if is_safe_remote_cli_flag(flag) {
+        return true;
+    }
+    privileged && is_valid_remote_flag_name(flag)
+}
+
+fn is_json_object_flag(flag: &str) -> bool {
+    matches!(
+        flag.trim(),
+        "--speculative-config"
+            | "--engram-config"
+            | "--hf-overrides"
+            | "--default-chat-template-kwargs"
+            | "--override-generation-config"
+            | "--structured-outputs-config"
+            | "--mm-processor-kwargs"
+            | "--kv-transfer-config"
+            | "--attention-config"
+    )
 }
 
 fn is_allowed_template_file(path: &std::path::Path, models_dirs: &[PathBuf]) -> bool {
@@ -938,20 +1046,25 @@ fn is_safe_remote_cli_flag(flag: &str) -> bool {
             | "--pipeline-parallel-size"
             | "--data-parallel-size"
             | "--enable-expert-parallel"
+            | "--no-enable-expert-parallel"
             | "--enable-prefix-caching"
             | "--no-enable-prefix-caching"
             | "--enable-chunked-prefill"
             | "--no-enable-chunked-prefill"
             | "--enforce-eager"
+            | "--no-enforce-eager"
             | "--cpu-offload-gb"
             | "--swap-space"
             | "--kv-offloading-backend"
             | "--kv-offloading-size"
             | "--enable-auto-tool-choice"
+            | "--no-enable-auto-tool-choice"
             | "--tool-call-parser"
             | "--reasoning-parser"
             | "--speculative-config"
+            | "--num-speculative-tokens"
             | "--engram-config"
+            | "--attention-config"
             | "--attention-config.indexer_kv_dtype"
             | "--attention-backend"
             | "--compilation-config"
@@ -960,10 +1073,53 @@ fn is_safe_remote_cli_flag(flag: &str) -> bool {
             | "--enable-sleep-mode"
             | "--load-format"
             | "--tokenizer-mode"
+            | "--tokenizer"
+            | "--revision"
+            | "--code-revision"
+            | "--hf-overrides"
+            | "--config-format"
+            | "--runner"
+            | "--convert"
+            | "--model-impl"
+            | "--no-trust-remote-code"
+            | "--prefix-caching-hash-algo"
+            | "--block-size"
+            | "--calculate-kv-scales"
+            | "--no-calculate-kv-scales"
+            | "--num-gpu-blocks-override"
+            | "--all2all-backend"
+            | "--scheduling-policy"
+            | "--async-scheduling"
+            | "--no-async-scheduling"
+            | "--distributed-executor-backend"
+            | "--disable-custom-all-reduce"
+            | "--mamba-cache-dtype"
+            | "--mamba-ssm-cache-dtype"
+            | "--disable-sliding-window"
+            | "--enable-reasoning"
+            | "--max-seq-len-to-capture"
+            | "--max-num-partial-prefills"
+            | "--rope-theta"
+            | "--kv-transfer-config"
+            | "--moe-backend"
+            | "--enable-eplb"
+            | "--chat-template-content-format"
+            | "--default-chat-template-kwargs"
+            | "--override-generation-config"
+            | "--structured-outputs-config"
+            | "--limit-mm-per-prompt"
+            | "--mm-processor-kwargs"
+            | "--mm-encoder-tp-mode"
             | "--enable-lora"
             | "--max-loras"
             | "--max-lora-rank"
             | "--generation-config"
+            | "--uvicorn-log-level"
+            | "--disable-log-requests"
+            | "--disable-log-stats"
+            | "--max-log-len"
+            | "--enable-prompt-tokens-details"
+            | "--enable-server-load-tracking"
     )
 }
 
@@ -978,7 +1134,9 @@ fn is_safe_remote_device_spec(dev: &str) -> bool {
 
 fn is_safe_remote_scalar(val: &str) -> bool {
     let t = val.trim();
-    !t.is_empty() && !t.starts_with('-') && !t.chars().any(char::is_control)
+    !t.is_empty()
+        && !t.chars().any(char::is_control)
+        && (!t.starts_with('-') || t.parse::<f64>().is_ok())
 }
 
 fn is_safe_remote_cli_flag_value(flag: &str, val: &CliFlagValue) -> bool {
@@ -989,12 +1147,19 @@ fn is_safe_remote_cli_flag_value(flag: &str, val: &CliFlagValue) -> bool {
             if !is_safe_remote_scalar(v) {
                 return false;
             }
-            if matches!(
-                f,
-                "--speculative-config" | "--engram-config" | "--compilation-config"
-            ) {
-                return serde_json::from_str::<serde_json::Value>(v.trim())
-                    .is_ok_and(|j| j.is_object());
+            let t = v.trim();
+            if f == "--compilation-config" {
+                return serde_json::from_str::<serde_json::Value>(t)
+                    .is_ok_and(|j| j.is_object() || j.is_u64());
+            }
+            if is_json_object_flag(f) {
+                return serde_json::from_str::<serde_json::Value>(t).is_ok_and(|j| j.is_object());
+            }
+            if f == "--tokenizer" {
+                return !t.contains("..")
+                    && !t.starts_with('/')
+                    && !t.contains('\\')
+                    && !t.contains(':');
             }
             true
         }
@@ -1002,6 +1167,64 @@ fn is_safe_remote_cli_flag_value(flag: &str, val: &CliFlagValue) -> bool {
             !xs.is_empty() && xs.iter().all(|s| is_safe_remote_scalar(s))
         }
     }
+}
+
+fn sanitize_remote_extra_args(raw_args: &[String], privileged: bool) -> (Vec<String>, Vec<String>) {
+    let tokens: Vec<String> = raw_args
+        .iter()
+        .flat_map(|s| bibulm_runtime::split_extra_args(s))
+        .collect();
+    let mut kept = Vec::new();
+    let mut stripped = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if !tok.starts_with('-') {
+            stripped.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if let Some((flag, val)) = tok.split_once('=') {
+            if is_allowed_remote_cli_flag(flag, privileged)
+                && is_safe_remote_cli_flag_value(flag, &CliFlagValue::Value(val.to_string()))
+            {
+                kept.push(flag.to_string());
+                kept.push(val.to_string());
+            } else {
+                stripped.push(flag.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        let flag = tok;
+        let next_is_value = tokens
+            .get(i + 1)
+            .is_some_and(|n| !n.starts_with('-') || n.parse::<f64>().is_ok());
+        if next_is_value {
+            let val = &tokens[i + 1];
+            if is_allowed_remote_cli_flag(flag, privileged)
+                && is_safe_remote_cli_flag_value(flag, &CliFlagValue::Value(val.clone()))
+            {
+                kept.push(flag.clone());
+                kept.push(val.clone());
+            } else {
+                stripped.push(flag.clone());
+            }
+            i += 2;
+        } else {
+            if is_allowed_remote_cli_flag(flag, privileged)
+                && !is_json_object_flag(flag)
+                && flag != "--compilation-config"
+                && flag != "--tokenizer"
+            {
+                kept.push(flag.clone());
+            } else {
+                stripped.push(flag.clone());
+            }
+            i += 1;
+        }
+    }
+    (kept, stripped)
 }
 
 #[cfg(test)]
@@ -1037,5 +1260,185 @@ mod tests {
         assert!(is_safe_remote_device_spec("0"));
         assert!(is_safe_remote_device_spec("GPU-abc_123"));
         assert!(!is_safe_remote_device_spec("0,privileged"));
+    }
+
+    #[test]
+    fn expanded_vllm_catalog_flags_and_values_are_allowed() {
+        for flag in [
+            "--hf-overrides",
+            "--model-impl",
+            "--mamba-cache-dtype",
+            "--mamba-ssm-cache-dtype",
+            "--limit-mm-per-prompt",
+            "--mm-processor-kwargs",
+            "--mm-encoder-tp-mode",
+            "--disable-custom-all-reduce",
+            "--async-scheduling",
+            "--no-async-scheduling",
+            "--distributed-executor-backend",
+            "--default-chat-template-kwargs",
+            "--override-generation-config",
+            "--structured-outputs-config",
+            "--all2all-backend",
+            "--block-size",
+            "--calculate-kv-scales",
+            "--no-calculate-kv-scales",
+            "--num-gpu-blocks-override",
+            "--num-speculative-tokens",
+            "--no-enforce-eager",
+            "--no-enable-expert-parallel",
+            "--no-enable-auto-tool-choice",
+            "--no-trust-remote-code",
+            "--revision",
+            "--code-revision",
+            "--tokenizer",
+            "--config-format",
+            "--runner",
+            "--convert",
+            "--prefix-caching-hash-algo",
+            "--scheduling-policy",
+            "--chat-template-content-format",
+            "--uvicorn-log-level",
+            "--disable-log-requests",
+            "--disable-log-stats",
+            "--max-log-len",
+            "--enable-prompt-tokens-details",
+            "--enable-server-load-tracking",
+            "--disable-sliding-window",
+            "--enable-reasoning",
+            "--max-seq-len-to-capture",
+            "--max-num-partial-prefills",
+            "--rope-theta",
+            "--kv-transfer-config",
+            "--moe-backend",
+            "--enable-eplb",
+            "--attention-config",
+        ] {
+            assert!(is_safe_remote_cli_flag(flag), "expected allowed: {flag}");
+        }
+
+        // --compilation-config accepts JSON object or u64 shorthand
+        assert!(is_safe_remote_cli_flag_value(
+            "--compilation-config",
+            &CliFlagValue::Value(r#"{"cudagraph_mode":"PIECEWISE"}"#.into())
+        ));
+        assert!(is_safe_remote_cli_flag_value(
+            "--compilation-config",
+            &CliFlagValue::Value("0".into())
+        ));
+        assert!(is_safe_remote_cli_flag_value(
+            "--compilation-config",
+            &CliFlagValue::Value("3".into())
+        ));
+        assert!(!is_safe_remote_cli_flag_value(
+            "--compilation-config",
+            &CliFlagValue::Value("not-json".into())
+        ));
+        assert!(!is_safe_remote_cli_flag_value(
+            "--compilation-config",
+            &CliFlagValue::Value("--evil".into())
+        ));
+
+        // --tokenizer accepts HF repo id, rejects local paths
+        assert!(is_safe_remote_cli_flag_value(
+            "--tokenizer",
+            &CliFlagValue::Value("Qwen/Qwen4-35B-A3B".into())
+        ));
+        assert!(!is_safe_remote_cli_flag_value(
+            "--tokenizer",
+            &CliFlagValue::Value("/etc/passwd".into())
+        ));
+        assert!(!is_safe_remote_cli_flag_value(
+            "--tokenizer",
+            &CliFlagValue::Value("../secret".into())
+        ));
+        assert!(!is_safe_remote_cli_flag_value(
+            "--tokenizer",
+            &CliFlagValue::Value(r"C:\models\tok".into())
+        ));
+
+        // Negative numeric scalars allowed, flag injection still rejected
+        assert!(is_safe_remote_scalar("-1"));
+        assert!(is_safe_remote_scalar("-1.0"));
+        assert!(!is_safe_remote_scalar("--foo"));
+        assert!(!is_safe_remote_scalar("-m"));
+    }
+
+    #[test]
+    fn privileged_remote_peer_allows_trust_remote_code_and_blocks_denylist() {
+        assert!(!is_allowed_remote_cli_flag("--trust-remote-code", false));
+        assert!(is_allowed_remote_cli_flag("--trust-remote-code", true));
+        assert!(is_allowed_remote_cli_flag("--some-new-vllm-flag", true));
+        assert!(!is_allowed_remote_cli_flag("--some-new-vllm-flag", false));
+
+        for denied in [
+            "--host",
+            "--port",
+            "-h",
+            "--help",
+            "--ssl-keyfile",
+            "--ssl-certfile",
+            "--api-key",
+            "--otlp-traces-endpoint",
+            "--uds",
+            "--lora-modules",
+            "--chat-template",
+            "--chat-template-file",
+            "--log-file",
+            "--model",
+            "-m",
+            "--mmproj",
+            "--ple",
+            "--model-draft",
+            "-md",
+            "--quantization-param-path",
+            "--download-dir",
+            "--hf-token",
+        ] {
+            assert!(
+                !is_allowed_remote_cli_flag(denied, true),
+                "expected denied even for privileged peer: {denied}"
+            );
+            assert!(
+                !is_allowed_remote_cli_flag(denied, false),
+                "expected denied for unprivileged peer: {denied}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_remote_extra_args_preserves_valid_and_json_round_trip() {
+        let raw = vec![
+            "--max-num-batched-tokens 16384 --async-scheduling --kv-cache-dtype=fp8 --trust-remote-code".to_string(),
+            r#"--speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'"#.to_string(),
+            "bare-positional --api-key secret --reasoning-budget -1".to_string(),
+        ];
+
+        let (kept_priv, stripped_priv) = sanitize_remote_extra_args(&raw, true);
+        assert_eq!(stripped_priv, vec!["bare-positional", "--api-key"]);
+        assert_eq!(
+            kept_priv,
+            vec![
+                "--max-num-batched-tokens",
+                "16384",
+                "--async-scheduling",
+                "--kv-cache-dtype",
+                "fp8",
+                "--trust-remote-code",
+                "--speculative-config",
+                r#"{"method": "mtp", "num_speculative_tokens": 3}"#,
+                "--reasoning-budget",
+                "-1",
+            ]
+        );
+
+        // Verify format_cli_args + split_extra_args round-trips JSON with spaces cleanly
+        let encoded = bibulm_runtime::format_cli_args(&kept_priv);
+        assert_eq!(bibulm_runtime::split_extra_args(&encoded), kept_priv);
+
+        // Unprivileged peer strips --trust-remote-code as well
+        let (kept_unpriv, stripped_unpriv) = sanitize_remote_extra_args(&raw, false);
+        assert!(stripped_unpriv.contains(&"--trust-remote-code".to_string()));
+        assert!(!kept_unpriv.contains(&"--trust-remote-code".to_string()));
     }
 }

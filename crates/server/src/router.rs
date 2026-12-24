@@ -860,6 +860,10 @@ async fn link_inspect_model_handler(
         cpu_logical_cores,
         live_memory,
         draft_models,
+        has_nvidia: hw.has_nvidia,
+        nvidia_sm_major: hw.nvidia_sm_major,
+        nvidia_sm_minor: hw.nvidia_sm_minor,
+        limit_offload_to_dedicated_vram: settings.limit_offload_to_dedicated_vram,
     })
     .into_response()
 }
@@ -877,22 +881,31 @@ async fn link_load_model_handler(
     }
 
     let load_res = if let Some(cfg) = req.config {
-        ctx.load_local_with_config(&req.model_id, cfg, req.remember_preset)
+        ctx.load_local_with_config(&req.model_id, cfg, req.remember_preset, req.force_override)
             .await
     } else {
         ctx.resolve_or_jit_load_local(Some(&req.model_id), true, true)
             .await
+            .map(|loaded| (loaded, Vec::new()))
     };
 
     match load_res {
-        Ok(loaded) => {
+        Ok((loaded, stripped_flags)) => {
             if let Some(link) = ctx.link.as_ref() {
                 link.notify_peers_state_changed();
             }
+            let message = if stripped_flags.is_empty() {
+                "Model loaded remotely.".to_string()
+            } else {
+                format!(
+                    "Model loaded remotely (ignored disallowed flags: {}).",
+                    stripped_flags.join(", ")
+                )
+            };
             axum::Json(RemoteLoadResponse {
                 ok: true,
                 model_id: loaded.model_id,
-                message: Some("Model loaded remotely.".to_string()),
+                message: Some(message),
             })
             .into_response()
         }
@@ -1865,6 +1878,7 @@ mod tests {
                 model_id: "demo".to_string(),
                 config: Some(bibulm_core::LoadConfig::default()),
                 remember_preset: false,
+                force_override: false,
             }),
         )
         .await;

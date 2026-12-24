@@ -204,28 +204,58 @@ fn is_strata_recommended(model: &LocalModelEntry) -> bool {
     (fmt.is_empty() || fmt == "gguf") && model.strata_recommended
 }
 
-fn supports_vllm_nvfp4_kv(profile: Option<&SystemHardwareProfile>) -> bool {
-    let Some(profile) = profile else {
-        return false;
-    };
-    profile.gpus.iter().any(|g| {
-        g.vendor == "NVIDIA"
-            && (g.compute_capability_major == Some(10)
-                || (g.compute_capability_major == Some(12)
-                    && g.compute_capability_minor == Some(0)))
+#[derive(Debug, Clone, Copy)]
+struct VllmGpuCaps {
+    has_nvidia: bool,
+    sm_major: Option<u32>,
+    sm_minor: Option<u32>,
+}
+
+impl VllmGpuCaps {
+    fn from_profile(profile: &SystemHardwareProfile) -> Self {
+        let nv = profile
+            .gpus
+            .iter()
+            .find(|g| g.is_blackwell_sm12x())
+            .or_else(|| profile.gpus.iter().find(|g| g.vendor == "NVIDIA"));
+        Self {
+            has_nvidia: nv.is_some(),
+            sm_major: nv.and_then(|g| g.compute_capability_major),
+            sm_minor: nv.and_then(|g| g.compute_capability_minor),
+        }
+    }
+
+    fn from_remote(inspect: &RemoteModelInspectResponse) -> Self {
+        Self {
+            has_nvidia: inspect.has_nvidia,
+            sm_major: inspect.nvidia_sm_major,
+            sm_minor: inspect.nvidia_sm_minor,
+        }
+    }
+}
+
+fn supports_vllm_nvfp4_kv(caps: Option<VllmGpuCaps>) -> bool {
+    caps.is_some_and(|c| {
+        c.has_nvidia
+            && (c.sm_major == Some(10) || (c.sm_major == Some(12) && c.sm_minor == Some(0)))
     })
 }
 
-fn supports_vllm_fp8_kv(profile: Option<&SystemHardwareProfile>) -> bool {
-    let Some(profile) = profile else {
-        return false;
-    };
-    profile.gpus.iter().any(|g| {
-        g.vendor == "NVIDIA"
-            && (g.compute_capability_major.unwrap_or(0) >= 9
-                || (g.compute_capability_major == Some(8)
-                    && g.compute_capability_minor.unwrap_or(0) >= 9))
+fn supports_vllm_fp8_kv(caps: Option<VllmGpuCaps>) -> bool {
+    caps.is_some_and(|c| {
+        c.has_nvidia
+            && (c.sm_major.unwrap_or(0) >= 9
+                || (c.sm_major == Some(8) && c.sm_minor.unwrap_or(0) >= 9))
     })
+}
+
+fn qwen4_default_kv_dtype(arch: Option<&str>, caps: Option<VllmGpuCaps>) -> &'static str {
+    match caps {
+        Some(c) => {
+            bibulm_core::vllm_default_kv_dtype_for_gpu(arch, c.has_nvidia, c.sm_major, c.sm_minor)
+        }
+        None => "auto",
+    }
 }
 
 struct KvMeta {
@@ -246,18 +276,11 @@ fn strata_kv_options() -> KvMeta {
     }
 }
 
-fn vllm_kv_options(arch: Option<&str>, hw_profile: Option<&SystemHardwareProfile>) -> KvMeta {
-    let arch = arch.unwrap_or("").trim().to_lowercase();
-    let nvfp4_ok = supports_vllm_nvfp4_kv(hw_profile);
-    let fp8_ok = supports_vllm_fp8_kv(hw_profile);
-    if arch.starts_with("qwen4") {
-        let default_kv = if nvfp4_ok {
-            "nvfp4"
-        } else if fp8_ok || hw_profile.is_none() {
-            "fp8"
-        } else {
-            "auto"
-        };
+fn vllm_kv_options(arch: Option<&str>, gpu_caps: Option<VllmGpuCaps>) -> KvMeta {
+    let arch_low = arch.unwrap_or("").trim().to_lowercase();
+    let fp8_ok = supports_vllm_fp8_kv(gpu_caps);
+    if arch_low.starts_with("qwen4") {
+        let default_kv = qwen4_default_kv_dtype(arch, gpu_caps);
         KvMeta {
             default_kv,
             options: vec![
@@ -349,7 +372,7 @@ fn basalt_kv_options(arch: Option<&str>) -> KvMeta {
 fn default_load_config_for_model(
     model: &LocalModelEntry,
     default_offload_kv_cache: bool,
-    hw_profile: Option<&SystemHardwareProfile>,
+    gpu_caps: Option<VllmGpuCaps>,
     available_runtimes: &[RuntimeChoice],
 ) -> LoadConfig {
     let is_basalt = is_basalt_model(model);
@@ -373,13 +396,7 @@ fn default_load_config_for_model(
         );
         vllm_flags.insert("--trust-remote-code".to_string(), CliFlagValue::Flag(true));
         if arch.starts_with("qwen4") {
-            let qwen4_kv = if supports_vllm_nvfp4_kv(hw_profile) {
-                "nvfp4"
-            } else if supports_vllm_fp8_kv(hw_profile) || hw_profile.is_none() {
-                "fp8"
-            } else {
-                "auto"
-            };
+            let qwen4_kv = qwen4_default_kv_dtype(model.architecture.as_deref(), gpu_caps);
             if qwen4_kv != "auto" {
                 vllm_flags.insert(
                     "--kv-cache-dtype".to_string(),
@@ -791,10 +808,10 @@ impl LoadConfigModal {
                 let defaults = default_load_config_for_model(
                     &model,
                     rt.inspect.default_offload_kv_cache,
-                    None,
+                    Some(VllmGpuCaps::from_remote(&rt.inspect)),
                     &choices,
                 );
-                let cfg = rt
+                let mut cfg = rt
                     .inspect
                     .active_load_config
                     .as_ref()
@@ -803,6 +820,7 @@ impl LoadConfigModal {
                         merge_saved_config(&defaults, base, &model.path, &mut llama_cli_stash)
                     })
                     .unwrap_or(defaults);
+                cfg.custom_cli_args = None;
                 (Some(rt.peer), Some(rt.inspect), cfg)
             }
             None => {
@@ -811,7 +829,7 @@ impl LoadConfigModal {
                 let defaults = default_load_config_for_model(
                     &model,
                     settings.default_offload_kv_cache,
-                    hw_profile.as_ref(),
+                    hw_profile.as_ref().map(VllmGpuCaps::from_profile),
                     &choices,
                 );
                 let cfg = service_core::get_model_preset(&state, model.id.clone())
@@ -1034,6 +1052,20 @@ impl LoadConfigModal {
             .unwrap_or(self.settings.guardrail_level)
     }
 
+    fn effective_limit_dedicated_vram(&self) -> bool {
+        self.remote_inspect
+            .as_ref()
+            .map(|r| r.limit_offload_to_dedicated_vram)
+            .unwrap_or(self.settings.limit_offload_to_dedicated_vram)
+    }
+
+    fn effective_gpu_caps(&self) -> Option<VllmGpuCaps> {
+        self.remote_inspect
+            .as_ref()
+            .map(VllmGpuCaps::from_remote)
+            .or_else(|| self.hw_profile.as_ref().map(VllmGpuCaps::from_profile))
+    }
+
     fn effective_draft_models(&self) -> Vec<RemoteDraftCandidate> {
         if let Some(inspect) = &self.remote_inspect {
             inspect.draft_models.clone()
@@ -1099,14 +1131,14 @@ impl LoadConfigModal {
     }
 
     fn is_blocked_by_guardrail(&self) -> bool {
-        if self.remote_peer.is_some() || self.force_override {
+        if self.force_override {
             return false;
         }
         let Some(est) = &self.estimate else {
             return false;
         };
         let guardrail = self.effective_guardrail();
-        let vram_exceeds = self.settings.limit_offload_to_dedicated_vram
+        let vram_exceeds = self.effective_limit_dedicated_vram()
             && matches!(guardrail, GuardrailLevel::Balanced | GuardrailLevel::Strict)
             && est.available_vram_mib > 0.0
             && est.total_vram_mib > est.available_vram_mib * 1.02;
@@ -2837,15 +2869,10 @@ impl LoadConfigModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let is_remote = self.remote_peer.is_some();
-        let hw_ref = if is_remote {
-            None
-        } else {
-            self.hw_profile.as_ref()
-        };
-        let qwen4_optimal_kv = if !is_remote && supports_vllm_nvfp4_kv(hw_ref) {
+        let gpu_caps = self.effective_gpu_caps();
+        let qwen4_optimal_kv = if supports_vllm_nvfp4_kv(gpu_caps) {
             "nvfp4"
-        } else if !is_remote && (supports_vllm_fp8_kv(hw_ref) || hw_ref.is_none()) {
+        } else if supports_vllm_fp8_kv(gpu_caps) {
             "fp8"
         } else {
             "auto"
@@ -3047,7 +3074,7 @@ impl LoadConfigModal {
         let cur_quant = self.get_flag_val("--quantization");
         let quant_idx = quant_vals.iter().position(|&v| v == cur_quant.as_str());
 
-        let vllm_kv_meta = vllm_kv_options(self.model.architecture.as_deref(), hw_ref);
+        let vllm_kv_meta = vllm_kv_options(self.model.architecture.as_deref(), gpu_caps);
         let cur_kv = self.get_flag_val("--kv-cache-dtype");
         let cur_kv_key = if cur_kv.is_empty() {
             "auto"
@@ -5430,7 +5457,7 @@ impl Render for LoadConfigModal {
             is_vllm,
             is_strata,
             guardrail_level: self.effective_guardrail(),
-            limit_dedicated_vram: self.settings.limit_offload_to_dedicated_vram,
+            limit_dedicated_vram: self.effective_limit_dedicated_vram(),
             force_override: self.force_override,
             resetting_vram_avg: self.resetting_vram_avg,
             is_remote,

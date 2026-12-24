@@ -560,7 +560,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bibulm-bench"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "bibulm-core",
  "bibulm-runtime",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "bibulm-cli"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "anyhow",
  "bibulm-core",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "bibulm-core"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "base64 0.22.1",
  "directories",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "bibulm-gpui"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "anyhow",
  "bibulm-bench",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "bibulm-hardware"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "nvml-wrapper",
  "serde",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "bibulm-link"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "bibulm-core",
  "bibulm-models",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "bibulm-models"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "bibulm-core",
  "futures-util",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "bibulm-runtime"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "bibulm-core",
  "flate2",
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "bibulm-server"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "axum",
  "bibulm-core",

@@ -67,11 +67,10 @@ pub fn render_memory_preview_card(
         });
 
     // guardrailBlocks (TSX lines 43-47).
-    let guardrail_blocks = !p.is_remote
-        && p.estimate.is_some_and(|e| {
-            (matches!(p.guardrail_level, GuardrailLevel::Strict) && e.guardrail_warning.is_some())
-                || vram_exceeds_avail
-        });
+    let guardrail_blocks = p.estimate.is_some_and(|e| {
+        (matches!(p.guardrail_level, GuardrailLevel::Strict) && e.guardrail_warning.is_some())
+            || vram_exceeds_avail
+    });
 
     let mut card = div()
         .px(px(20.)) // px-5

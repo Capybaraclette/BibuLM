@@ -686,7 +686,8 @@ impl LinkView {
             &state.clone(),
             cx,
             async move {
-                service_link::remote_load_model(&state, peer_id, model_id, None, None).await?;
+                service_link::remote_load_model(&state, peer_id, model_id, None, None, None)
+                    .await?;
                 service_link::list_link_peers(&state).await
             },
             |this, res, cx| {

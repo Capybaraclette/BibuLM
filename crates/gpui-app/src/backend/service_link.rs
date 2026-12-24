@@ -197,6 +197,7 @@ pub async fn remote_load_model(
     model_id: String,
     config: Option<LoadConfig>,
     remember_preset: Option<bool>,
+    force_override: Option<bool>,
 ) -> Result<RemoteLoadResponse, String> {
     let res = state
         .link
@@ -205,6 +206,7 @@ pub async fn remote_load_model(
             &model_id,
             config,
             remember_preset.unwrap_or(false),
+            force_override.unwrap_or(false),
         )
         .await?;
     let peers = state.link.peers().await;
